@@ -101,6 +101,20 @@ if ($cargoToml -match '(?m)^version\s*=\s*"([^"]+)"') {
     $appVersion = '1.0.0'
 }
 
+Write-Host "Building portable archive v$appVersion ..."
+Add-Type -AssemblyName System.IO.Compression
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$portableZip = Join-Path $OutDir 'Hustfy-Portable.zip'
+if (Test-Path $portableZip) {
+    Remove-Item -Path $portableZip -Force
+}
+[System.IO.Compression.ZipFile]::CreateFromDirectory(
+    $staging,
+    $portableZip,
+    [System.IO.Compression.CompressionLevel]::Optimal,
+    $true
+)
+
 Write-Host "Building installer v$appVersion with $iscc ..."
 $issPath = Join-Path $PSScriptRoot 'installer.iss'
 & $iscc "/DSourceDir=$staging" "/DOutputDir=$OutDir" "/DAppVersion=$appVersion" $issPath
@@ -115,4 +129,6 @@ if (-not (Test-Path $setupExe)) {
     throw "Expected installer not found at $setupExe"
 }
 $setupMb = [math]::Round(((Get-Item $setupExe).Length / 1MB), 2)
+$portableMb = [math]::Round(((Get-Item $portableZip).Length / 1MB), 2)
 Write-Host "Built installer: $setupExe ($setupMb MB)"
+Write-Host "Built portable:  $portableZip ($portableMb MB)"

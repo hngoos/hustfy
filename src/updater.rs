@@ -3,8 +3,8 @@ use crate::state::AppCore;
 use futures_util::StreamExt;
 use serde::Deserialize;
 use std::fs::{self, File};
-use std::io::Read;
-use std::path::PathBuf;
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
@@ -36,7 +36,7 @@ struct GhRelease {
     assets: Vec<GhAsset>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct GhAsset {
     name: String,
     browser_download_url: String,
@@ -109,9 +109,42 @@ fn sanitize_tag(tag: &str) -> String {
     }
 }
 
-pub async fn check_for_update_from_url(
+pub fn is_portable_install() -> bool {
+    crate::state::exe_dir()
+        .map(|d| !crate::state::is_dev_target_dir(&d) && !d.join("unins000.exe").is_file())
+        .unwrap_or(false)
+}
+
+fn select_release_asset(assets: &[GhAsset], prefer_portable: bool) -> Option<&GhAsset> {
+    if prefer_portable {
+        let zip_assets: Vec<&GhAsset> = assets
+            .iter()
+            .filter(|a| a.name.to_ascii_lowercase().ends_with(".zip"))
+            .collect();
+        if let Some(asset) = zip_assets
+            .iter()
+            .copied()
+            .find(|a| a.name.to_ascii_lowercase().contains("portable"))
+            .or_else(|| zip_assets.first().copied())
+        {
+            return Some(asset);
+        }
+    }
+    let exe_assets: Vec<&GhAsset> = assets
+        .iter()
+        .filter(|a| a.name.to_ascii_lowercase().ends_with(".exe"))
+        .collect();
+    exe_assets
+        .iter()
+        .copied()
+        .find(|a| a.name.to_ascii_lowercase().contains("setup"))
+        .or_else(|| exe_assets.first().copied())
+}
+
+pub async fn check_for_update_from_url_with_mode(
     client: reqwest::Client,
     api_url: &str,
+    prefer_portable: bool,
 ) -> Result<Option<UpdateInfo>, String> {
     let resp = client
         .get(api_url)
@@ -140,17 +173,8 @@ pub async fn check_for_update_from_url(
         return Ok(None);
     }
 
-    let exe_assets: Vec<&GhAsset> = release
-        .assets
-        .iter()
-        .filter(|a| a.name.to_ascii_lowercase().ends_with(".exe"))
-        .collect();
-    let asset = exe_assets
-        .iter()
-        .copied()
-        .find(|a| a.name.to_ascii_lowercase().contains("setup"))
-        .or_else(|| exe_assets.first().copied())
-        .ok_or_else(|| "Release contains no Windows installer (.exe) asset".to_string())?;
+    let asset = select_release_asset(&release.assets, prefer_portable)
+        .ok_or_else(|| "Release contains no Windows installer (.exe) or portable (.zip) asset".to_string())?;
 
     if !is_trusted_download_url(&asset.browser_download_url) {
         return Err("Untrusted update download URL rejected".into());
@@ -174,12 +198,51 @@ pub async fn check_for_update_from_url(
     }))
 }
 
+pub async fn check_for_update_from_url(
+    client: reqwest::Client,
+    api_url: &str,
+) -> Result<Option<UpdateInfo>, String> {
+    check_for_update_from_url_with_mode(client, api_url, false).await
+}
+
 pub async fn check_for_update(client: reqwest::Client) -> Result<Option<UpdateInfo>, String> {
     let url = format!(
         "https://api.github.com/repos/{}/releases/latest",
         GITHUB_REPO
     );
-    check_for_update_from_url(client, &url).await
+    check_for_update_from_url_with_mode(client, &url, is_portable_install()).await
+}
+
+fn extract_zip_safely(zip_path: &Path, dst_dir: &Path) -> Result<PathBuf, String> {
+    let file = File::open(zip_path).map_err(|e| format!("Failed to open update archive: {}", e))?;
+    let mut archive = zip::ZipArchive::new(file)
+        .map_err(|e| format!("Invalid portable update archive: {}", e))?;
+    fs::create_dir_all(dst_dir).map_err(|e| format!("Failed to create extract dir: {}", e))?;
+
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i).map_err(|e| e.to_string())?;
+        let Some(rel) = entry.enclosed_name().map(|p| p.to_path_buf()) else {
+            return Err("Portable archive contained an unsafe path".into());
+        };
+        let out_path = dst_dir.join(rel);
+        if entry.is_dir() {
+            fs::create_dir_all(&out_path).map_err(|e| e.to_string())?;
+        } else {
+            if let Some(parent) = out_path.parent() {
+                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            let mut out = File::create(&out_path).map_err(|e| e.to_string())?;
+            io::copy(&mut entry, &mut out).map_err(|e| e.to_string())?;
+        }
+    }
+
+    if dst_dir.join("Hustfy").join("hustfy.exe").is_file() {
+        Ok(dst_dir.join("Hustfy"))
+    } else if dst_dir.join("hustfy.exe").is_file() {
+        Ok(dst_dir.to_path_buf())
+    } else {
+        Err("Portable archive did not contain hustfy.exe".into())
+    }
 }
 
 pub async fn download_and_launch_update(
@@ -190,10 +253,16 @@ pub async fn download_and_launch_update(
         return Err("Untrusted update download URL rejected".into());
     }
 
+    let is_zip = info.asset_name.to_ascii_lowercase().ends_with(".zip");
     let dir = std::env::temp_dir().join(format!("hustfy-update-{}", sanitize_tag(&info.tag_name)));
     fs::create_dir_all(&dir).map_err(|e| format!("Failed to create update folder: {}", e))?;
-    let tmp_path = dir.join("Hustfy-Setup.exe.tmp");
-    let final_path = dir.join("Hustfy-Setup.exe");
+    let final_name = if is_zip {
+        "Hustfy-Portable.zip"
+    } else {
+        "Hustfy-Setup.exe"
+    };
+    let tmp_path = dir.join(format!("{}.tmp", final_name));
+    let final_path = dir.join(final_name);
 
     let resp = core
         .http_client
@@ -208,7 +277,7 @@ pub async fn download_and_launch_update(
     let total = resp.content_length().unwrap_or(info.asset_size);
     let mut file = tokio::fs::File::create(&tmp_path)
         .await
-        .map_err(|e| format!("Failed to create installer file: {}", e))?;
+        .map_err(|e| format!("Failed to create update file: {}", e))?;
 
     let mut stream = resp.bytes_stream();
     let mut downloaded = 0u64;
@@ -243,13 +312,19 @@ pub async fn download_and_launch_update(
         .map_err(|e| format!("Failed to flush update: {}", e))?;
     drop(file);
 
-    // Sanity-check downloaded file is a non-empty PE executable (MZ header).
+    // Sanity-check downloaded archive/executable header.
     let mut magic = [0u8; 2];
     let mut check_f = File::open(&tmp_path).map_err(|e| e.to_string())?;
     let meta_len = check_f.metadata().map(|m| m.len()).unwrap_or(0);
-    if meta_len < 2 || check_f.read_exact(&mut magic).is_err() || &magic != b"MZ" {
+    let expected_magic = if is_zip { b"PK" } else { b"MZ" };
+    let min_len = if is_zip { 4 } else { 2 };
+    if meta_len < min_len || check_f.read_exact(&mut magic).is_err() || &magic != expected_magic {
         let _ = fs::remove_file(&tmp_path);
-        return Err("Downloaded update is not a valid Windows executable".into());
+        return Err(if is_zip {
+            "Downloaded portable update is not a valid ZIP archive".into()
+        } else {
+            "Downloaded update is not a valid Windows executable".into()
+        });
     }
     drop(check_f);
 
@@ -258,6 +333,72 @@ pub async fn download_and_launch_update(
     }
     fs::rename(&tmp_path, &final_path).map_err(|e| e.to_string())?;
     let _ = core.events.send(CoreEvent::UpdateProgress(100.0));
+
+    if is_zip {
+        let target_dir = crate::state::exe_dir()
+            .filter(|d| !crate::state::is_dev_target_dir(d))
+            .ok_or_else(|| "Cannot determine portable install directory".to_string())?;
+        let extract_root = dir.join("extracted");
+        if extract_root.exists() {
+            let _ = fs::remove_dir_all(&extract_root);
+        }
+        let zip_clone = final_path.clone();
+        let src_dir = tokio::task::spawn_blocking(move || extract_zip_safely(&zip_clone, &extract_root))
+            .await
+            .map_err(|e| e.to_string())??;
+
+        let script = r#"
+$pidWait = [int]$env:HUSTFY_PID
+for ($i = 0; $i -lt 30; $i++) {
+    if (-not (Get-Process -Id $pidWait -ErrorAction SilentlyContinue)) { break }
+    Start-Sleep -Milliseconds 500
+}
+$src = $env:HUSTFY_SRC_DIR
+$dst = $env:HUSTFY_DST_DIR
+New-Item -ItemType Directory -Path $dst -Force | Out-Null
+foreach ($f in @('hustfy.exe', 'hustfy.portable')) {
+    $sf = Join-Path $src $f
+    if (Test-Path $sf) { Copy-Item -Path $sf -Destination (Join-Path $dst $f) -Force }
+}
+$srcTools = Join-Path $src 'tools'
+$dstTools = Join-Path $dst 'tools'
+if (Test-Path $srcTools) {
+    New-Item -ItemType Directory -Path $dstTools -Force | Out-Null
+    Copy-Item -Path (Join-Path $srcTools '*') -Destination $dstTools -Recurse -Force
+}
+$exe = Join-Path $dst 'hustfy.exe'
+if (Test-Path $exe) { Start-Process -FilePath $exe -WorkingDirectory $dst }
+if ($env:HUSTFY_TMP_ROOT -and (Test-Path $env:HUSTFY_TMP_ROOT)) {
+    Remove-Item -Path $env:HUSTFY_TMP_ROOT -Recurse -Force -ErrorAction SilentlyContinue
+}
+"#;
+        let mut cmd = std::process::Command::new("powershell.exe");
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+        cmd.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-WindowStyle",
+            "Hidden",
+            "-Command",
+            script,
+        ])
+        .env("HUSTFY_PID", std::process::id().to_string())
+        .env("HUSTFY_SRC_DIR", &src_dir)
+        .env("HUSTFY_DST_DIR", &target_dir)
+        .env("HUSTFY_TMP_ROOT", &dir)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+        cmd.spawn()
+            .map_err(|e| format!("Failed to launch portable updater: {}", e))?;
+        return Ok(final_path);
+    }
 
     let mut cmd = std::process::Command::new(&final_path);
     cmd.args([
@@ -484,6 +625,27 @@ mod tests {
         ));
         assert!(!is_trusted_download_url("http://github.com/hngoos/hustfy/releases/a.exe"));
         assert!(!is_trusted_download_url("https://evil.example.com/Hustfy-Setup.exe"));
+    }
+
+    #[test]
+    fn selects_portable_or_installer_asset_accurately() {
+        let both = vec![
+            GhAsset {
+                name: "Hustfy-Setup.exe".into(),
+                browser_download_url: "https://github.com/hngoos/hustfy/releases/download/v1.0.3/Hustfy-Setup.exe".into(),
+                size: 100,
+            },
+            GhAsset {
+                name: "Hustfy-Portable.zip".into(),
+                browser_download_url: "https://github.com/hngoos/hustfy/releases/download/v1.0.3/Hustfy-Portable.zip".into(),
+                size: 100,
+            },
+        ];
+        assert_eq!(select_release_asset(&both, true).unwrap().name, "Hustfy-Portable.zip");
+        assert_eq!(select_release_asset(&both, false).unwrap().name, "Hustfy-Setup.exe");
+
+        let exe_only = vec![both[0].clone()];
+        assert_eq!(select_release_asset(&exe_only, true).unwrap().name, "Hustfy-Setup.exe");
     }
 
     async fn spawn_mock_api(status_line: &'static str, body: String) -> String {

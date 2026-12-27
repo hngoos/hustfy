@@ -455,7 +455,11 @@ pub fn url_looks_like_playlist(raw: &str) -> bool {
 
 pub fn build_media_formats_from_heights(heights: &[u64], has_video: bool) -> Vec<String> {
     if !has_video {
-        return vec!["Audio · MP3".into(), "Audio · M4A".into()];
+        return vec![
+            "Audio · MP3".into(),
+            "Audio · M4A".into(),
+            "Audio · WAV".into(),
+        ];
     }
     let mut out = vec!["Video · Best MP4".to_string()];
     let tiers: &[(u64, u64, &str)] = &[
@@ -473,6 +477,7 @@ pub fn build_media_formats_from_heights(heights: &[u64], has_video: bool) -> Vec
     }
     out.push("Audio · MP3".into());
     out.push("Audio · M4A".into());
+    out.push("Audio · WAV".into());
     out
 }
 
@@ -1658,6 +1663,17 @@ async fn run_ytdlp_download(
                     "0",
                 ]);
             }
+            "Audio · WAV" => {
+                cmd.args([
+                    "-f",
+                    "ba/b",
+                    "-x",
+                    "--audio-format",
+                    "wav",
+                    "--audio-quality",
+                    "0",
+                ]);
+            }
             other => {
                 if let Some(h) = parse_target_video_height(other) {
                     cmd.args([
@@ -1680,7 +1696,10 @@ async fn run_ytdlp_download(
                 }
             }
         }
-    } else if item.format == "Audio · MP3" || item.format == "Audio · M4A" {
+    } else if matches!(
+        item.format.as_str(),
+        "Audio · MP3" | "Audio · M4A" | "Audio · WAV"
+    ) {
         cmd.args(["-f", "ba[ext=m4a]/ba/b"]);
     } else {
         cmd.args([
@@ -3017,11 +3036,12 @@ mod tests {
                 "Video · 480p",
                 "Audio · MP3",
                 "Audio · M4A",
+                "Audio · WAV",
             ]
         );
         assert_eq!(
             build_media_formats_from_heights(&[], false),
-            vec!["Audio · MP3", "Audio · M4A"]
+            vec!["Audio · MP3", "Audio · M4A", "Audio · WAV"]
         );
         assert_eq!(parse_target_video_height("Video · 4K (2160p)"), Some(2160));
         assert_eq!(parse_target_video_height("Video · 1440p"), Some(1440));

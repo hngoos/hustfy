@@ -1,25 +1,44 @@
-# Hustfy (Pure Rust Desktop)
+<div align="center">
+  <img src="assets/logo.png" width="84" alt="Hustfy logo" />
+  <h1>Hustfy</h1>
+  <p>Minimalist Windows desktop toolbox in pure Rust — high-speed Download Manager &amp; lossless local File Converter.</p>
+  <p>
+    <a href="https://github.com/hngoos/hustfy/releases/latest"><img src="https://img.shields.io/github/v/release/hngoos/hustfy?style=flat-square&color=111111" alt="Latest release" /></a>
+    <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-111111?style=flat-square" alt="MIT License" /></a>
+    <img src="https://img.shields.io/badge/platform-Windows%20x64-111111?style=flat-square" alt="Windows x64" />
+  </p>
+</div>
 
-Minimalist, monochrome Windows desktop toolbox built in **100% pure Rust** (`iced 0.14` + `tiny-skia` CPU renderer + `tray-icon`), with zero WebView2/Chromium and zero GPU driver overhead.
+## Download
+
+Get the latest release from the [Releases Page](https://github.com/hngoos/hustfy/releases/latest).
+
+| Edition | File | Notes |
+| --- | --- | --- |
+| **Installer** | `Hustfy-Setup.exe` | Standard Windows install (no admin required) with Start Menu shortcut & clean uninstall |
+| **Portable** | `Hustfy-Portable.zip` | Extract anywhere and run `Hustfy\hustfy.exe` — keeps `data\` and `tools\` inside the folder |
+
+> [!NOTE]
+> Hustfy bundles `yt-dlp` and `FFmpeg` directly inside its own `tools\` folder (nothing is installed globally on Windows) and only downloads **public links**. Document layout conversion (`PDF ↔ DOCX`, `PPTX ↔ PDF`, etc.) uses installed Microsoft Office or a 1-click local LibreOffice setup.
 
 ## Features
-- **Download Manager:** IDM-style dynamic work-stealing HTTP downloader (`Auto / 8 / 16 / 32` threads, persistent resume across restarts, max 3 concurrent queue) and universal `yt-dlp` + `FFmpeg` media downloader for public links (with Google Drive/Dropbox direct share rewriting and optional Playlist toggle). Private/login-required links are rejected cleanly without touching browser cookies.
-- **Local File Converter:** Drag-and-drop or pick files to convert locally with maximum quality preservation:
-  - **Rust Native:** Lossless images (WebP lossless, PNG, BMP, TIFF, ICO, GIF, QOI, TGA), JPEG Q95, Image → PDF (Q95), Data/Spreadsheets (JSON/YAML/TOML/CSV/TSV/XLSX), Archives (ZIP/TAR/TAR.GZ), simple text docs (TXT/MD/HTML/EPUB extraction).
-  - **MS Office COM / LibreOffice:** Native layout-preserving document conversions (`PDF ↔ DOCX`, `DOC ↔ DOCX`, `DOC/DOCX/RTF/ODT → PDF`, `PPT/PPTX/ODP → PDF`, `PPT ↔ PPTX`, `XLS/XLSX/ODS → PDF`).
-  - **FFmpeg:** Lossless-first video container remux (`-c copy`, automatic CRF 18 fallback) and lossless/high-bitrate audio extraction (`WAV`, `FLAC`, stream-copy `M4A/AAC`, `MP3 V0`, `Opus 192k`, `Vorbis Q8`).
-  - Saves beside source file by default (never overwrites original) or to a custom output folder.
-- **Self-Contained Tools & Clean Uninstall:** Any helper binary installed by Hustfy (`yt-dlp`, `FFmpeg`, optional portable `LibreOffice`) is stored inside Hustfy's own `tools\` folder (never installed system-wide via WinGet). Config and download resume metadata stay in `data\` when running as a packaged/portable install.
-- **In-App Auto-Updater:** Checks `https://api.github.com/repos/hngoos/hustfy/releases/latest` silently on startup (or manually via `v1.0.0 · Check update` in the sidebar), downloads the verified `Hustfy-Setup.exe` release asset, upgrades in place, and relaunches Hustfy automatically.
-- **System Tray:** Closing the window (`X`) hides Hustfy to the Windows System Tray and trims its working set; left-click the `H` tray icon to restore, or right-click for `Quit`.
 
-## Build, Run & Package
+- **Download Manager:** IDM-style dynamic work-stealing multipart HTTP (`Auto / 8 / 16 / 32` threads, stall timeout, auto-retry, persistent resume), Google Drive/Docs/Sheets/Slides & Dropbox links, and `yt-dlp` media downloads (`4K`–`360p` MP4, `MP3`, `M4A`, `WAV`) with live ETA, one-click Copy URL, and `.part` cleanup.
+- **Local Converter:** Drag-and-drop files or folders to convert locally with zero uploads — lossless-first `FFmpeg` remux with live `%` progress & cancel, MS Office COM / LibreOffice layout-preserving documents, EXIF-aware images (`PNG`, `JPG`, `WebP`, `AVIF`, `PDF`, ...), spreadsheets, data (`JSON/YAML/TOML/CSV/TSV`), and archives (`ZIP/TAR/TAR.GZ`).
+- **Built for Windows:** Pure Rust UI (`iced 0.14` + `tiny-skia`, zero WebView2/Chromium), single-instance guard, system tray with optional Start with Windows, background completion toasts, and in-app auto-updater for both Installer and Portable editions.
+
+## Build
+
 ```powershell
-.\run.ps1                 # Launch release binary (builds automatically if missing)
-.\run.ps1 --build         # Rebuild release binary and launch
-.\run.ps1 --debug         # Debug build and launch
-cargo test                # Run unit tests
-.\package.ps1             # Build self-contained dist\Hustfy-Setup.exe (requires Inno Setup 6)
+.\run.ps1                 # Build & run release binary
+cargo test                # Run test suite
+.\package.ps1             # Build dist\Hustfy-Setup.exe and dist\Hustfy-Portable.zip
 ```
 
-Double-click `dist\Hustfy-Setup.exe` to install Hustfy like a normal Windows app (default `%LOCALAPPDATA%\Programs\Hustfy`, no admin prompt). Everything (`hustfy.exe`, `tools\ffmpeg\ffmpeg.exe`, `tools\yt-dlp\yt-dlp.exe`, `data\`) lives inside that single folder. To remove Hustfy completely (including `tools\`, `data\`, shortcuts, registry entry, and temp folders while keeping your downloaded files in `Downloads\Hustfy`), uninstall from **Windows Settings → Installed Apps**.
+## License
+
+Hustfy's source code is licensed under the [MIT License](LICENSE).
+
+**Third-party tools bundled in release packages:**
+- [FFmpeg Essentials](https://www.gyan.dev/ffmpeg/builds/) ([ffmpeg.org](https://ffmpeg.org/)) — licensed under **GPL-3.0**.
+- [yt-dlp](https://github.com/yt-dlp/yt-dlp) — **Unlicense** (public domain).
