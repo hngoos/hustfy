@@ -1,4 +1,5 @@
 use crate::icons;
+use crate::notify;
 use crate::theme;
 use crate::tray;
 use futures_util::stream;
@@ -11,7 +12,10 @@ use iced::widget::{
     button, column, container, pick_list, progress_bar, row, scrollable, space, text, text_input,
     tooltip, Column,
 };
-use iced::{window, Alignment, Element, Length, Padding, Size, Subscription, Task, Theme};
+use iced::{
+    clipboard, keyboard, window, Alignment, Element, Length, Padding, Size, Subscription, Task,
+    Theme,
+};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -102,6 +106,7 @@ fn icon_tooltip<'a>(
 #[derive(Debug, Clone)]
 pub enum Message {
     WindowOpened(window::Id),
+    WindowResized(Size),
     WindowCloseRequested(window::Id),
     FileHovered,
     FileHoverLeft,
@@ -125,6 +130,8 @@ pub enum Message {
     ResumeDownload(String),
     ResumeFinished(Result<(), String>),
     RemoveDownload(String),
+    CopyDownloadUrl { id: String, url: String },
+    ClearCopiedBadge(u64),
     ClearDoneDownloads,
     SetDownloadFilter(DownloadFilter),
     PickDownloadDir,
@@ -151,6 +158,11 @@ pub enum Message {
     // Auto-updater
     CheckForUpdate,
     UpdateChecked(Result<Option<UpdateInfo>, String>),
+    YtDlpChecked {
+        res: Result<Option<String>, String>,
+        manual: bool,
+    },
+    ClearUpdateFlash(u64),
     InstallUpdate,
     UpdateLaunched(Result<PathBuf, String>),
 }
@@ -158,6 +170,8 @@ pub enum Message {
 pub struct App {
     core: Arc<AppCore>,
     main_window: Option<window::Id>,
+    win_width: f32,
+    win_height: f32,
     route: Route,
     dark: bool,
 
@@ -172,6 +186,8 @@ pub struct App {
     dl_filter: DownloadFilter,
     downloads: Vec<DownloadItem>,
     dl_error: Option<String>,
+    copied_dl: Option<(String, u64)>,
+    copy_seq: u64,
 
     // Local tool install state (LibreOffice 1-click)
     installing_tool: Option<String>,
@@ -189,7 +205,9 @@ pub struct App {
     update_manual: bool,
     update_available: Option<UpdateInfo>,
     update_installing: Option<f32>,
-    update_status: Option<String>,
+    update_error: Option<String>,
+    update_flash: Option<(String, u64)>,
+    update_flash_seq: u64,
 }
 
 fn load_window_icon() -> Option<window::Icon> {
@@ -199,9 +217,9 @@ fn load_window_icon() -> Option<window::Icon> {
     window::icon::from_rgba(img.into_raw(), w, h).ok()
 }
 
-fn open_main_window() -> Task<Message> {
+fn open_main_window(width: f32, height: f32) -> Task<Message> {
     let settings = window::Settings {
-        size: Size::new(1040.0, 680.0),
+        size: Size::new(width.clamp(820.0, 3840.0), height.clamp(520.0, 2160.0)),
         min_size: Some(Size::new(820.0, 520.0)),
         exit_on_close_request: false,
         icon: load_window_icon(),
@@ -234,6 +252,28 @@ fn format_speed(bps: f64) -> String {
     format!("{}/s", format_bytes(bps as u64))
 }
 
+fn format_eta(remaining_bytes: u64, speed_bps: f64) -> Option<String> {
+    if remaining_bytes == 0 || speed_bps <= 1.0 || !speed_bps.is_finite() {
+        return None;
+    }
+    let secs = (remaining_bytes as f64 / speed_bps).ceil() as u64;
+    if secs < 60 {
+        Some(format!("~{}s", secs))
+    } else if secs < 3600 {
+        let m = secs / 60;
+        let s = secs % 60;
+        if s == 0 {
+            Some(format!("~{}m", m))
+        } else {
+            Some(format!("~{}m {}s", m, s))
+        }
+    } else {
+        let h = secs / 3600;
+        let m = (secs % 3600) / 60;
+        Some(format!("~{}h {}m", h, m))
+    }
+}
+
 fn core_event_stream() -> impl futures_util::Stream<Item = CoreEvent> + Send + 'static {
     let rx_opt = INIT_RX
         .get()
@@ -256,9 +296,14 @@ impl App {
         let persisted_downloads = downloader::list_downloads(&core);
         let client_for_update = core.http_client.clone();
 
+        let init_w = cfg.window_width;
+        let init_h = cfg.window_height;
+
         let app = Self {
             core,
             main_window: None,
+            win_width: init_w,
+            win_height: init_h,
             route: Route::from_str(&cfg.last_route),
             dark: cfg.theme != "light",
             download_dir: cfg.download_dir,
@@ -271,6 +316,8 @@ impl App {
             dl_filter: DownloadFilter::All,
             downloads: persisted_downloads,
             dl_error: None,
+            copied_dl: None,
+            copy_seq: 0,
             installing_tool: None,
             tool_install_progress: 0.0,
             tool_install_stage: String::new(),
@@ -282,11 +329,13 @@ impl App {
             update_manual: false,
             update_available: None,
             update_installing: None,
-            update_status: None,
+            update_error: None,
+            update_flash: None,
+            update_flash_seq: 0,
         };
 
         let init_task = Task::batch([
-            open_main_window(),
+            open_main_window(init_w, init_h),
             Task::perform(converter::detect_engines(), Message::EnginesDetected),
             Task::perform(
                 updater::check_for_update(client_for_update),
@@ -306,14 +355,27 @@ impl App {
 
     pub fn subscription(&self) -> Subscription<Message> {
         let close_sub = window::close_requests().map(Message::WindowCloseRequested);
+        let resize_sub = window::resize_events().map(|(_id, size)| Message::WindowResized(size));
         let win_events = window::events().filter_map(|(_id, event)| match event {
             window::Event::FileHovered(_) => Some(Message::FileHovered),
             window::Event::FilesHoveredLeft => Some(Message::FileHoverLeft),
             window::Event::FileDropped(path) => Some(Message::FileDropped(path)),
             _ => None,
         });
+        let key_sub = keyboard::listen().filter_map(|ev| match ev {
+            keyboard::Event::KeyPressed {
+                key: keyboard::Key::Character(ref c),
+                modifiers,
+                ..
+            } if modifiers.control() && !modifiers.alt() && !modifiers.shift() => match c.as_str() {
+                "1" => Some(Message::SelectRoute(Route::Downloads)),
+                "2" => Some(Message::SelectRoute(Route::Converter)),
+                _ => None,
+            },
+            _ => None,
+        });
         let core_sub = Subscription::run(core_event_stream).map(Message::Core);
-        Subscription::batch([close_sub, win_events, core_sub])
+        Subscription::batch([close_sub, resize_sub, win_events, key_sub, core_sub])
     }
 
     fn save_config(&self) {
@@ -322,6 +384,8 @@ impl App {
         cfg.last_route = self.route.as_str().into();
         cfg.download_dir = self.download_dir.clone();
         cfg.dl_threads = self.dl_threads;
+        cfg.window_width = self.win_width;
+        cfg.window_height = self.win_height;
         let _ = self.core.save_config(&cfg);
     }
 
@@ -359,11 +423,24 @@ impl App {
                 self.main_window = Some(id);
                 Task::none()
             }
+            Message::WindowResized(size) => {
+                if size.width >= 820.0 && size.height >= 520.0 {
+                    let nw = size.width.clamp(820.0, 3840.0);
+                    let nh = size.height.clamp(520.0, 2160.0);
+                    if (self.win_width - nw).abs() > 1.0 || (self.win_height - nh).abs() > 1.0 {
+                        self.win_width = nw;
+                        self.win_height = nh;
+                        self.save_config();
+                    }
+                }
+                Task::none()
+            }
             Message::WindowCloseRequested(id) => {
                 if self.main_window == Some(id) {
                     self.main_window = None;
                 }
                 self.drag_hover = false;
+                self.save_config();
                 let close_task = window::close(id);
                 tray::trim_working_set();
                 close_task
@@ -389,11 +466,36 @@ impl App {
             }
             Message::Core(ev) => match ev {
                 CoreEvent::DownloadUpdated(item) => {
+                    let prev_status = self
+                        .downloads
+                        .iter()
+                        .find(|d| d.id == item.id)
+                        .map(|d| d.status.clone());
+                    let finished_title = (prev_status.as_deref() != Some("done")
+                        && item.status == "done"
+                        && self.main_window.is_none())
+                    .then(|| item.title.clone());
                     self.upsert_download(item);
+                    if let Some(title) = finished_title {
+                        notify::show_background_toast("Hustfy · Download complete", &title);
+                    }
                     Task::none()
                 }
                 CoreEvent::ConverterUpdated(job) => {
+                    let prev_status = self
+                        .jobs
+                        .iter()
+                        .find(|j| j.id == job.id)
+                        .map(|j| j.status.clone());
+                    let just_done = prev_status.as_deref() == Some("converting") && job.status == "done";
+                    let done_name = job.name.clone();
                     self.upsert_job(job);
+                    if just_done
+                        && self.main_window.is_none()
+                        && !self.jobs.iter().any(|j| j.status == "converting")
+                    {
+                        notify::show_background_toast("Hustfy · Conversion complete", &done_name);
+                    }
                     Task::none()
                 }
                 CoreEvent::UpdateProgress(pct) => {
@@ -414,10 +516,19 @@ impl App {
                     if let Some(id) = self.main_window {
                         Task::batch([window::minimize(id, false), window::gain_focus(id)])
                     } else {
-                        open_main_window()
+                        open_main_window(self.win_width, self.win_height)
                     }
                 }
+                CoreEvent::TrayOpenFolder => {
+                    let _ = std::fs::create_dir_all(&self.download_dir);
+                    if let Err(e) = downloader::open_path_in_explorer(&self.download_dir) {
+                        self.dl_error = Some(e);
+                    }
+                    Task::none()
+                }
+                CoreEvent::TrayToggleStartup(_enabled) => Task::none(),
                 CoreEvent::TrayQuit => {
+                    self.save_config();
                     downloader::cancel_all_downloads(&self.core);
                     iced::exit()
                 }
@@ -544,6 +655,27 @@ impl App {
             Message::RemoveDownload(id) => {
                 let _ = downloader::remove_download(&self.core, &id);
                 self.downloads.retain(|d| d.id != id);
+                Task::none()
+            }
+            Message::CopyDownloadUrl { id, url } => {
+                self.copy_seq = self.copy_seq.wrapping_add(1);
+                let seq = self.copy_seq;
+                self.copied_dl = Some((id, seq));
+                Task::batch([
+                    clipboard::write(url),
+                    Task::perform(
+                        async move {
+                            tokio::time::sleep(Duration::from_secs(2)).await;
+                            seq
+                        },
+                        Message::ClearCopiedBadge,
+                    ),
+                ])
+            }
+            Message::ClearCopiedBadge(seq) => {
+                if self.copied_dl.as_ref().map(|(_, s)| *s) == Some(seq) {
+                    self.copied_dl = None;
+                }
                 Task::none()
             }
             Message::ClearDoneDownloads => {
@@ -717,30 +849,64 @@ impl App {
                 }
                 self.update_checking = true;
                 self.update_manual = true;
-                self.update_status = None;
+                self.update_error = None;
+                self.update_flash = None;
                 let client = self.core.http_client.clone();
                 Task::perform(updater::check_for_update(client), Message::UpdateChecked)
             }
             Message::UpdateChecked(res) => {
                 let manual = self.update_manual;
-                self.update_checking = false;
                 self.update_manual = false;
                 match res {
                     Ok(Some(info)) => {
+                        self.update_checking = false;
                         self.update_available = Some(info);
-                        self.update_status = None;
+                        self.update_error = None;
+                        self.update_flash = None;
+                        Task::none()
                     }
                     Ok(None) => {
                         self.update_available = None;
-                        if manual {
-                            self.update_status = Some("Up to date".into());
-                        }
+                        let core = Arc::clone(&self.core);
+                        Task::perform(updater::check_and_update_ytdlp(core), move |yt_res| {
+                            Message::YtDlpChecked {
+                                res: yt_res,
+                                manual,
+                            }
+                        })
                     }
                     Err(e) => {
+                        self.update_checking = false;
                         if manual {
-                            self.update_status = Some(e);
+                            self.update_error = Some(e);
                         }
+                        Task::none()
                     }
+                }
+            }
+            Message::YtDlpChecked { res, manual } => {
+                self.update_checking = false;
+                if manual {
+                    let tip = match res {
+                        Ok(Some(tag)) => format!("Up to date · v{} (yt-dlp {})", updater::CURRENT_VERSION, tag),
+                        _ => format!("Up to date · v{}", updater::CURRENT_VERSION),
+                    };
+                    self.update_flash_seq = self.update_flash_seq.wrapping_add(1);
+                    let seq = self.update_flash_seq;
+                    self.update_flash = Some((tip, seq));
+                    return Task::perform(
+                        async move {
+                            tokio::time::sleep(Duration::from_secs(3)).await;
+                            seq
+                        },
+                        Message::ClearUpdateFlash,
+                    );
+                }
+                Task::none()
+            }
+            Message::ClearUpdateFlash(seq) => {
+                if self.update_flash.as_ref().map(|(_, s)| *s) == Some(seq) {
+                    self.update_flash = None;
                 }
                 Task::none()
             }
@@ -752,7 +918,7 @@ impl App {
                     return Task::none();
                 };
                 self.update_installing = Some(0.0);
-                self.update_status = None;
+                self.update_error = None;
                 let core = Arc::clone(&self.core);
                 Task::perform(
                     updater::download_and_launch_update(core, info),
@@ -761,12 +927,13 @@ impl App {
             }
             Message::UpdateLaunched(res) => match res {
                 Ok(_) => {
+                    self.save_config();
                     downloader::cancel_all_downloads(&self.core);
                     iced::exit()
                 }
                 Err(e) => {
                     self.update_installing = None;
-                    self.update_status = Some(e);
+                    self.update_error = Some(e);
                     Task::none()
                 }
             },
@@ -827,29 +994,37 @@ impl App {
         );
 
         let update_has_new = self.update_available.is_some();
+        let update_flashing = !update_has_new && self.update_flash.is_some();
         let update_tip = if let Some(info) = &self.update_available {
             format!("Update to {}", info.tag_name)
+        } else if let Some((tip, _)) = &self.update_flash {
+            tip.clone()
         } else if self.update_checking {
             "Checking for updates...".into()
         } else {
             format!("Check update (v{})", updater::CURRENT_VERSION)
         };
-        let update_btn_el = button(icons::refresh(
-            14.0,
-            if update_has_new {
-                p.primary_fg
-            } else {
-                p.muted
-            },
-        ))
-        .on_press_maybe(if self.update_installing.is_some() || self.update_checking {
-            None
-        } else if update_has_new {
-            Some(Message::InstallUpdate)
+        let update_icon = if update_flashing {
+            icons::check(14.0, p.text)
         } else {
-            Some(Message::CheckForUpdate)
-        })
-        .padding(Padding::from([6, 6]));
+            icons::refresh(
+                14.0,
+                if update_has_new {
+                    p.primary_fg
+                } else {
+                    p.muted
+                },
+            )
+        };
+        let update_btn_el = button(update_icon)
+            .on_press_maybe(if self.update_installing.is_some() || self.update_checking {
+                None
+            } else if update_has_new {
+                Some(Message::InstallUpdate)
+            } else {
+                Some(Message::CheckForUpdate)
+            })
+            .padding(Padding::from([6, 6]));
         let update_btn_styled: Element<'_, Message> = if update_has_new {
             update_btn_el.style(theme::primary_btn_style(p)).into()
         } else {
@@ -868,20 +1043,7 @@ impl App {
         );
 
         let top_bar = row![
-            container(text("H").size(13).color(p.primary_fg))
-                .width(24)
-                .height(24)
-                .center_x(24)
-                .center_y(24)
-                .style(move |_| container::Style {
-                    background: Some(iced::Background::Color(p.primary_bg)),
-                    border: iced::Border {
-                        radius: 6.0.into(),
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                }),
-            text("Hustfy").size(14.5).color(p.text),
+            text("WORKSPACE").size(11.5).color(p.muted),
             space::horizontal(),
             theme_icon_btn,
             update_icon_btn,
@@ -941,9 +1103,7 @@ impl App {
 
         let mut col = column![
             top_bar,
-            space::vertical().height(20),
-            text("WORKSPACE").size(10.5).color(p.muted),
-            space::vertical().height(6),
+            space::vertical().height(12),
             nav_item(
                 self.route,
                 p,
@@ -967,37 +1127,29 @@ impl App {
         .height(Length::Fill);
 
         if let Some(pct) = self.update_installing {
-            col = col
-                .push(
-                    column![
-                        text(format!("Updating... {:.0}%", pct.clamp(0.0, 100.0)))
-                            .size(11.0)
-                            .color(p.muted),
-                        progress_bar(0.0..=100.0, pct.clamp(0.0, 100.0))
-                            .girth(4.0)
-                            .style(theme::progress_style(p)),
-                    ]
-                    .spacing(4)
-                    .width(Length::Fill),
-                )
-                .push(space::vertical().height(6));
+            col = col.push(
+                column![
+                    text(format!("Updating... {:.0}%", pct.clamp(0.0, 100.0)))
+                        .size(11.0)
+                        .color(p.muted),
+                    progress_bar(0.0..=100.0, pct.clamp(0.0, 100.0))
+                        .girth(4.0)
+                        .style(theme::progress_style(p)),
+                ]
+                .spacing(4)
+                .width(Length::Fill),
+            );
         } else if let Some(info) = &self.update_available {
-            col = col
-                .push(
-                    button(text(format!("Update to {}", info.tag_name)).size(12.0))
-                        .on_press(Message::InstallUpdate)
-                        .padding(Padding::from([7, 12]))
-                        .width(Length::Fill)
-                        .style(theme::primary_btn_style(p)),
-                )
-                .push(space::vertical().height(6));
-        } else if let Some(st) = &self.update_status {
-            col = col
-                .push(text(st.as_str()).size(10.5).color(p.muted))
-                .push(space::vertical().height(4));
+            col = col.push(
+                button(text(format!("Update to {}", info.tag_name)).size(12.0))
+                    .on_press(Message::InstallUpdate)
+                    .padding(Padding::from([8, 12]))
+                    .width(Length::Fill)
+                    .style(theme::primary_btn_style(p)),
+            );
+        } else if let Some(err) = &self.update_error {
+            col = col.push(text(err.as_str()).size(10.5).color(p.error_fg));
         }
-
-        col = col.push(text("Closes to System Tray").size(11).color(p.muted));
 
         container(col)
             .width(232)
@@ -1268,7 +1420,29 @@ impl App {
         item: &'a DownloadItem,
         p: theme::Palette,
     ) -> Element<'a, Message> {
-        let mut actions = row![].spacing(6).align_y(Alignment::Center);
+        let is_copied = self
+            .copied_dl
+            .as_ref()
+            .map(|(cid, _)| cid == &item.id)
+            .unwrap_or(false);
+        let copy_btn = icon_tooltip(
+            button(if is_copied {
+                icons::check(13.0, p.text)
+            } else {
+                icons::copy(13.0, p.muted)
+            })
+            .on_press(Message::CopyDownloadUrl {
+                id: item.id.clone(),
+                url: item.url.clone(),
+            })
+            .padding(Padding::from([6, 8]))
+            .style(theme::ghost_btn_style(p)),
+            if is_copied { "Copied!" } else { "Copy URL" },
+            p,
+            tooltip::Position::Top,
+        );
+
+        let mut actions = row![copy_btn].spacing(6).align_y(Alignment::Center);
         match item.status.as_str() {
             "active" | "queued" => {
                 actions = actions.push(
@@ -1314,18 +1488,41 @@ impl App {
                 .style(theme::ghost_btn_style(p)),
         );
 
-        let top = row![
-            column![
-                row![
+        if item.status == "done" {
+            let size_bytes = if item.total_bytes > 0 {
+                item.total_bytes
+            } else {
+                item.downloaded_bytes
+            };
+            let summary = if size_bytes > 0 {
+                format!("{} · Done", format_bytes(size_bytes))
+            } else {
+                "Done".into()
+            };
+            let done_row = row![
+                column![
                     text(item.title.as_str()).size(13.5).color(p.text),
-                    text(item.format.as_str()).size(11.5).color(p.muted),
+                    text(summary).size(11.5).color(p.muted),
                 ]
-                .spacing(8)
-                .align_y(Alignment::Center),
-                text(item.url.as_str()).size(11.5).color(p.muted),
+                .spacing(3)
+                .width(Length::Fill),
+                actions,
             ]
-            .spacing(3)
-            .width(Length::Fill),
+            .spacing(12)
+            .align_y(Alignment::Center);
+
+            return container(done_row)
+                .padding(Padding::from([12, 14]))
+                .width(Length::Fill)
+                .style(theme::card_style(p))
+                .into();
+        }
+
+        let top = row![
+            text(item.title.as_str())
+                .size(13.5)
+                .color(p.text)
+                .width(Length::Fill),
             actions,
         ]
         .spacing(12)
@@ -1337,10 +1534,16 @@ impl App {
             "—".into()
         };
         let status_label = match item.status.as_str() {
-            "active" => format_speed(item.speed_bps),
+            "active" => {
+                let speed = format_speed(item.speed_bps);
+                let remaining = item.total_bytes.saturating_sub(item.downloaded_bytes);
+                match format_eta(remaining, item.speed_bps) {
+                    Some(eta) if item.total_bytes > 0 => format!("{} · {}", speed, eta),
+                    _ => speed,
+                }
+            }
             "queued" => "Queued".into(),
             "paused" => "Paused".into(),
-            "done" => "Completed".into(),
             "error" => "Error".into(),
             other => other.to_string(),
         };
@@ -1522,16 +1725,29 @@ impl App {
         let selected_target = Some(job.to_ext.to_uppercase());
 
         let action_btn: Element<'_, Message> = match job.status.as_str() {
-            "converting" => text("Converting...").size(12.0).color(p.muted).into(),
-            "done" if !job.output_path.is_empty() => icon_tooltip(
-                button(icons::folder(14.0, p.text))
-                    .on_press(Message::OpenPath(job.output_path.clone()))
-                    .padding(Padding::from([6, 9]))
-                    .style(theme::secondary_btn_style(p)),
-                "Open file location",
-                p,
-                tooltip::Position::Top,
-            ),
+            "converting" => {
+                let label = match job.progress {
+                    Some(pct) => format!("Converting... {:.0}%", pct.clamp(0.0, 99.9)),
+                    None => "Converting...".into(),
+                };
+                text(label).size(12.0).color(p.muted).into()
+            }
+            "done" if !job.output_path.is_empty() => row![
+                text("Done").size(12.0).color(p.text),
+                icon_tooltip(
+                    button(icons::folder(14.0, p.text))
+                        .on_press(Message::OpenPath(job.output_path.clone()))
+                        .padding(Padding::from([6, 9]))
+                        .style(theme::secondary_btn_style(p)),
+                    "Open file location",
+                    p,
+                    tooltip::Position::Top,
+                ),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .into(),
+            "done" => text("Done").size(12.0).color(p.text).into(),
             "error" => button(text("Retry").size(12.0))
                 .on_press(Message::StartConvertJob(job.id.clone()))
                 .padding(Padding::from([6, 12]))
@@ -1553,7 +1769,7 @@ impl App {
                 .into(),
         };
 
-        let mut meta_row = row![text(format!(
+        let meta_row = row![text(format!(
             "{} · {}",
             format_bytes(job.size_bytes),
             job.category
@@ -1562,16 +1778,6 @@ impl App {
         .color(p.muted)]
         .spacing(8)
         .align_y(Alignment::Center);
-
-        if job.status == "done" {
-            if let Some(note) = &job.quality_note {
-                meta_row = meta_row.push(
-                    container(text(note.as_str()).size(10.5).color(p.text))
-                        .padding(Padding::from([1, 7]))
-                        .style(theme::pill_style(p, true)),
-                );
-            }
-        }
 
         let main_row = row![
             column![text(job.name.as_str()).size(13.0).color(p.text), meta_row]
@@ -1613,5 +1819,21 @@ impl App {
             .width(Length::Fill)
             .style(theme::card_style(p))
             .into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_eta;
+
+    #[test]
+    fn formats_download_eta_concisely() {
+        assert_eq!(format_eta(0, 1024.0), None);
+        assert_eq!(format_eta(1024, 0.0), None);
+        assert_eq!(format_eta(1024, f64::NAN), None);
+        assert_eq!(format_eta(24_000, 1000.0), Some("~24s".into()));
+        assert_eq!(format_eta(120_000, 1000.0), Some("~2m".into()));
+        assert_eq!(format_eta(125_000, 1000.0), Some("~2m 5s".into()));
+        assert_eq!(format_eta(3_900_000, 1000.0), Some("~1h 5m".into()));
     }
 }

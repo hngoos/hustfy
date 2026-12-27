@@ -263,6 +263,41 @@ pub fn normalize_download_url(raw: &str) -> Result<String, String> {
         }
     }
 
+    if host == "docs.google.com" {
+        let path = parsed.path();
+        let export = if let Some(rest) = path.strip_prefix("/document/d/") {
+            rest.split('/')
+                .next()
+                .filter(|s| !s.is_empty())
+                .map(|id| format!("https://docs.google.com/document/d/{}/export?format=docx", id))
+        } else if let Some(rest) = path.strip_prefix("/spreadsheets/d/") {
+            rest.split('/')
+                .next()
+                .filter(|s| !s.is_empty())
+                .map(|id| {
+                    format!(
+                        "https://docs.google.com/spreadsheets/d/{}/export?format=xlsx",
+                        id
+                    )
+                })
+        } else if let Some(rest) = path.strip_prefix("/presentation/d/") {
+            rest.split('/')
+                .next()
+                .filter(|s| !s.is_empty())
+                .map(|id| {
+                    format!(
+                        "https://docs.google.com/presentation/d/{}/export?format=pptx",
+                        id
+                    )
+                })
+        } else {
+            None
+        };
+        if let Some(url) = export {
+            return Ok(url);
+        }
+    }
+
     Ok(parsed.to_string())
 }
 
@@ -919,6 +954,25 @@ pub fn sanitize_filename(name: &str) -> String {
     }
 }
 
+fn percent_decode_utf8(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).ok();
+            if let Some(val) = hex.and_then(|h| u8::from_str_radix(h, 16).ok()) {
+                out.push(val);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 fn parse_content_disposition_filename(header_val: &str) -> Option<String> {
     for part in header_val.split(';') {
         let trimmed = part.trim();
@@ -926,14 +980,9 @@ fn parse_content_disposition_filename(header_val: &str) -> Option<String> {
         if lower.starts_with("filename*=") {
             let val = trimmed[10..].trim().trim_matches('"');
             let encoded = val.split("''").nth(1).unwrap_or(val);
-            if let Ok(decoded) = url::form_urlencoded::parse(format!("k={}", encoded).as_bytes())
-                .next()
-                .map(|(_, v)| v.into_owned())
-                .ok_or(())
-            {
-                if !decoded.is_empty() {
-                    return Some(sanitize_filename(&decoded));
-                }
+            let decoded = percent_decode_utf8(encoded);
+            if !decoded.is_empty() {
+                return Some(sanitize_filename(&decoded));
             }
         } else if lower.starts_with("filename=") {
             let val = trimmed[9..].trim().trim_matches('"');
@@ -948,10 +997,7 @@ fn parse_content_disposition_filename(header_val: &str) -> Option<String> {
 fn filename_from_url(raw: &str) -> String {
     if let Ok(u) = Url::parse(raw) {
         if let Some(seg) = u.path_segments().and_then(|mut s| s.rfind(|p| !p.is_empty())) {
-            let decoded = url::form_urlencoded::parse(format!("k={}", seg).as_bytes())
-                .next()
-                .map(|(_, v)| v.into_owned())
-                .unwrap_or_else(|| seg.to_string());
+            let decoded = percent_decode_utf8(seg);
             let clean = sanitize_filename(&decoded);
             if !clean.is_empty() && clean != "download.bin" {
                 return clean;
@@ -1200,10 +1246,51 @@ pub fn remove_download(core: &Arc<AppCore>, id: &str) -> Result<(), String> {
     if let Some(tx) = core.dl_cancels.lock().unwrap().remove(id) {
         let _ = tx.send(true);
     }
-    if let Some(rt) = core.dl_runtime.lock().unwrap().remove(id) {
-        let _ = fs::remove_file(rt.part_path);
+    let rt_part = core.dl_runtime.lock().unwrap().remove(id).map(|rt| rt.part_path);
+    let removed_item = {
+        let mut guard = core.downloads.lock().unwrap();
+        let pos = guard.iter().position(|d| d.id == id);
+        pos.map(|idx| guard.remove(idx))
+    };
+    let cleanup_info = removed_item.map(|item| {
+        let is_ytdlp = item.engine.starts_with("yt-dlp");
+        let file_path = item.file_path;
+        (is_ytdlp, file_path)
+    });
+    let fallback_dir = PathBuf::from(core.config.lock().unwrap().download_dir.clone());
+    if rt_part.is_some() || cleanup_info.as_ref().map(|(_, fp)| !fp.is_empty()).unwrap_or(false) {
+        std::thread::spawn(move || {
+            for attempt in 0..3 {
+                if attempt > 0 {
+                    std::thread::sleep(Duration::from_millis(400));
+                }
+                if let Some(ref p) = rt_part {
+                    let _ = fs::remove_file(p);
+                }
+                if let Some((is_ytdlp, ref fp)) = cleanup_info {
+                    if is_ytdlp && !fp.is_empty() {
+                        let dest = PathBuf::from(fp);
+                        let parent = dest.parent().unwrap_or(fallback_dir.as_path());
+                        if let Some(stem) = dest.file_stem().and_then(|s| s.to_str()) {
+                            let stem_lower = stem.to_ascii_lowercase();
+                            if !stem_lower.is_empty() {
+                                if let Ok(entries) = fs::read_dir(parent) {
+                                    for entry in entries.flatten() {
+                                        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                                        if name.starts_with(&stem_lower)
+                                            && (name.contains(".part") || name.ends_with(".ytdl"))
+                                        {
+                                            let _ = fs::remove_file(entry.path());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
     }
-    core.downloads.lock().unwrap().retain(|d| d.id != id);
     persist_downloads(core);
     pump_download_queue(core);
     Ok(())
@@ -1258,22 +1345,25 @@ pub async fn pick_download_dir(core: Arc<AppCore>) -> Result<Option<String>, Str
 
 pub fn open_path_in_explorer(path: &str) -> Result<(), String> {
     let p = PathBuf::from(path);
-    let target = if p.is_file() {
-        p.parent().map(|d| d.to_path_buf()).unwrap_or(p)
-    } else {
-        p
-    };
-    if !target.exists() {
-        return Err("Folder does not exist yet".into());
+    if p.is_file() {
+        let mut cmd = std::process::Command::new("explorer.exe");
+        cmd.arg("/select,").arg(&p);
+        cmd.spawn().map_err(|e| e.to_string())?;
+        return Ok(());
     }
-    let mut cmd = std::process::Command::new("explorer.exe");
-    if Path::new(path).is_file() {
-        cmd.arg("/select,").arg(path);
-    } else {
-        cmd.arg(target);
+    if p.is_dir() {
+        let mut cmd = std::process::Command::new("explorer.exe");
+        cmd.arg(&p);
+        cmd.spawn().map_err(|e| e.to_string())?;
+        return Ok(());
     }
-    cmd.spawn().map_err(|e| e.to_string())?;
-    Ok(())
+    if let Some(parent) = p.parent().filter(|d| d.is_dir()) {
+        let mut cmd = std::process::Command::new("explorer.exe");
+        cmd.arg(parent);
+        cmd.spawn().map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+    Err("File was moved or deleted".into())
 }
 
 fn decode_lossy_line(buf: &[u8]) -> String {
@@ -1486,14 +1576,17 @@ async fn run_ytdlp_download(
 
     update_item_and_emit(app, downloads, &item.id, |d| {
         d.engine = format!("yt-dlp · {} frag", frags);
-        d.title = format!(
-            "Preparing {}",
-            Url::parse(&item.url)
-                .ok()
-                .and_then(|u| u.host_str().map(str::to_string))
-                .unwrap_or_else(|| "media".into())
-        );
+        if d.title.trim().is_empty() || d.title.starts_with("Preparing ") {
+            d.title = format!(
+                "Preparing {}",
+                Url::parse(&item.url)
+                    .ok()
+                    .and_then(|u| u.host_str().map(str::to_string))
+                    .unwrap_or_else(|| "media".into())
+            );
+        }
     });
+    persist_downloads(core);
 
     let mut cmd = Command::new(&ytdlp_path);
     #[cfg(windows)]
@@ -1523,6 +1616,8 @@ async fn run_ytdlp_download(
         .arg("download:HUSTFY|%(progress._percent_str)s|%(progress._speed_str)s|%(progress._total_bytes_estimate_str)s|%(progress._downloaded_bytes_str)s")
         .arg("--print")
         .arg("before_dl:HUSTFY_TITLE|%(title)s")
+        .arg("--print")
+        .arg("before_dl:HUSTFY_DEST|%(filepath)s")
         .arg("--print")
         .arg("after_move:HUSTFY_FILE|%(filepath)s");
 
@@ -1646,6 +1741,7 @@ async fn run_ytdlp_download(
 
     let mut out_path = String::new();
     let mut cancelled = false;
+    let mut last_persist = Instant::now();
 
     if let Some(out_stream) = stdout {
         let mut reader = BufReader::new(out_stream);
@@ -1671,6 +1767,25 @@ async fn run_ytdlp_download(
                                     update_item_and_emit(app, downloads, &item.id, |d| {
                                         d.title = clean;
                                     });
+                                    persist_downloads(core);
+                                }
+                            } else if let Some(dest) = line.strip_prefix("HUSTFY_DEST|") {
+                                let dest_trimmed = dest.trim().to_string();
+                                if !dest_trimmed.is_empty() {
+                                    let part = PathBuf::from(format!("{}.part", dest_trimmed));
+                                    core.dl_runtime.lock().unwrap().insert(
+                                        item.id.clone(),
+                                        DownloadRuntime {
+                                            part_path: part,
+                                            chunks: None,
+                                        },
+                                    );
+                                    update_item_and_emit(app, downloads, &item.id, |d| {
+                                        if d.file_path.is_empty() {
+                                            d.file_path = dest_trimmed.clone();
+                                        }
+                                    });
+                                    persist_downloads(core);
                                 }
                             } else if let Some(fp) = line.strip_prefix("HUSTFY_FILE|") {
                                 out_path = fp.trim().to_string();
@@ -1685,6 +1800,7 @@ async fn run_ytdlp_download(
                                         d.title = fname;
                                     }
                                 });
+                                persist_downloads(core);
                             } else if let Some(rest) = line.strip_prefix("HUSTFY|") {
                                 if let Some((pct, speed, total, dl)) = parse_ytdlp_progress_fields(rest) {
                                     update_item_and_emit(app, downloads, &item.id, |d| {
@@ -1699,6 +1815,10 @@ async fn run_ytdlp_download(
                                             d.downloaded_bytes = dl;
                                         }
                                     });
+                                    if last_persist.elapsed() >= Duration::from_secs(3) {
+                                        last_persist = Instant::now();
+                                        persist_downloads(core);
+                                    }
                                 }
                             }
                         }
@@ -1716,6 +1836,7 @@ async fn run_ytdlp_download(
             d.status = "paused".into();
             d.speed_bps = 0.0;
         });
+        persist_downloads(core);
         return;
     }
 
@@ -1726,6 +1847,7 @@ async fn run_ytdlp_download(
             } else {
                 0
             };
+            core.dl_runtime.lock().unwrap().remove(&item.id);
             update_item_and_emit(app, downloads, &item.id, |d| {
                 d.status = "done".into();
                 d.progress = 100.0;
@@ -1735,6 +1857,7 @@ async fn run_ytdlp_download(
                     d.downloaded_bytes = final_size;
                 }
             });
+            persist_downloads(core);
         }
         _ => {
             let pref = last_err_line.lock().unwrap().clone();
@@ -1749,6 +1872,7 @@ async fn run_ytdlp_download(
                 d.speed_bps = 0.0;
                 d.error = Some(friendly);
             });
+            persist_downloads(core);
         }
     }
 }
@@ -1825,6 +1949,16 @@ fn snapshot_chunks(
     out
 }
 
+async fn sleep_or_cancel(dur: Duration, cancel_rx: &mut watch::Receiver<bool>) -> bool {
+    if *cancel_rx.borrow() {
+        return true;
+    }
+    tokio::select! {
+        _ = cancel_rx.changed() => *cancel_rx.borrow(),
+        _ = tokio::time::sleep(dur) => false,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn download_range_sequential(
     client: &reqwest::Client,
@@ -1854,7 +1988,9 @@ async fn download_range_sequential(
                 if attempt > MAX_RETRIES {
                     return Err(format!("HTTP {}", r.status()));
                 }
-                tokio::time::sleep(Duration::from_millis(500 * (1u64 << (attempt - 1)))).await;
+                if sleep_or_cancel(Duration::from_millis(500 * (1u64 << (attempt - 1))), cancel_rx).await {
+                    return Ok(true);
+                }
                 continue;
             }
             Err(e) => {
@@ -1862,7 +1998,9 @@ async fn download_range_sequential(
                 if attempt > MAX_RETRIES {
                     return Err(e.to_string());
                 }
-                tokio::time::sleep(Duration::from_millis(500 * (1u64 << (attempt - 1)))).await;
+                if sleep_or_cancel(Duration::from_millis(500 * (1u64 << (attempt - 1))), cancel_rx).await {
+                    return Ok(true);
+                }
                 continue;
             }
         };
@@ -1886,9 +2024,9 @@ async fn download_range_sequential(
                         return Ok(true);
                     }
                 }
-                next = stream.next() => {
+                next = tokio::time::timeout(Duration::from_secs(30), stream.next()) => {
                     match next {
-                        Some(Ok(bytes)) => {
+                        Ok(Some(Ok(bytes))) => {
                             for piece in bytes.chunks(WRITE_CHUNK_BYTES) {
                                 if offset > end {
                                     break;
@@ -1903,11 +2041,15 @@ async fn download_range_sequential(
                                 break;
                             }
                         }
-                        Some(Err(e)) => {
+                        Ok(Some(Err(e))) => {
                             stream_err = Some(e.to_string());
                             break;
                         }
-                        None => break,
+                        Err(_) => {
+                            stream_err = Some("Connection stalled (timeout)".into());
+                            break;
+                        }
+                        Ok(None) => break,
                     }
                 }
             }
@@ -1920,7 +2062,9 @@ async fn download_range_sequential(
         if attempt > MAX_RETRIES {
             return Err(stream_err.unwrap_or_else(|| "Incomplete range response".into()));
         }
-        tokio::time::sleep(Duration::from_millis(500 * (1u64 << (attempt - 1)))).await;
+        if sleep_or_cancel(Duration::from_millis(500 * (1u64 << (attempt - 1))), cancel_rx).await {
+            return Ok(true);
+        }
     }
     Ok(false)
 }
@@ -1939,6 +2083,13 @@ async fn run_http_download(
     initial_probe: Option<ProbeResult>,
     mut cancel_rx: watch::Receiver<bool>,
 ) {
+    let mut active_url = item.url.clone();
+    if is_resume && is_gdrive_url(&active_url) {
+        if let Ok(Some(fresh)) = resolve_gdrive_direct(&client, &active_url).await {
+            active_url = fresh.final_url;
+        }
+    }
+
     let existing_rt = if is_resume {
         runtime.lock().unwrap().get(&item.id).cloned()
     } else {
@@ -1958,10 +2109,10 @@ async fn run_http_download(
                 .as_ref()
                 .and_then(|p| p.content_disposition.as_deref())
                 .and_then(parse_content_disposition_filename)
-                .unwrap_or_else(|| filename_from_url(&item.url));
+                .unwrap_or_else(|| filename_from_url(&active_url));
 
             if total == 0 {
-                if let Ok(head) = client.head(&item.url).send().await {
+                if let Ok(head) = client.head(&active_url).send().await {
                     if let Some(cd) = head
                         .headers()
                         .get(CONTENT_DISPOSITION)
@@ -1990,7 +2141,7 @@ async fn run_http_download(
 
             if total == 0 {
                 if let Ok(probe) = client
-                    .get(&item.url)
+                    .get(&active_url)
                     .header(RANGE, "bytes=0-0")
                     .send()
                     .await
@@ -2133,6 +2284,9 @@ async fn run_http_download(
             }
         });
 
+        let shared_url = Arc::new(tokio::sync::RwLock::new(active_url.clone()));
+        let gdrive_origin = is_gdrive_url(&item.url).then(|| item.url.clone());
+
         let mut handles = Vec::new();
         for initial_slot in slot_arcs {
             if initial_slot.current.load(Ordering::Acquire) > initial_slot.end.load(Ordering::Acquire)
@@ -2141,7 +2295,8 @@ async fn run_http_download(
                 continue;
             }
             let client = client.clone();
-            let url = item.url.clone();
+            let shared_url = Arc::clone(&shared_url);
+            let gdrive_origin = gdrive_origin.clone();
             let part_path = part_path.clone();
             let slots = Arc::clone(&slots);
             let pending = Arc::clone(&pending);
@@ -2151,6 +2306,7 @@ async fn run_http_download(
 
             handles.push(tokio::spawn(async move {
                 let mut current_slot = Some(initial_slot);
+                let mut gdrive_refreshed = false;
                 while let Some(slot) = current_slot.take() {
                     let mut offset = slot.current.load(Ordering::Acquire);
                     let mut retries = 0u32;
@@ -2166,8 +2322,9 @@ async fn run_http_download(
                             return Ok::<bool, String>(true);
                         }
 
+                        let req_url = shared_url.read().await.clone();
                         let range_header = format!("bytes={}-{}", offset, cur_end);
-                        let resp = match client.get(&url).header(RANGE, range_header).send().await {
+                        let resp = match client.get(&req_url).header(RANGE, range_header).send().await {
                             Ok(r) => r,
                             Err(e) => {
                                 retries += 1;
@@ -2175,22 +2332,49 @@ async fn run_http_download(
                                     let _ = worker_abort.send(true);
                                     return Err(e.to_string());
                                 }
-                                tokio::time::sleep(Duration::from_millis(
-                                    500 * (1u64 << (retries - 1)),
-                                ))
-                                .await;
+                                if sleep_or_cancel(
+                                    Duration::from_millis(500 * (1u64 << (retries - 1))),
+                                    &mut rx,
+                                )
+                                .await
+                                {
+                                    return Ok(true);
+                                }
                                 continue;
                             }
                         };
 
                         let status = resp.status();
+                        let is_html = resp
+                            .headers()
+                            .get(CONTENT_TYPE)
+                            .and_then(|v| v.to_str().ok())
+                            .map(|ct| ct.to_ascii_lowercase().contains("text/html"))
+                            .unwrap_or(false);
+                        if (status == StatusCode::FORBIDDEN || status == StatusCode::GONE || is_html)
+                            && !gdrive_refreshed
+                        {
+                            if let Some(ref origin) = gdrive_origin {
+                                gdrive_refreshed = true;
+                                if let Ok(Some(fresh)) = resolve_gdrive_direct(&client, origin).await {
+                                    *shared_url.write().await = fresh.final_url;
+                                    continue;
+                                }
+                            }
+                        }
                         if status == StatusCode::TOO_MANY_REQUESTS
                             || status == StatusCode::SERVICE_UNAVAILABLE
                         {
                             rl_hits += 1;
                             if rl_hits <= 2 {
-                                tokio::time::sleep(Duration::from_secs(1u64 << (rl_hits - 1)))
-                                    .await;
+                                if sleep_or_cancel(
+                                    Duration::from_secs(1u64 << (rl_hits - 1)),
+                                    &mut rx,
+                                )
+                                .await
+                                {
+                                    return Ok(true);
+                                }
                                 continue;
                             }
                             let other_active = slots.lock().unwrap().iter().any(|s| {
@@ -2221,7 +2405,9 @@ async fn run_http_download(
                                 let _ = worker_abort.send(true);
                                 return Err(format!("HTTP {}", status));
                             }
-                            tokio::time::sleep(Duration::from_secs(2)).await;
+                            if sleep_or_cancel(Duration::from_secs(2), &mut rx).await {
+                                return Ok(true);
+                            }
                             continue;
                         }
 
@@ -2256,9 +2442,9 @@ async fn run_http_download(
                                         return Ok(true);
                                     }
                                 }
-                                next = stream.next() => {
+                                next = tokio::time::timeout(Duration::from_secs(30), stream.next()) => {
                                     match next {
-                                        Some(Ok(bytes)) => {
+                                        Ok(Some(Ok(bytes))) => {
                                             for piece in bytes.chunks(WRITE_CHUNK_BYTES) {
                                                 let limit = slot.end.load(Ordering::Acquire);
                                                 if offset > limit {
@@ -2283,11 +2469,15 @@ async fn run_http_download(
                                                 break;
                                             }
                                         }
-                                        Some(Err(e)) => {
+                                        Ok(Some(Err(e))) => {
                                             stream_err = Some(e.to_string());
                                             break;
                                         }
-                                        None => break,
+                                        Err(_) => {
+                                            stream_err = Some("Connection stalled (timeout)".into());
+                                            break;
+                                        }
+                                        Ok(None) => break,
                                     }
                                 }
                             }
@@ -2308,8 +2498,14 @@ async fn run_http_download(
                             return Err(stream_err
                                 .unwrap_or_else(|| "Connection closed prematurely".into()));
                         }
-                        tokio::time::sleep(Duration::from_millis(500 * (1u64 << (retries - 1))))
-                            .await;
+                        if sleep_or_cancel(
+                            Duration::from_millis(500 * (1u64 << (retries - 1))),
+                            &mut rx,
+                        )
+                        .await
+                        {
+                            return Ok(true);
+                        }
                     }
 
                     current_slot = claim_or_steal_work(&slots, &pending);
@@ -2379,9 +2575,10 @@ async fn run_http_download(
                 let Some(chunk) = next_chunk else {
                     break;
                 };
+                let seq_url = shared_url.read().await.clone();
                 match download_range_sequential(
                     &client,
-                    &item.url,
+                    &seq_url,
                     &part_path,
                     chunk.clone(),
                     &total_done,
@@ -2490,73 +2687,7 @@ async fn run_http_download(
         return;
     }
 
-    // Single-stream fallback (servers without Range support or files < 1 MB)
-    let mut existing_len = if is_resume {
-        fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0)
-    } else {
-        0
-    };
-    let mut req = client.get(&item.url);
-    if existing_len > 0 {
-        req = req.header(RANGE, format!("bytes={}-", existing_len));
-    }
-
-    let resp = match req.send().await {
-        Ok(r) if r.status().is_success() => r,
-        Ok(r) => {
-            cancels.lock().unwrap().remove(&item.id);
-            update_item_and_emit(&app, &downloads, &item.id, |d| {
-                d.status = "error".into();
-                d.error = Some(if r.status() == StatusCode::UNAUTHORIZED {
-                    "Private or login-required link — Hustfy only downloads public links.".into()
-                } else {
-                    format!("HTTP {}", r.status())
-                });
-            });
-            return;
-        }
-        Err(e) => {
-            cancels.lock().unwrap().remove(&item.id);
-            update_item_and_emit(&app, &downloads, &item.id, |d| {
-                d.status = "error".into();
-                d.error = Some(e.to_string());
-            });
-            return;
-        }
-    };
-
-    let append_mode = existing_len > 0 && resp.status() == StatusCode::PARTIAL_CONTENT;
-    if !append_mode {
-        existing_len = 0;
-    }
-    let total = if total_bytes > 0 {
-        total_bytes
-    } else {
-        resp.content_length().map(|l| l + existing_len).unwrap_or(0)
-    };
-
-    let file_res = if append_mode {
-        OpenOptions::new().create(true).append(true).open(&part_path)
-    } else {
-        OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(&part_path)
-    };
-    let file = match file_res {
-        Ok(f) => f,
-        Err(e) => {
-            cancels.lock().unwrap().remove(&item.id);
-            update_item_and_emit(&app, &downloads, &item.id, |d| {
-                d.status = "error".into();
-                d.error = Some(e.to_string());
-            });
-            return;
-        }
-    };
-    let mut writer = BufWriter::with_capacity(FILE_BUFFER_BYTES, file);
-
+    // Single-stream fallback (servers without Range support or files < 1 MB) with auto-retry
     runtime.lock().unwrap().insert(
         item.id.clone(),
         DownloadRuntime {
@@ -2565,68 +2696,215 @@ async fn run_http_download(
         },
     );
 
-    let mut downloaded = existing_len;
-    let mut last_bytes = downloaded;
-    let mut last_emit = Instant::now();
-    let mut stream = resp.bytes_stream();
+    let mut total = total_bytes;
+    let mut downloaded = if is_resume {
+        fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0)
+    } else {
+        0
+    };
+    let mut attempt = 0u32;
+    let mut reset_416_once = false;
+    let mut gdrive_refreshed = false;
     let mut cancelled = false;
+    let mut last_err: Option<String> = None;
 
     loop {
-        tokio::select! {
-            _ = cancel_rx.changed() => {
-                if *cancel_rx.borrow() {
+        if *cancel_rx.borrow() {
+            cancelled = true;
+            break;
+        }
+        let mut existing_len = if attempt > 0 || is_resume {
+            fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0)
+        } else {
+            0
+        };
+        let mut req = client.get(&active_url);
+        if existing_len > 0 {
+            req = req.header(RANGE, format!("bytes={}-", existing_len));
+        }
+
+        let resp = match req.send().await {
+            Ok(r) => r,
+            Err(e) => {
+                attempt += 1;
+                if attempt > MAX_RETRIES {
+                    last_err = Some(e.to_string());
+                    break;
+                }
+                if sleep_or_cancel(Duration::from_secs(1u64 << (attempt - 1)), &mut cancel_rx).await {
                     cancelled = true;
                     break;
                 }
+                continue;
             }
-            next = stream.next() => {
-                match next {
-                    Some(Ok(bytes)) => {
-                        if let Err(e) = writer.write_all(&bytes) {
-                            cancels.lock().unwrap().remove(&item.id);
-                            update_item_and_emit(&app, &downloads, &item.id, |d| {
-                                d.status = "error".into();
-                                d.error = Some(e.to_string());
-                            });
-                            return;
-                        }
-                        downloaded += bytes.len() as u64;
-                        if last_emit.elapsed() >= Duration::from_millis(200) {
-                            let dt = last_emit.elapsed().as_secs_f64().max(0.001);
-                            let speed = (downloaded.saturating_sub(last_bytes)) as f64 / dt;
-                            last_bytes = downloaded;
-                            last_emit = Instant::now();
-                            let pct = if total > 0 {
-                                (downloaded as f64 / total as f64 * 100.0).clamp(0.0, 100.0)
-                            } else {
-                                0.0
-                            };
-                            update_item_and_emit(&app, &downloads, &item.id, |d| {
-                                d.downloaded_bytes = downloaded;
-                                d.total_bytes = total;
-                                d.progress = pct;
-                                d.speed_bps = speed;
-                            });
-                        }
+        };
+
+        let status = resp.status();
+        if status == StatusCode::RANGE_NOT_SATISFIABLE {
+            if total > 0 && existing_len >= total {
+                downloaded = existing_len;
+                last_err = None;
+                break;
+            }
+            if !reset_416_once {
+                reset_416_once = true;
+                let _ = fs::remove_file(&part_path);
+                downloaded = 0;
+                continue;
+            }
+            last_err = Some("HTTP 416 Range Not Satisfiable".into());
+            break;
+        }
+
+        let is_html = resp
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(|ct| ct.to_ascii_lowercase().contains("text/html"))
+            .unwrap_or(false);
+        if (status == StatusCode::FORBIDDEN || status == StatusCode::GONE || is_html)
+            && is_gdrive_url(&item.url)
+            && !gdrive_refreshed
+        {
+            gdrive_refreshed = true;
+            if let Ok(Some(fresh)) = resolve_gdrive_direct(&client, &item.url).await {
+                active_url = fresh.final_url;
+                continue;
+            }
+        }
+
+        if status == StatusCode::UNAUTHORIZED {
+            last_err = Some(
+                "Private or login-required link — Hustfy only downloads public links.".into(),
+            );
+            break;
+        }
+        if !status.is_success() {
+            if (status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS)
+                && attempt < MAX_RETRIES
+            {
+                attempt += 1;
+                if sleep_or_cancel(Duration::from_secs(1u64 << (attempt - 1)), &mut cancel_rx).await {
+                    cancelled = true;
+                    break;
+                }
+                continue;
+            }
+            last_err = Some(format!("HTTP {}", status));
+            break;
+        }
+
+        let append_mode = existing_len > 0 && status == StatusCode::PARTIAL_CONTENT;
+        if !append_mode {
+            existing_len = 0;
+        }
+        if total == 0 {
+            total = resp.content_length().map(|l| l + existing_len).unwrap_or(0);
+        }
+
+        let file_res = if append_mode {
+            OpenOptions::new().create(true).append(true).open(&part_path)
+        } else {
+            OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&part_path)
+        };
+        let file = match file_res {
+            Ok(f) => f,
+            Err(e) => {
+                last_err = Some(e.to_string());
+                break;
+            }
+        };
+        let mut writer = BufWriter::with_capacity(FILE_BUFFER_BYTES, file);
+
+        downloaded = existing_len;
+        let mut last_bytes = downloaded;
+        let mut last_emit = Instant::now();
+        let mut stream = resp.bytes_stream();
+        let mut stream_err: Option<String> = None;
+
+        loop {
+            tokio::select! {
+                _ = cancel_rx.changed() => {
+                    if *cancel_rx.borrow() {
+                        cancelled = true;
+                        break;
                     }
-                    Some(Err(e)) => {
-                        let _ = writer.flush();
-                        cancels.lock().unwrap().remove(&item.id);
-                        update_item_and_emit(&app, &downloads, &item.id, |d| {
-                            d.status = "error".into();
-                            d.speed_bps = 0.0;
-                            d.error = Some(e.to_string());
-                        });
-                        return;
+                }
+                next = tokio::time::timeout(Duration::from_secs(30), stream.next()) => {
+                    match next {
+                        Ok(Some(Ok(bytes))) => {
+                            if let Err(e) = writer.write_all(&bytes) {
+                                last_err = Some(e.to_string());
+                                let _ = writer.flush();
+                                cancels.lock().unwrap().remove(&item.id);
+                                update_item_and_emit(&app, &downloads, &item.id, |d| {
+                                    d.status = "error".into();
+                                    d.speed_bps = 0.0;
+                                    d.error = last_err.clone();
+                                });
+                                return;
+                            }
+                            downloaded += bytes.len() as u64;
+                            if last_emit.elapsed() >= Duration::from_millis(200) {
+                                let dt = last_emit.elapsed().as_secs_f64().max(0.001);
+                                let speed = (downloaded.saturating_sub(last_bytes)) as f64 / dt;
+                                last_bytes = downloaded;
+                                last_emit = Instant::now();
+                                let pct = if total > 0 {
+                                    (downloaded as f64 / total as f64 * 100.0).clamp(0.0, 100.0)
+                                } else {
+                                    0.0
+                                };
+                                update_item_and_emit(&app, &downloads, &item.id, |d| {
+                                    d.downloaded_bytes = downloaded;
+                                    d.total_bytes = total;
+                                    d.progress = pct;
+                                    d.speed_bps = speed;
+                                });
+                            }
+                        }
+                        Ok(Some(Err(e))) => {
+                            stream_err = Some(e.to_string());
+                            break;
+                        }
+                        Err(_) => {
+                            stream_err = Some("Connection stalled (timeout)".into());
+                            break;
+                        }
+                        Ok(None) => break,
                     }
-                    None => break,
                 }
             }
         }
+
+        let _ = writer.flush();
+        drop(writer);
+
+        if cancelled {
+            break;
+        }
+        let incomplete = total > 0 && downloaded < total;
+        if stream_err.is_none() && !incomplete {
+            last_err = None;
+            break;
+        }
+        attempt += 1;
+        if attempt > MAX_RETRIES {
+            last_err = Some(
+                stream_err.unwrap_or_else(|| "Connection closed prematurely".into()),
+            );
+            break;
+        }
+        if sleep_or_cancel(Duration::from_secs(1u64 << (attempt - 1)), &mut cancel_rx).await {
+            cancelled = true;
+            break;
+        }
     }
 
-    let _ = writer.flush();
-    drop(writer);
     cancels.lock().unwrap().remove(&item.id);
 
     if cancelled {
@@ -2634,6 +2912,16 @@ async fn run_http_download(
             d.status = "paused".into();
             d.downloaded_bytes = downloaded;
             d.speed_bps = 0.0;
+        });
+        return;
+    }
+
+    if let Some(err) = last_err {
+        update_item_and_emit(&app, &downloads, &item.id, |d| {
+            d.status = "error".into();
+            d.downloaded_bytes = downloaded;
+            d.speed_bps = 0.0;
+            d.error = Some(err);
         });
         return;
     }
@@ -2829,6 +3117,150 @@ mod tests {
             parse_content_disposition_filename("attachment; filename=\"report 2026.pdf\""),
             Some("report 2026.pdf".into())
         );
+        assert_eq!(
+            parse_content_disposition_filename("attachment; filename*=UTF-8''C++_Guide.pdf"),
+            Some("C++_Guide.pdf".into())
+        );
+        assert_eq!(
+            parse_content_disposition_filename(
+                "attachment; filename*=UTF-8''B%C3%A1o%20c%C3%A1o+1.docx"
+            ),
+            Some("Báo cáo+1.docx".into())
+        );
+    }
+
+    #[test]
+    fn rewrites_google_workspace_public_export_urls() {
+        assert_eq!(
+            normalize_download_url("https://docs.google.com/document/d/abc123/edit?usp=sharing")
+                .unwrap(),
+            "https://docs.google.com/document/d/abc123/export?format=docx"
+        );
+        assert_eq!(
+            normalize_download_url("https://docs.google.com/spreadsheets/d/xyz789/view").unwrap(),
+            "https://docs.google.com/spreadsheets/d/xyz789/export?format=xlsx"
+        );
+        assert_eq!(
+            normalize_download_url("https://docs.google.com/presentation/d/ppt456/edit").unwrap(),
+            "https://docs.google.com/presentation/d/ppt456/export?format=pptx"
+        );
+    }
+
+    #[tokio::test]
+    async fn single_stream_drop_auto_retries_byte_exact() {
+        let payload: Arc<Vec<u8>> = Arc::new(
+            (0..200_000usize)
+                .map(|i| ((i.wrapping_mul(13) ^ (i >> 4)) & 0xFF) as u8)
+                .collect(),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let data = Arc::clone(&payload);
+        let server = tokio::spawn(async move {
+            let mut hit = 0usize;
+            while let Ok((mut socket, _)) = listener.accept().await {
+                hit += 1;
+                let mut buf = vec![0u8; 2048];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.starts_with("HEAD ") {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n\r\n",
+                        data.len()
+                    );
+                    let _ = socket.write_all(hdr.as_bytes()).await;
+                    continue;
+                }
+                if hit <= 2 {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n\r\n",
+                        data.len()
+                    );
+                    let _ = socket.write_all(hdr.as_bytes()).await;
+                    let _ = socket.write_all(&data[..50_000]).await;
+                    drop(socket);
+                } else {
+                    let start = req
+                        .lines()
+                        .find(|l| l.to_ascii_lowercase().starts_with("range:"))
+                        .and_then(|l| l.split('=').nth(1))
+                        .and_then(|r| r.split('-').next())
+                        .and_then(|s| s.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    let slice = &data[start..];
+                    let hdr = if start > 0 {
+                        format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {}-{}/{}\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n\r\n",
+                            slice.len(),
+                            start,
+                            data.len() - 1,
+                            data.len()
+                        )
+                    } else {
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n\r\n",
+                            slice.len()
+                        )
+                    };
+                    let _ = socket.write_all(hdr.as_bytes()).await;
+                    let _ = socket.write_all(slice).await;
+                    break;
+                }
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let dl_dir = dir.path().join("dl");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::create_dir_all(&dl_dir).unwrap();
+
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let client = reqwest::Client::builder().tcp_nodelay(true).build().unwrap();
+        let downloads = Arc::new(Mutex::new(Vec::new()));
+        let cancels = Arc::new(Mutex::new(HashMap::new()));
+        let runtime = Arc::new(Mutex::new(HashMap::new()));
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+
+        let item = DownloadItem {
+            id: "ss-retry".into(),
+            title: "small.bin".into(),
+            url: format!("http://{}/small.bin", addr),
+            engine: "Rust HTTP".into(),
+            format: "Direct HTTP".into(),
+            status: "active".into(),
+            downloaded_bytes: 0,
+            total_bytes: 0,
+            progress: 0.0,
+            speed_bps: 0.0,
+            file_path: String::new(),
+            error: None,
+            playlist: false,
+            threads: 1,
+        };
+        downloads.lock().unwrap().push(item.clone());
+        cancels.lock().unwrap().insert(item.id.clone(), cancel_tx);
+
+        run_http_download(
+            tx,
+            client,
+            Arc::clone(&downloads),
+            cancels,
+            runtime,
+            data_dir,
+            item,
+            dl_dir,
+            false,
+            None,
+            cancel_rx,
+        )
+        .await;
+        server.abort();
+
+        let done_item = downloads.lock().unwrap()[0].clone();
+        assert_eq!(done_item.status, "done", "error={:?}", done_item.error);
+        let got = fs::read(&done_item.file_path).unwrap();
+        assert_eq!(got, *payload);
     }
 
     #[test]

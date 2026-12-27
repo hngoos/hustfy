@@ -278,6 +278,170 @@ pub async fn download_and_launch_update(
     Ok(final_path)
 }
 
+pub fn is_newer_ytdlp_version(current: &str, latest: &str) -> bool {
+    let parse_parts = |s: &str| -> Option<Vec<u64>> {
+        let trimmed = s
+            .trim()
+            .trim_start_matches(['v', 'V'])
+            .split(['-', '+'])
+            .next()?
+            .trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let mut out = Vec::new();
+        for p in trimmed.split('.') {
+            out.push(p.parse::<u64>().ok()?);
+        }
+        Some(out)
+    };
+    let (Some(cur), Some(lat)) = (parse_parts(current), parse_parts(latest)) else {
+        return false;
+    };
+    let max_len = cur.len().max(lat.len());
+    for i in 0..max_len {
+        let c = *cur.get(i).unwrap_or(&0);
+        let l = *lat.get(i).unwrap_or(&0);
+        if l != c {
+            return l > c;
+        }
+    }
+    false
+}
+
+pub async fn check_and_update_ytdlp(core: Arc<AppCore>) -> Result<Option<String>, String> {
+    let ytdlp_path = crate::state::resolve_tools_dir(&core.app_data_dir)
+        .join("yt-dlp")
+        .join("yt-dlp.exe");
+    if !ytdlp_path.is_file() {
+        return Ok(None);
+    }
+    let ytdlp_busy = core
+        .downloads
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|d| d.status == "active" && d.engine.starts_with("yt-dlp"));
+    if ytdlp_busy {
+        return Ok(None);
+    }
+
+    let mut ver_cmd = tokio::process::Command::new(&ytdlp_path);
+    #[cfg(windows)]
+    ver_cmd.creation_flags(0x0800_0000);
+    ver_cmd
+        .arg("--version")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    let ver_out = tokio::time::timeout(Duration::from_secs(5), ver_cmd.output())
+        .await
+        .map_err(|_| "Timed out reading yt-dlp version".to_string())?
+        .map_err(|e| format!("Failed to run yt-dlp: {}", e))?;
+    if !ver_out.status.success() {
+        return Ok(None);
+    }
+    let current_ver = String::from_utf8_lossy(&ver_out.stdout).trim().to_string();
+
+    let resp = core
+        .http_client
+        .get("https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest")
+        .header("Accept", "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", "2022-11-28")
+        .timeout(Duration::from_secs(15))
+        .send()
+        .await
+        .map_err(|e| format!("yt-dlp update check failed: {}", e))?;
+    if !resp.status().is_success() {
+        return Err(format!("yt-dlp update check returned HTTP {}", resp.status()));
+    }
+    let body = resp
+        .text()
+        .await
+        .map_err(|e| format!("Failed to read yt-dlp release info: {}", e))?;
+    let release: GhRelease =
+        serde_json::from_str(&body).map_err(|e| format!("Invalid yt-dlp release JSON: {}", e))?;
+
+    if !is_newer_ytdlp_version(&current_ver, &release.tag_name) {
+        return Ok(None);
+    }
+
+    let asset = release
+        .assets
+        .iter()
+        .find(|a| a.name.eq_ignore_ascii_case("yt-dlp.exe"))
+        .ok_or_else(|| "yt-dlp release missing yt-dlp.exe asset".to_string())?;
+    if !is_trusted_download_url(&asset.browser_download_url) {
+        return Err("Untrusted yt-dlp download URL rejected".into());
+    }
+
+    let new_path = ytdlp_path.with_file_name("yt-dlp.exe.new");
+    let bak_path = ytdlp_path.with_file_name("yt-dlp.exe.bak");
+    let dl_resp = core
+        .http_client
+        .get(&asset.browser_download_url)
+        .send()
+        .await
+        .map_err(|e| format!("Failed to download yt-dlp: {}", e))?;
+    if !dl_resp.status().is_success() {
+        return Err(format!("yt-dlp download returned HTTP {}", dl_resp.status()));
+    }
+
+    let mut file = tokio::fs::File::create(&new_path)
+        .await
+        .map_err(|e| format!("Failed to write yt-dlp.exe.new: {}", e))?;
+    let mut stream = dl_resp.bytes_stream();
+    let mut total = 0u64;
+    while let Some(chunk) = tokio::time::timeout(Duration::from_secs(30), stream.next())
+        .await
+        .map_err(|_| {
+            let _ = fs::remove_file(&new_path);
+            "yt-dlp download timed out".to_string()
+        })?
+    {
+        let bytes = match chunk {
+            Ok(b) => b,
+            Err(e) => {
+                drop(file);
+                let _ = fs::remove_file(&new_path);
+                return Err(format!("yt-dlp stream error: {}", e));
+            }
+        };
+        if let Err(e) = file.write_all(&bytes).await {
+            drop(file);
+            let _ = fs::remove_file(&new_path);
+            return Err(format!("Failed to write yt-dlp update: {}", e));
+        }
+        total += bytes.len() as u64;
+    }
+    file.flush()
+        .await
+        .map_err(|e| format!("Failed to flush yt-dlp update: {}", e))?;
+    drop(file);
+
+    let mut magic = [0u8; 2];
+    let ok_pe = total >= 1_000_000
+        && File::open(&new_path)
+            .and_then(|mut f| f.read_exact(&mut magic))
+            .is_ok()
+        && &magic == b"MZ";
+    if !ok_pe {
+        let _ = fs::remove_file(&new_path);
+        return Err("Downloaded yt-dlp.exe failed validation".into());
+    }
+
+    let _ = fs::remove_file(&bak_path);
+    fs::rename(&ytdlp_path, &bak_path)
+        .map_err(|e| format!("Failed to replace yt-dlp.exe: {}", e))?;
+    if let Err(e) = fs::rename(&new_path, &ytdlp_path) {
+        let _ = fs::rename(&bak_path, &ytdlp_path);
+        let _ = fs::remove_file(&new_path);
+        return Err(format!("Failed to activate new yt-dlp.exe: {}", e));
+    }
+    let _ = fs::remove_file(&bak_path);
+    Ok(Some(release.tag_name))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -295,6 +459,16 @@ mod tests {
         assert!(is_newer_version("1.2.0", "v1.10.0"));
         assert!(!is_newer_version("1.0.0", "v0.9.9"));
         assert!(is_newer_version("1.0.0", "v2.0.0-beta.1"));
+    }
+
+    #[test]
+    fn compares_ytdlp_date_versions_correctly() {
+        assert!(is_newer_ytdlp_version("2026.03.17", "2026.04.01"));
+        assert!(is_newer_ytdlp_version("2026.03.17", "v2026.03.18"));
+        assert!(!is_newer_ytdlp_version("2026.03.17", "2026.03.17"));
+        assert!(!is_newer_ytdlp_version("2026.10.01", "2026.09.30"));
+        assert!(!is_newer_ytdlp_version("invalid", "2026.04.01"));
+        assert!(is_newer_ytdlp_version("2026.03.17", "2026.03.17.1"));
     }
 
     #[test]

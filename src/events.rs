@@ -13,6 +13,8 @@ pub enum CoreEvent {
         stage: String,
     },
     TrayShowWindow,
+    TrayOpenFolder,
+    TrayToggleStartup(bool),
     TrayQuit,
 }
 

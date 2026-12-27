@@ -6,7 +6,10 @@ use flate2::write::GzEncoder;
 use flate2::Compression;
 use image::codecs::jpeg::JpegEncoder;
 use image::codecs::webp::WebPEncoder;
-use image::{imageops::FilterType, DynamicImage, ExtendedColorType, ImageFormat, Rgb, RgbImage};
+use image::{
+    imageops::FilterType, metadata::Orientation, DynamicImage, ExtendedColorType, ImageDecoder,
+    ImageFormat, ImageReader, Rgb, RgbImage,
+};
 use krilla::color::rgb;
 use krilla::geom::Point;
 use krilla::num::NormalizedF32;
@@ -17,11 +20,12 @@ use krilla::Document;
 use pulldown_cmark::{Event, Parser, TagEnd};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::fs::{self, File};
-use std::io::{self, BufWriter, Cursor, Read, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Cursor, Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 use zip::write::SimpleFileOptions;
@@ -79,7 +83,11 @@ pub struct ConverterJob {
     pub error: Option<String>,
     #[serde(default)]
     pub quality_note: Option<String>,
+    #[serde(default)]
+    pub progress: Option<f32>,
 }
+
+static OFFICE_COM_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
 fn find_in_path(exe_name: &str) -> Option<PathBuf> {
     let path_var = std::env::var_os("PATH")?;
@@ -810,7 +818,60 @@ fn build_job(path: &Path, statuses: &[EngineStatus]) -> Option<ConverterJob> {
         output_path: String::new(),
         error: None,
         quality_note: None,
+        progress: None,
     })
+}
+
+fn normalized_path_key(raw: &str) -> String {
+    let p = Path::new(raw);
+    let resolved = fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let s = resolved.to_string_lossy().replace('\\', "/");
+    let stripped = s.strip_prefix("//?/").unwrap_or(&s);
+    if cfg!(windows) {
+        stripped.to_ascii_lowercase()
+    } else {
+        stripped.to_string()
+    }
+}
+
+fn same_file_path(a: &str, b: &str) -> bool {
+    normalized_path_key(a) == normalized_path_key(b)
+}
+
+fn collect_supported_files(root: &Path, depth: u8, out: &mut Vec<PathBuf>, limit: usize) {
+    if out.len() >= limit {
+        return;
+    }
+    if root.is_file() {
+        out.push(root.to_path_buf());
+        return;
+    }
+    if !root.is_dir() || depth > 4 {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(root) else {
+        return;
+    };
+    let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    paths.sort();
+    for p in paths {
+        if out.len() >= limit {
+            break;
+        }
+        let name = p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if p.is_dir() {
+            if name.starts_with('.') || name == "node_modules" || name == "target" {
+                continue;
+            }
+            collect_supported_files(&p, depth + 1, out, limit);
+        } else if p.is_file() && category_for_ext(&normalize_ext(&p)) != "Other" {
+            out.push(p);
+        }
+    }
 }
 
 pub async fn list_converter_jobs(core: Arc<AppCore>) -> Result<Vec<ConverterJob>, String> {
@@ -850,10 +911,17 @@ pub async fn add_converter_files(
     let statuses = tokio::task::spawn_blocking(detect_engines_sync)
         .await
         .map_err(|e| e.to_string())?;
+    let mut expanded = Vec::new();
+    for raw in paths {
+        collect_supported_files(Path::new(&raw), 0, &mut expanded, 200);
+    }
     let mut added = Vec::new();
     let mut guard = core.converter_jobs.lock().unwrap();
-    for raw in paths {
-        let p = PathBuf::from(raw);
+    for p in expanded {
+        let p_str = p.to_string_lossy().to_string();
+        if guard.iter().any(|j| same_file_path(&j.input_path, &p_str)) {
+            continue;
+        }
         if let Some(job) = build_job(&p, &statuses) {
             added.push(job.clone());
             guard.insert(0, job);
@@ -885,10 +953,18 @@ pub async fn set_converter_target(
     job.output_path.clear();
     job.error = None;
     job.quality_note = None;
+    job.progress = None;
     Ok(job.clone())
 }
 
+pub fn cancel_convert_job(core: &Arc<AppCore>, id: &str) {
+    if let Some(flag) = core.conv_cancels.lock().unwrap().get(id) {
+        flag.store(true, Ordering::Release);
+    }
+}
+
 pub fn remove_converter_job(core: &Arc<AppCore>, id: &str) {
+    cancel_convert_job(core, id);
     core.converter_jobs.lock().unwrap().retain(|j| j.id != id);
 }
 
@@ -906,6 +982,7 @@ fn emit_job(app: &EventTx, job: &ConverterJob) {
 fn spawn_job(
     app: EventTx,
     jobs: Arc<Mutex<Vec<ConverterJob>>>,
+    cancels: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
     output_dir: Option<PathBuf>,
     id: String,
 ) {
@@ -920,13 +997,48 @@ fn spawn_job(
         job.status = "converting".into();
         job.error = None;
         job.quality_note = None;
+        job.progress = None;
         job.clone()
     };
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    cancels
+        .lock()
+        .unwrap()
+        .insert(snapshot.id.clone(), Arc::clone(&cancel_flag));
     emit_job(&app, &snapshot);
 
     tokio::task::spawn_blocking(move || {
+        let mut last_emit = Instant::now() - Duration::from_secs(1);
+        let mut last_pct: f32 = -1.0;
+        let prog_app = app.clone();
+        let prog_jobs = Arc::clone(&jobs);
+        let prog_id = snapshot.id.clone();
+        let mut on_progress = |pct: f32| {
+            let clamped = pct.clamp(0.0, 99.9);
+            if (clamped - last_pct).abs() < 1.0 && last_emit.elapsed() < Duration::from_millis(150) {
+                return;
+            }
+            last_pct = clamped;
+            last_emit = Instant::now();
+            let maybe = {
+                let mut guard = prog_jobs.lock().unwrap();
+                guard.iter_mut().find(|j| j.id == prog_id).map(|job| {
+                    job.progress = Some(clamped);
+                    job.clone()
+                })
+            };
+            if let Some(j) = maybe {
+                emit_job(&prog_app, &j);
+            }
+        };
+
         let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            execute_conversion(&snapshot, output_dir.as_deref())
+            execute_conversion(
+                &snapshot,
+                output_dir.as_deref(),
+                &cancel_flag,
+                &mut on_progress,
+            )
         })) {
             Ok(res) => res,
             Err(payload) => {
@@ -940,6 +1052,7 @@ fn spawn_job(
                 Err(format!("Converter internal error: {}", msg))
             }
         };
+        cancels.lock().unwrap().remove(&snapshot.id);
         let updated = {
             let mut guard = jobs.lock().unwrap();
             if let Some(job) = guard.iter_mut().find(|j| j.id == snapshot.id) {
@@ -949,11 +1062,19 @@ fn spawn_job(
                         job.output_path = out.to_string_lossy().to_string();
                         job.quality_note = Some(note);
                         job.error = None;
+                        job.progress = Some(100.0);
+                    }
+                    Err(e) if e == "Cancelled" => {
+                        job.status = "ready".into();
+                        job.quality_note = None;
+                        job.error = None;
+                        job.progress = None;
                     }
                     Err(e) => {
                         job.status = "error".into();
                         job.quality_note = None;
                         job.error = Some(e);
+                        job.progress = None;
                     }
                 }
                 Some(job.clone())
@@ -992,6 +1113,7 @@ pub async fn start_convert_job(core: Arc<AppCore>, id: String) -> Result<(), Str
     spawn_job(
         core.events.clone(),
         Arc::clone(&core.converter_jobs),
+        Arc::clone(&core.conv_cancels),
         output_dir,
         id,
     );
@@ -1018,6 +1140,7 @@ pub async fn convert_all_jobs(core: Arc<AppCore>) -> Result<usize, String> {
         spawn_job(
             core.events.clone(),
             Arc::clone(&core.converter_jobs),
+            Arc::clone(&core.conv_cancels),
             output_dir.clone(),
             id,
         );
@@ -1028,6 +1151,8 @@ pub async fn convert_all_jobs(core: Arc<AppCore>) -> Result<usize, String> {
 fn execute_conversion(
     job: &ConverterJob,
     output_dir: Option<&Path>,
+    cancel: &Arc<AtomicBool>,
+    on_progress: &mut dyn FnMut(f32),
 ) -> Result<(PathBuf, String), String> {
     let src = PathBuf::from(&job.input_path);
     if !src.is_file() {
@@ -1060,6 +1185,11 @@ fn execute_conversion(
             }
         },
         "Office" => {
+            // Serialize COM automation to prevent Word/PowerPoint/Excel instance collisions.
+            let _com_guard = OFFICE_COM_LOCK
+                .get_or_init(|| Mutex::new(()))
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             let office = detect_ms_office();
             let mut last_err = String::new();
             let mut converted_note = None;
@@ -1098,7 +1228,7 @@ fn execute_conversion(
         }
         "FFmpeg" => {
             let bin = find_binary("ffmpeg").ok_or("FFmpeg not installed locally")?;
-            convert_ffmpeg(&bin, &src, &dst, &job.to_ext)?
+            convert_ffmpeg(&bin, &src, &dst, &job.to_ext, cancel, on_progress)?
         }
         other => return Err(format!("Unknown engine: {}", other)),
     };
@@ -1198,7 +1328,17 @@ fn write_image_as_pdf(img: &DynamicImage, dst: &Path) -> Result<(), String> {
 }
 
 pub fn convert_image_native(src: &Path, dst: &Path, target_ext: &str) -> Result<String, String> {
-    let img = image::open(src).map_err(|e| format!("Failed to decode image: {}", e))?;
+    let reader = ImageReader::open(src)
+        .map_err(|e| format!("Failed to open image: {}", e))?
+        .with_guessed_format()
+        .map_err(|e| format!("Failed to detect image format: {}", e))?;
+    let mut decoder = reader
+        .into_decoder()
+        .map_err(|e| format!("Failed to decode image: {}", e))?;
+    let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+    let mut img =
+        DynamicImage::from_decoder(decoder).map_err(|e| format!("Failed to decode image: {}", e))?;
+    img.apply_orientation(orientation);
     let note = match target_ext {
         "pdf" => {
             write_image_as_pdf(&img, dst)?;
@@ -2483,7 +2623,11 @@ try {
         [System.Runtime.InteropServices.Marshal]::ReleaseComObject($pres) | Out-Null
     }
     if ($null -ne $ppt) {
-        try { $ppt.Quit() } catch {}
+        try {
+            if ($ppt.Presentations.Count -eq 0) {
+                $ppt.Quit()
+            }
+        } catch {}
         [System.Runtime.InteropServices.Marshal]::ReleaseComObject($ppt) | Out-Null
     }
     [GC]::Collect()
@@ -2538,7 +2682,8 @@ try {
         other => return Err(format!("Unsupported Office source: {}", other)),
     }
 
-    if !dst.is_file() || fs::metadata(dst).map(|m| m.len()).unwrap_or(0) == 0 {
+    if !file_non_empty(dst) {
+        let _ = fs::remove_file(dst);
         return Err("MS Office produced no output file".into());
     }
     Ok("MS Office (native layout)".into())
@@ -2566,12 +2711,174 @@ fn file_non_empty(path: &Path) -> bool {
     path.is_file() && fs::metadata(path).map(|m| m.len() > 0).unwrap_or(false)
 }
 
+pub fn parse_ffmpeg_duration_secs(stderr: &str) -> Option<f64> {
+    let idx = stderr.find("Duration:")?;
+    let after = stderr[idx + 9..].trim_start();
+    let token = after.split(',').next()?.trim();
+    if token.eq_ignore_ascii_case("N/A") {
+        return None;
+    }
+    let mut parts = token.split(':');
+    let h: f64 = parts.next()?.parse().ok()?;
+    let m: f64 = parts.next()?.parse().ok()?;
+    let s: f64 = parts.next()?.parse().ok()?;
+    let total = h * 3600.0 + m * 60.0 + s;
+    (total.is_finite() && total > 0.0).then_some(total)
+}
+
+pub fn parse_ffmpeg_out_time_us(line: &str) -> Option<u64> {
+    let trimmed = line.trim();
+    if let Some(v) = trimmed.strip_prefix("out_time_us=") {
+        return v.trim().parse::<u64>().ok();
+    }
+    if let Some(v) = trimmed.strip_prefix("out_time_ms=") {
+        return v.trim().parse::<u64>().ok();
+    }
+    None
+}
+
+fn probe_media_duration_secs(bin: &Path, src: &Path) -> Option<f64> {
+    let mut cmd = std::process::Command::new(bin);
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd.args(["-hide_banner", "-i"])
+        .arg(src)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped());
+    let mut child = cmd.spawn().ok()?;
+    let stderr = child.stderr.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut s = String::new();
+        let mut r = BufReader::new(stderr);
+        let _ = r.read_to_string(&mut s);
+        s
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break;
+            }
+        }
+    }
+    let text = reader.join().ok()?;
+    parse_ffmpeg_duration_secs(&text)
+}
+
+fn run_ffmpeg_with_progress(
+    mut cmd: std::process::Command,
+    dst: &Path,
+    duration_secs: Option<f64>,
+    cancel: &Arc<AtomicBool>,
+    on_progress: &mut dyn FnMut(f32),
+) -> Result<(), String> {
+    if cancel.load(Ordering::Acquire) {
+        let _ = fs::remove_file(dst);
+        return Err("Cancelled".into());
+    }
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd.args(["-progress", "pipe:1", "-nostats"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to start FFmpeg: {}", e))?;
+
+    let err_handle = child.stderr.take().map(|mut s| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = s.read_to_end(&mut buf);
+            buf
+        })
+    });
+
+    let progress_tenths = Arc::new(AtomicU32::new(u32::MAX));
+    let pt_clone = Arc::clone(&progress_tenths);
+    let out_handle = child.stdout.take().map(|s| {
+        std::thread::spawn(move || {
+            let reader = BufReader::new(s);
+            for line in reader.lines().map_while(Result::ok) {
+                if let (Some(dur), Some(us)) = (duration_secs, parse_ffmpeg_out_time_us(&line)) {
+                    if dur > 0.0 {
+                        let pct = ((us as f64 / 1_000_000.0) / dur * 100.0).clamp(0.0, 99.9);
+                        pt_clone.store((pct * 10.0) as u32, Ordering::Release);
+                    }
+                }
+            }
+        })
+    });
+
+    let mut last_seen = u32::MAX;
+    let status = loop {
+        if cancel.load(Ordering::Acquire) {
+            let _ = child.kill();
+            let _ = child.wait();
+            if let Some(h) = out_handle {
+                let _ = h.join();
+            }
+            if let Some(h) = err_handle {
+                let _ = h.join();
+            }
+            let _ = fs::remove_file(dst);
+            return Err("Cancelled".into());
+        }
+        let cur = progress_tenths.load(Ordering::Acquire);
+        if cur != u32::MAX && cur != last_seen {
+            last_seen = cur;
+            on_progress(cur as f32 / 10.0);
+        }
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => std::thread::sleep(Duration::from_millis(100)),
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = fs::remove_file(dst);
+                return Err(format!("FFmpeg wait error: {}", e));
+            }
+        }
+    };
+
+    if let Some(h) = out_handle {
+        let _ = h.join();
+    }
+    let stderr_bytes = err_handle.and_then(|h| h.join().ok()).unwrap_or_default();
+    if !status.success() {
+        let _ = fs::remove_file(dst);
+        let stderr = String::from_utf8_lossy(&stderr_bytes);
+        let msg = stderr
+            .lines()
+            .rev()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("conversion failed");
+        return Err(format!("FFmpeg: {}", msg));
+    }
+    if !file_non_empty(dst) {
+        let _ = fs::remove_file(dst);
+        return Err("FFmpeg produced no output file".into());
+    }
+    Ok(())
+}
+
 pub fn convert_ffmpeg(
     bin: &Path,
     src: &Path,
     dst: &Path,
     target_ext: &str,
+    cancel: &Arc<AtomicBool>,
+    on_progress: &mut dyn FnMut(f32),
 ) -> Result<String, String> {
+    let duration_secs = probe_media_duration_secs(bin, src);
     match target_ext {
         "mp4" | "mov" | "mkv" | "m4v" | "ts" | "webm" | "avi" => {
             let mut remux = std::process::Command::new(bin);
@@ -2584,10 +2891,13 @@ pub fn convert_ffmpeg(
                 remux.args(["-movflags", "+faststart"]);
             }
             remux.arg(dst);
-            if run_cmd_checked(remux, "FFmpeg").is_ok() && file_non_empty(dst) {
-                return Ok("Lossless remux (-c copy)".into());
+            match run_ffmpeg_with_progress(remux, dst, duration_secs, cancel, on_progress) {
+                Ok(()) => return Ok("Lossless remux (-c copy)".into()),
+                Err(e) if e == "Cancelled" => return Err(e),
+                Err(_) => {
+                    let _ = fs::remove_file(dst);
+                }
             }
-            let _ = fs::remove_file(dst);
 
             let mut cmd = std::process::Command::new(bin);
             cmd.arg("-y").arg("-i").arg(src).args(["-map", "0:v?", "-map", "0:a?"]);
@@ -2630,10 +2940,19 @@ pub fn convert_ffmpeg(
                         "copy",
                     ]);
                     copy_audio.arg(dst);
-                    if run_cmd_checked(copy_audio, "FFmpeg").is_ok() && file_non_empty(dst) {
-                        return Ok("HQ re-encode (CRF 18)".into());
+                    match run_ffmpeg_with_progress(
+                        copy_audio,
+                        dst,
+                        duration_secs,
+                        cancel,
+                        on_progress,
+                    ) {
+                        Ok(()) => return Ok("HQ re-encode (CRF 18)".into()),
+                        Err(e) if e == "Cancelled" => return Err(e),
+                        Err(_) => {
+                            let _ = fs::remove_file(dst);
+                        }
                     }
-                    let _ = fs::remove_file(dst);
                     cmd.args([
                         "-c:v",
                         "libx264",
@@ -2670,7 +2989,7 @@ pub fn convert_ffmpeg(
                 _ => "HQ re-encode",
             };
             cmd.arg(dst);
-            run_cmd_checked(cmd, "FFmpeg")?;
+            run_ffmpeg_with_progress(cmd, dst, duration_secs, cancel, on_progress)?;
             Ok(note.into())
         }
         "wav" => {
@@ -2680,7 +2999,7 @@ pub fn convert_ffmpeg(
                 .arg(src)
                 .args(["-vn", "-c:a", "pcm_s16le"])
                 .arg(dst);
-            run_cmd_checked(cmd, "FFmpeg")?;
+            run_ffmpeg_with_progress(cmd, dst, duration_secs, cancel, on_progress)?;
             Ok("Lossless PCM".into())
         }
         "flac" => {
@@ -2690,7 +3009,7 @@ pub fn convert_ffmpeg(
                 .arg(src)
                 .args(["-vn", "-c:a", "flac", "-compression_level", "5"])
                 .arg(dst);
-            run_cmd_checked(cmd, "FFmpeg")?;
+            run_ffmpeg_with_progress(cmd, dst, duration_secs, cancel, on_progress)?;
             Ok("Lossless FLAC".into())
         }
         "m4a" | "aac" => {
@@ -2703,10 +3022,13 @@ pub fn convert_ffmpeg(
                 copy.args(["-movflags", "+faststart"]);
             }
             copy.arg(dst);
-            if run_cmd_checked(copy, "FFmpeg").is_ok() && file_non_empty(dst) {
-                return Ok("Stream copy (lossless)".into());
+            match run_ffmpeg_with_progress(copy, dst, duration_secs, cancel, on_progress) {
+                Ok(()) => return Ok("Stream copy (lossless)".into()),
+                Err(e) if e == "Cancelled" => return Err(e),
+                Err(_) => {
+                    let _ = fs::remove_file(dst);
+                }
             }
-            let _ = fs::remove_file(dst);
             let mut cmd = std::process::Command::new(bin);
             cmd.arg("-y")
                 .arg("-i")
@@ -2716,7 +3038,7 @@ pub fn convert_ffmpeg(
                 cmd.args(["-movflags", "+faststart"]);
             }
             cmd.arg(dst);
-            run_cmd_checked(cmd, "FFmpeg")?;
+            run_ffmpeg_with_progress(cmd, dst, duration_secs, cancel, on_progress)?;
             Ok("AAC 256k".into())
         }
         "mp3" => {
@@ -2726,7 +3048,7 @@ pub fn convert_ffmpeg(
                 .arg(src)
                 .args(["-vn", "-c:a", "libmp3lame", "-q:a", "0"])
                 .arg(dst);
-            run_cmd_checked(cmd, "FFmpeg")?;
+            run_ffmpeg_with_progress(cmd, dst, duration_secs, cancel, on_progress)?;
             Ok("MP3 V0 (~245-320k)".into())
         }
         "opus" => {
@@ -2736,7 +3058,7 @@ pub fn convert_ffmpeg(
                 .arg(src)
                 .args(["-vn", "-c:a", "libopus", "-b:a", "192k"])
                 .arg(dst);
-            run_cmd_checked(cmd, "FFmpeg")?;
+            run_ffmpeg_with_progress(cmd, dst, duration_secs, cancel, on_progress)?;
             Ok("Opus 192k".into())
         }
         "ogg" => {
@@ -2746,7 +3068,7 @@ pub fn convert_ffmpeg(
                 .arg(src)
                 .args(["-vn", "-c:a", "libvorbis", "-q:a", "8"])
                 .arg(dst);
-            run_cmd_checked(cmd, "FFmpeg")?;
+            run_ffmpeg_with_progress(cmd, dst, duration_secs, cancel, on_progress)?;
             Ok("Vorbis Q8".into())
         }
         "gif" => {
@@ -2759,7 +3081,7 @@ pub fn convert_ffmpeg(
                     "fps=12,scale=640:-1:flags=lanczos,split[s0][s1];[s0]palettegen[p];[s1][p]paletteuse",
                 ])
                 .arg(dst);
-            run_cmd_checked(cmd, "FFmpeg")?;
+            run_ffmpeg_with_progress(cmd, dst, duration_secs, cancel, on_progress)?;
             Ok("HQ Palette GIF".into())
         }
         "avif" => {
@@ -2769,13 +3091,13 @@ pub fn convert_ffmpeg(
                 .arg(src)
                 .args(["-c:v", "libaom-av1", "-crf", "22", "-still-picture", "1"])
                 .arg(dst);
-            run_cmd_checked(cmd, "FFmpeg")?;
+            run_ffmpeg_with_progress(cmd, dst, duration_secs, cancel, on_progress)?;
             Ok("AVIF HQ".into())
         }
         _ => {
             let mut cmd = std::process::Command::new(bin);
             cmd.arg("-y").arg("-i").arg(src).arg(dst);
-            run_cmd_checked(cmd, "FFmpeg")?;
+            run_ffmpeg_with_progress(cmd, dst, duration_secs, cancel, on_progress)?;
             Ok("Converted".into())
         }
     }
@@ -2965,13 +3287,55 @@ mod tests {
         .arg(&src_mp4);
         run_cmd_checked(gen, "FFmpeg gen").unwrap();
 
-        let mov_note = convert_ffmpeg(&ffmpeg, &src_mp4, &dst_mov, "mov").unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut noop = |_p: f32| {};
+        let mov_note = convert_ffmpeg(&ffmpeg, &src_mp4, &dst_mov, "mov", &cancel, &mut noop).unwrap();
         assert!(mov_note.contains("Lossless remux"), "note={}", mov_note);
         assert!(file_non_empty(&dst_mov));
 
-        let wav_note = convert_ffmpeg(&ffmpeg, &src_mp4, &dst_wav, "wav").unwrap();
+        let wav_note = convert_ffmpeg(&ffmpeg, &src_mp4, &dst_wav, "wav", &cancel, &mut noop).unwrap();
         assert_eq!(wav_note, "Lossless PCM");
         assert!(fs::read(&dst_wav).unwrap().starts_with(b"RIFF"));
+    }
+
+    #[test]
+    fn parses_ffmpeg_duration_and_out_time() {
+        assert_eq!(
+            parse_ffmpeg_duration_secs("  Duration: 00:02:05.50, start: 0.000000, bitrate: 100 kb/s"),
+            Some(125.5)
+        );
+        assert_eq!(parse_ffmpeg_duration_secs("  Duration: N/A, start: 0"), None);
+        assert_eq!(parse_ffmpeg_out_time_us("out_time_us=12500000"), Some(12_500_000));
+        assert_eq!(parse_ffmpeg_out_time_us("out_time_ms=4000000"), Some(4_000_000));
+        assert_eq!(parse_ffmpeg_out_time_us("frame=42"), None);
+    }
+
+    #[test]
+    fn deduplicates_paths_and_filters_dropped_folders() {
+        let dir = tempdir().unwrap();
+        let img = dir.path().join("photo.png");
+        let exe = dir.path().join("ignored.exe");
+        let hidden = dir.path().join(".git");
+        let nested = dir.path().join("sub");
+        fs::create_dir_all(&hidden).unwrap();
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(&img, b"x").unwrap();
+        fs::write(&exe, b"y").unwrap();
+        fs::write(hidden.join("secret.txt"), b"z").unwrap();
+        let sub_md = nested.join("note.md");
+        fs::write(&sub_md, b"hi").unwrap();
+
+        let mut found = Vec::new();
+        collect_supported_files(dir.path(), 0, &mut found, 200);
+        let names: Vec<String> = found
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(names, vec!["photo.png", "note.md"]);
+        assert!(same_file_path(
+            &img.to_string_lossy(),
+            &img.to_string_lossy().replace('\\', "/")
+        ));
     }
 
     #[test]

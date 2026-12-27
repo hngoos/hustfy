@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::watch;
@@ -77,6 +78,10 @@ pub struct AppConfig {
     pub last_route: String,
     #[serde(default)]
     pub dl_threads: u8, // 0 = Auto, 8, 16, 32
+    #[serde(default = "AppConfig::default_window_width")]
+    pub window_width: f32,
+    #[serde(default = "AppConfig::default_window_height")]
+    pub window_height: f32,
 }
 
 impl AppConfig {
@@ -86,6 +91,14 @@ impl AppConfig {
 
     pub fn default_last_route() -> String {
         "downloads".into()
+    }
+
+    pub fn default_window_width() -> f32 {
+        1040.0
+    }
+
+    pub fn default_window_height() -> f32 {
+        680.0
     }
 
     pub fn default_download_dir() -> String {
@@ -118,6 +131,16 @@ impl AppConfig {
             0 | 8 | 16 | 32 => self.dl_threads,
             _ => 0,
         };
+        self.window_width = if self.window_width.is_finite() {
+            self.window_width.clamp(820.0, 3840.0)
+        } else {
+            Self::default_window_width()
+        };
+        self.window_height = if self.window_height.is_finite() {
+            self.window_height.clamp(520.0, 2160.0)
+        } else {
+            Self::default_window_height()
+        };
         self
     }
 }
@@ -129,6 +152,8 @@ impl Default for AppConfig {
             download_dir: Self::default_download_dir(),
             last_route: Self::default_last_route(),
             dl_threads: 0,
+            window_width: Self::default_window_width(),
+            window_height: Self::default_window_height(),
         }
     }
 }
@@ -140,6 +165,7 @@ pub struct AppCore {
     pub dl_cancels: Arc<Mutex<HashMap<String, watch::Sender<bool>>>>,
     pub dl_runtime: Arc<Mutex<HashMap<String, DownloadRuntime>>>,
     pub converter_jobs: Arc<Mutex<Vec<ConverterJob>>>,
+    pub conv_cancels: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
     pub app_data_dir: PathBuf,
     pub events: EventTx,
 }
@@ -164,6 +190,7 @@ impl AppCore {
             .pool_max_idle_per_host(32)
             .pool_idle_timeout(Duration::from_secs(60))
             .connect_timeout(Duration::from_secs(20))
+            .read_timeout(Duration::from_secs(30))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
 
@@ -176,6 +203,7 @@ impl AppCore {
             dl_cancels: Arc::new(Mutex::new(HashMap::new())),
             dl_runtime: Arc::new(Mutex::new(runtimes)),
             converter_jobs: Arc::new(Mutex::new(Vec::new())),
+            conv_cancels: Arc::new(Mutex::new(HashMap::new())),
             app_data_dir,
             events,
         }
@@ -222,20 +250,37 @@ mod tests {
             last_route: "library".into(),
             download_dir: "  ".into(),
             dl_threads: 12,
+            window_width: f32::NAN,
+            window_height: 99999.0,
         }
         .normalize();
         assert_eq!(cfg.theme, "dark");
         assert_eq!(cfg.last_route, "downloads");
         assert!(!cfg.download_dir.trim().is_empty());
         assert_eq!(cfg.dl_threads, 0);
+        assert_eq!(cfg.window_width, 1040.0);
+        assert_eq!(cfg.window_height, 2160.0);
 
         let cfg2 = AppConfig {
             last_route: "converter".into(),
             dl_threads: 16,
+            window_width: 100.0,
+            window_height: 100.0,
             ..Default::default()
         }
         .normalize();
         assert_eq!(cfg2.last_route, "converter");
         assert_eq!(cfg2.dl_threads, 16);
+        assert_eq!(cfg2.window_width, 820.0);
+        assert_eq!(cfg2.window_height, 520.0);
+    }
+
+    #[test]
+    fn loads_v101_config_with_default_window_size() {
+        let v101 = r#"{"theme":"dark","download_dir":"C:\\DL","last_route":"downloads","dl_threads":8}"#;
+        let parsed: AppConfig = serde_json::from_str(v101).unwrap();
+        let cfg = parsed.normalize();
+        assert_eq!(cfg.window_width, 1040.0);
+        assert_eq!(cfg.window_height, 680.0);
     }
 }

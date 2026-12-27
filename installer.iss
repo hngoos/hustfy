@@ -99,5 +99,8 @@ begin
   if CurUninstallStep = usUninstall then
     StopHustfyProcesses(ExpandConstant('{app}'));
   if CurUninstallStep = usPostUninstall then
+  begin
+    RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'Hustfy');
     CleanTempArtifacts;
+  end;
 end;
