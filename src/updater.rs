@@ -1,0 +1,369 @@
+use crate::events::CoreEvent;
+use crate::state::AppCore;
+use futures_util::StreamExt;
+use serde::Deserialize;
+use std::fs::{self, File};
+use std::io::Read;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::io::AsyncWriteExt;
+use url::Url;
+
+pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const GITHUB_REPO: &str = "hngoos/hustfy";
+
+#[derive(Debug, Clone)]
+pub struct UpdateInfo {
+    pub current_version: String,
+    pub latest_version: String,
+    pub tag_name: String,
+    pub download_url: String,
+    pub asset_name: String,
+    pub asset_size: u64,
+    pub release_notes: String,
+    pub html_url: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhRelease {
+    tag_name: String,
+    #[serde(default)]
+    body: String,
+    #[serde(default)]
+    html_url: String,
+    #[serde(default)]
+    assets: Vec<GhAsset>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhAsset {
+    name: String,
+    browser_download_url: String,
+    #[serde(default)]
+    size: u64,
+}
+
+pub fn parse_semver(raw: &str) -> Option<(u64, u64, u64)> {
+    let trimmed = raw
+        .trim()
+        .strip_prefix('v')
+        .or_else(|| raw.trim().strip_prefix('V'))
+        .unwrap_or(raw.trim());
+    let core = trimmed.split(['-', '+']).next()?.trim();
+    if core.is_empty() {
+        return None;
+    }
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+    let patch = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch))
+}
+
+pub fn is_newer_version(current: &str, latest: &str) -> bool {
+    match (parse_semver(current), parse_semver(latest)) {
+        (Some(cur), Some(lat)) => lat > cur,
+        _ => false,
+    }
+}
+
+pub fn is_trusted_download_url(raw: &str) -> bool {
+    #[cfg(test)]
+    if raw.starts_with("http://127.0.0.1:") {
+        return true;
+    }
+    let Ok(parsed) = Url::parse(raw) else {
+        return false;
+    };
+    if parsed.scheme() != "https" {
+        return false;
+    }
+    let Some(host) = parsed.host_str().map(|h| h.to_ascii_lowercase()) else {
+        return false;
+    };
+    matches!(
+        host.as_str(),
+        "github.com" | "objects.githubusercontent.com" | "release-assets.githubusercontent.com"
+    )
+}
+
+fn sanitize_tag(tag: &str) -> String {
+    let s: String = tag
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if s.is_empty() {
+        "latest".into()
+    } else {
+        s
+    }
+}
+
+pub async fn check_for_update_from_url(
+    client: reqwest::Client,
+    api_url: &str,
+) -> Result<Option<UpdateInfo>, String> {
+    let resp = client
+        .get(api_url)
+        .header("Accept", "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", "2022-11-28")
+        .timeout(Duration::from_secs(15))
+        .send()
+        .await
+        .map_err(|e| format!("Update check failed: {}", e))?;
+
+    if resp.status() == reqwest::StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
+    if !resp.status().is_success() {
+        return Err(format!("Update check returned HTTP {}", resp.status()));
+    }
+
+    let body = resp
+        .text()
+        .await
+        .map_err(|e| format!("Failed to read update response: {}", e))?;
+    let release: GhRelease =
+        serde_json::from_str(&body).map_err(|e| format!("Invalid update response: {}", e))?;
+
+    if !is_newer_version(CURRENT_VERSION, &release.tag_name) {
+        return Ok(None);
+    }
+
+    let exe_assets: Vec<&GhAsset> = release
+        .assets
+        .iter()
+        .filter(|a| a.name.to_ascii_lowercase().ends_with(".exe"))
+        .collect();
+    let asset = exe_assets
+        .iter()
+        .copied()
+        .find(|a| a.name.to_ascii_lowercase().contains("setup"))
+        .or_else(|| exe_assets.first().copied())
+        .ok_or_else(|| "Release contains no Windows installer (.exe) asset".to_string())?;
+
+    if !is_trusted_download_url(&asset.browser_download_url) {
+        return Err("Untrusted update download URL rejected".into());
+    }
+
+    let latest_version = release
+        .tag_name
+        .trim()
+        .trim_start_matches(['v', 'V'])
+        .to_string();
+
+    Ok(Some(UpdateInfo {
+        current_version: CURRENT_VERSION.to_string(),
+        latest_version,
+        tag_name: release.tag_name,
+        download_url: asset.browser_download_url.clone(),
+        asset_name: asset.name.clone(),
+        asset_size: asset.size,
+        release_notes: release.body,
+        html_url: release.html_url,
+    }))
+}
+
+pub async fn check_for_update(client: reqwest::Client) -> Result<Option<UpdateInfo>, String> {
+    let url = format!(
+        "https://api.github.com/repos/{}/releases/latest",
+        GITHUB_REPO
+    );
+    check_for_update_from_url(client, &url).await
+}
+
+pub async fn download_and_launch_update(
+    core: Arc<AppCore>,
+    info: UpdateInfo,
+) -> Result<PathBuf, String> {
+    if !is_trusted_download_url(&info.download_url) {
+        return Err("Untrusted update download URL rejected".into());
+    }
+
+    let dir = std::env::temp_dir().join(format!("hustfy-update-{}", sanitize_tag(&info.tag_name)));
+    fs::create_dir_all(&dir).map_err(|e| format!("Failed to create update folder: {}", e))?;
+    let tmp_path = dir.join("Hustfy-Setup.exe.tmp");
+    let final_path = dir.join("Hustfy-Setup.exe");
+
+    let resp = core
+        .http_client
+        .get(&info.download_url)
+        .send()
+        .await
+        .map_err(|e| format!("Failed to download update: {}", e))?;
+    if !resp.status().is_success() {
+        return Err(format!("Update download returned HTTP {}", resp.status()));
+    }
+
+    let total = resp.content_length().unwrap_or(info.asset_size);
+    let mut file = tokio::fs::File::create(&tmp_path)
+        .await
+        .map_err(|e| format!("Failed to create installer file: {}", e))?;
+
+    let mut stream = resp.bytes_stream();
+    let mut downloaded = 0u64;
+    let mut last_emit = Instant::now();
+    let _ = core.events.send(CoreEvent::UpdateProgress(0.0));
+
+    while let Some(chunk) = stream.next().await {
+        let bytes = match chunk {
+            Ok(b) => b,
+            Err(e) => {
+                drop(file);
+                let _ = fs::remove_file(&tmp_path);
+                return Err(format!("Update stream error: {}", e));
+            }
+        };
+        if let Err(e) = file.write_all(&bytes).await {
+            drop(file);
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("Failed to write update: {}", e));
+        }
+        downloaded += bytes.len() as u64;
+        if last_emit.elapsed() >= Duration::from_millis(150) {
+            last_emit = Instant::now();
+            if total > 0 {
+                let pct = (downloaded as f64 / total as f64 * 100.0).clamp(0.0, 100.0) as f32;
+                let _ = core.events.send(CoreEvent::UpdateProgress(pct));
+            }
+        }
+    }
+    file.flush()
+        .await
+        .map_err(|e| format!("Failed to flush update: {}", e))?;
+    drop(file);
+
+    // Sanity-check downloaded file is a non-empty PE executable (MZ header).
+    let mut magic = [0u8; 2];
+    let mut check_f = File::open(&tmp_path).map_err(|e| e.to_string())?;
+    let meta_len = check_f.metadata().map(|m| m.len()).unwrap_or(0);
+    if meta_len < 2 || check_f.read_exact(&mut magic).is_err() || &magic != b"MZ" {
+        let _ = fs::remove_file(&tmp_path);
+        return Err("Downloaded update is not a valid Windows executable".into());
+    }
+    drop(check_f);
+
+    if final_path.exists() {
+        let _ = fs::remove_file(&final_path);
+    }
+    fs::rename(&tmp_path, &final_path).map_err(|e| e.to_string())?;
+    let _ = core.events.send(CoreEvent::UpdateProgress(100.0));
+
+    let mut cmd = std::process::Command::new(&final_path);
+    cmd.args([
+        "/SILENT",
+        "/SUPPRESSMSGBOXES",
+        "/NORESTART",
+        "/CLOSEAPPLICATIONS",
+        "/relaunch=1",
+    ]);
+    if let Some(exe_dir) = crate::state::exe_dir() {
+        if !crate::state::is_dev_target_dir(&exe_dir) {
+            cmd.arg(format!("/DIR={}", exe_dir.display()));
+        }
+    }
+    cmd.spawn()
+        .map_err(|e| format!("Failed to launch updater: {}", e))?;
+
+    Ok(final_path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn compares_semver_tags_correctly() {
+        assert_eq!(parse_semver("v1.0.0"), Some((1, 0, 0)));
+        assert_eq!(parse_semver("V1.2"), Some((1, 2, 0)));
+        assert_eq!(parse_semver("2.0.0-beta.1"), Some((2, 0, 0)));
+        assert_eq!(parse_semver("invalid"), None);
+        assert!(!is_newer_version("1.0.0", "v1.0.0"));
+        assert!(is_newer_version("1.0.0", "v1.0.1"));
+        assert!(is_newer_version("1.2.0", "v1.10.0"));
+        assert!(!is_newer_version("1.0.0", "v0.9.9"));
+        assert!(is_newer_version("1.0.0", "v2.0.0-beta.1"));
+    }
+
+    #[test]
+    fn validates_trusted_github_release_urls() {
+        assert!(is_trusted_download_url(
+            "https://github.com/hngoos/hustfy/releases/download/v1.1.0/Hustfy-Setup.exe"
+        ));
+        assert!(is_trusted_download_url(
+            "https://objects.githubusercontent.com/github-production-release-asset/123"
+        ));
+        assert!(is_trusted_download_url(
+            "https://release-assets.githubusercontent.com/abc"
+        ));
+        assert!(!is_trusted_download_url("http://github.com/hngoos/hustfy/releases/a.exe"));
+        assert!(!is_trusted_download_url("https://evil.example.com/Hustfy-Setup.exe"));
+    }
+
+    async fn spawn_mock_api(status_line: &'static str, body: String) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = socket.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    status_line,
+                    body.len(),
+                    body
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+            }
+        });
+        format!("http://{}/repos/hngoos/hustfy/releases/latest", addr)
+    }
+
+    #[tokio::test]
+    async fn checks_update_from_mock_release_api() {
+        let client = reqwest::Client::new();
+
+        let newer_body = r#"{
+            "tag_name": "v1.2.0",
+            "body": "Bug fixes and speed improvements",
+            "html_url": "https://github.com/hngoos/hustfy/releases/tag/v1.2.0",
+            "assets": [
+                {"name": "checksums.txt", "browser_download_url": "https://github.com/hngoos/hustfy/releases/download/v1.2.0/checksums.txt", "size": 100},
+                {"name": "Hustfy-Setup.exe", "browser_download_url": "https://github.com/hngoos/hustfy/releases/download/v1.2.0/Hustfy-Setup.exe", "size": 61000000}
+            ]
+        }"#.to_string();
+        let url_newer = spawn_mock_api("200 OK", newer_body).await;
+        let info = check_for_update_from_url(client.clone(), &url_newer)
+            .await
+            .unwrap()
+            .expect("expected update info");
+        assert_eq!(info.tag_name, "v1.2.0");
+        assert_eq!(info.latest_version, "1.2.0");
+        assert_eq!(info.asset_name, "Hustfy-Setup.exe");
+
+        let same_body = r#"{"tag_name": "v1.0.0", "assets": []}"#.to_string();
+        let url_same = spawn_mock_api("200 OK", same_body).await;
+        assert!(check_for_update_from_url(client.clone(), &url_same)
+            .await
+            .unwrap()
+            .is_none());
+
+        let url_404 = spawn_mock_api("404 Not Found", "{}".to_string()).await;
+        assert!(check_for_update_from_url(client, &url_404)
+            .await
+            .unwrap()
+            .is_none());
+    }
+}

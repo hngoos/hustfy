@@ -1,0 +1,14 @@
+use crate::converter::ConverterJob;
+use crate::downloader::DownloadItem;
+use tokio::sync::mpsc::UnboundedSender;
+
+#[derive(Debug, Clone)]
+pub enum CoreEvent {
+    DownloadUpdated(DownloadItem),
+    ConverterUpdated(ConverterJob),
+    UpdateProgress(f32),
+    TrayShowWindow,
+    TrayQuit,
+}
+
+pub type EventTx = UnboundedSender<CoreEvent>;
