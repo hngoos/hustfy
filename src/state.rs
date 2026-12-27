@@ -77,8 +77,6 @@ pub struct AppConfig {
     pub last_route: String,
     #[serde(default)]
     pub dl_threads: u8, // 0 = Auto, 8, 16, 32
-    #[serde(default)]
-    pub convert_output_dir: Option<String>,
 }
 
 impl AppConfig {
@@ -120,9 +118,6 @@ impl AppConfig {
             0 | 8 | 16 | 32 => self.dl_threads,
             _ => 0,
         };
-        self.convert_output_dir = self
-            .convert_output_dir
-            .and_then(|s| (!s.trim().is_empty()).then(|| s.trim().to_string()));
         self
     }
 }
@@ -134,7 +129,6 @@ impl Default for AppConfig {
             download_dir: Self::default_download_dir(),
             last_route: Self::default_last_route(),
             dl_threads: 0,
-            convert_output_dir: None,
         }
     }
 }
@@ -219,34 +213,29 @@ mod tests {
         assert_eq!(cfg.download_dir, r"D:\Downloads");
         assert_eq!(cfg.last_route, "downloads");
         assert_eq!(cfg.dl_threads, 0);
-        assert_eq!(cfg.convert_output_dir, None);
     }
 
     #[test]
-    fn normalizes_routes_threads_and_output_dir() {
+    fn normalizes_routes_and_threads() {
         let cfg = AppConfig {
             theme: "invalid".into(),
             last_route: "library".into(),
             download_dir: "  ".into(),
             dl_threads: 12,
-            convert_output_dir: Some("   ".into()),
         }
         .normalize();
         assert_eq!(cfg.theme, "dark");
         assert_eq!(cfg.last_route, "downloads");
         assert!(!cfg.download_dir.trim().is_empty());
         assert_eq!(cfg.dl_threads, 0);
-        assert_eq!(cfg.convert_output_dir, None);
 
         let cfg2 = AppConfig {
             last_route: "converter".into(),
             dl_threads: 16,
-            convert_output_dir: Some(r"D:\Converted".into()),
             ..Default::default()
         }
         .normalize();
         assert_eq!(cfg2.last_route, "converter");
         assert_eq!(cfg2.dl_threads, 16);
-        assert_eq!(cfg2.convert_output_dir.as_deref(), Some(r"D:\Converted"));
     }
 }

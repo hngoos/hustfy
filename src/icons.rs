@@ -1,7 +1,7 @@
 use iced::widget::svg;
 use iced::Color;
 
-fn make_svg(raw: &'static str, size: f32, color: Color) -> svg::Svg<'static> {
+fn make_svg<'a>(raw: &'static str, size: f32, color: Color) -> svg::Svg<'a> {
     svg(svg::Handle::from_memory(raw.as_bytes()))
         .width(size)
         .height(size)
@@ -19,13 +19,13 @@ const SVG_PLAY: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 2
 const SVG_REFRESH: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>"#;
 const SVG_UPLOAD: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M12 16V4"/><path d="m7 9 5-5 5 5"/><path d="M4 20h16"/></svg>"#;
 
-pub fn download(size: f32, color: Color) -> svg::Svg<'static> { make_svg(SVG_DOWNLOAD, size, color) }
-pub fn convert(size: f32, color: Color) -> svg::Svg<'static> { make_svg(SVG_CONVERT, size, color) }
-pub fn sun(size: f32, color: Color) -> svg::Svg<'static> { make_svg(SVG_SUN, size, color) }
-pub fn moon(size: f32, color: Color) -> svg::Svg<'static> { make_svg(SVG_MOON, size, color) }
-pub fn close(size: f32, color: Color) -> svg::Svg<'static> { make_svg(SVG_CLOSE, size, color) }
-pub fn folder(size: f32, color: Color) -> svg::Svg<'static> { make_svg(SVG_FOLDER, size, color) }
-pub fn pause(size: f32, color: Color) -> svg::Svg<'static> { make_svg(SVG_PAUSE, size, color) }
-pub fn play(size: f32, color: Color) -> svg::Svg<'static> { make_svg(SVG_PLAY, size, color) }
-pub fn refresh(size: f32, color: Color) -> svg::Svg<'static> { make_svg(SVG_REFRESH, size, color) }
-pub fn upload(size: f32, color: Color) -> svg::Svg<'static> { make_svg(SVG_UPLOAD, size, color) }
+pub fn download<'a>(size: f32, color: Color) -> svg::Svg<'a> { make_svg(SVG_DOWNLOAD, size, color) }
+pub fn convert<'a>(size: f32, color: Color) -> svg::Svg<'a> { make_svg(SVG_CONVERT, size, color) }
+pub fn sun<'a>(size: f32, color: Color) -> svg::Svg<'a> { make_svg(SVG_SUN, size, color) }
+pub fn moon<'a>(size: f32, color: Color) -> svg::Svg<'a> { make_svg(SVG_MOON, size, color) }
+pub fn close<'a>(size: f32, color: Color) -> svg::Svg<'a> { make_svg(SVG_CLOSE, size, color) }
+pub fn folder<'a>(size: f32, color: Color) -> svg::Svg<'a> { make_svg(SVG_FOLDER, size, color) }
+pub fn pause<'a>(size: f32, color: Color) -> svg::Svg<'a> { make_svg(SVG_PAUSE, size, color) }
+pub fn play<'a>(size: f32, color: Color) -> svg::Svg<'a> { make_svg(SVG_PLAY, size, color) }
+pub fn refresh<'a>(size: f32, color: Color) -> svg::Svg<'a> { make_svg(SVG_REFRESH, size, color) }
+pub fn upload<'a>(size: f32, color: Color) -> svg::Svg<'a> { make_svg(SVG_UPLOAD, size, color) }

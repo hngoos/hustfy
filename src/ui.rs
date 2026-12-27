@@ -3,17 +3,18 @@ use crate::theme;
 use crate::tray;
 use futures_util::stream;
 use hustfy_lib::converter::{self, ConverterJob, EngineStatus};
-use hustfy_lib::downloader::{self, DlToolStatus, DownloadItem};
+use hustfy_lib::downloader::{self, DownloadItem, LinkKind, LinkPreview};
 use hustfy_lib::events::CoreEvent;
 use hustfy_lib::state::AppCore;
 use hustfy_lib::updater::{self, UpdateInfo};
 use iced::widget::{
     button, column, container, pick_list, progress_bar, row, scrollable, space, text, text_input,
-    Column,
+    tooltip, Column,
 };
 use iced::{window, Alignment, Element, Length, Padding, Size, Subscription, Task, Theme};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 use tokio::sync::mpsc::UnboundedReceiver;
 
 static INIT_RX: OnceLock<Mutex<Option<UnboundedReceiver<CoreEvent>>>> = OnceLock::new();
@@ -53,16 +54,6 @@ pub enum DownloadFilter {
     Completed,
 }
 
-const DOWNLOAD_FORMATS: &[&str] = &[
-    "Auto",
-    "Video · Best MP4",
-    "Video · 1080p",
-    "Video · 720p",
-    "Audio · MP3",
-    "Audio · M4A",
-    "Direct HTTP",
-];
-
 const THREAD_OPTIONS: &[&str] = &["Auto", "8 thr", "16 thr", "32 thr"];
 
 fn threads_to_label(t: u8) -> String {
@@ -83,6 +74,31 @@ fn label_to_threads(label: &str) -> u8 {
     }
 }
 
+fn format_duration(secs: u64) -> String {
+    let h = secs / 3600;
+    let m = (secs % 3600) / 60;
+    let s = secs % 60;
+    if h > 0 {
+        format!("{}:{:02}:{:02}", h, m, s)
+    } else {
+        format!("{}:{:02}", m, s)
+    }
+}
+
+fn icon_tooltip<'a>(
+    target: impl Into<Element<'a, Message>>,
+    label: impl Into<String>,
+    p: theme::Palette,
+    position: tooltip::Position,
+) -> Element<'a, Message> {
+    tooltip(target, text(label.into()).size(11.5).color(p.text), position)
+        .gap(6.0)
+        .padding(6.0)
+        .delay(Duration::from_millis(220))
+        .style(theme::card_style(p))
+        .into()
+}
+
 #[derive(Debug, Clone)]
 pub enum Message {
     WindowOpened(window::Id),
@@ -95,13 +111,15 @@ pub enum Message {
     SelectRoute(Route),
     ToggleTheme,
 
-    // Downloads
+    // Downloads (2-step: inspect -> confirm)
     DownloadUrlChanged(String),
-    DownloadFormatChanged(String),
+    InspectDownloadUrl,
+    LinkInspected(Result<LinkPreview, String>),
+    PreviewFormatChanged(String),
     DownloadThreadsChanged(String),
     TogglePlaylist,
-    DlToolsDetected(Result<Vec<DlToolStatus>, String>),
-    StartDownload,
+    ClearPreview,
+    ConfirmDownload,
     DownloadStarted(Result<DownloadItem, String>),
     PauseDownload(String),
     ResumeDownload(String),
@@ -113,17 +131,12 @@ pub enum Message {
     DownloadDirPicked(Result<Option<String>, String>),
     OpenPath(String),
 
-    // Shared tool installation
-    RefreshEngines,
+    // Shared tool detection & local install
     EnginesDetected(Result<Vec<EngineStatus>, String>),
     InstallEngine(String),
     ToolInstalled(Result<String, String>),
-    DismissToolNotice,
 
     // Converter
-    PickConvertOutputDir,
-    ConvertOutputDirPicked(Result<Option<String>, String>),
-    ResetConvertOutputDir,
     PickConverterFiles,
     ConverterFilesAdded(Result<Vec<ConverterJob>, String>),
     SetConverterTarget { id: String, target: String },
@@ -148,25 +161,26 @@ pub struct App {
     route: Route,
     dark: bool,
 
-    // Download Manager state
+    // Shared output folder & Download Manager state
     download_dir: String,
     dl_url: String,
-    dl_format: String,
+    dl_inspecting: bool,
+    dl_preview: Option<LinkPreview>,
+    dl_preview_format: String,
     dl_threads: u8,
     dl_playlist: bool,
     dl_filter: DownloadFilter,
-    dl_tools: Vec<DlToolStatus>,
     downloads: Vec<DownloadItem>,
     dl_error: Option<String>,
 
-    // Shared tool install feedback
+    // Local tool install state (LibreOffice 1-click)
     installing_tool: Option<String>,
-    tool_notice: Option<String>,
+    tool_install_progress: f32,
+    tool_install_stage: String,
 
     // Converter state
     engines: Vec<EngineStatus>,
     jobs: Vec<ConverterJob>,
-    convert_output_dir: Option<String>,
     drag_hover: bool,
     conv_error: Option<String>,
 
@@ -187,8 +201,8 @@ fn load_window_icon() -> Option<window::Icon> {
 
 fn open_main_window() -> Task<Message> {
     let settings = window::Settings {
-        size: Size::new(1040.0, 690.0),
-        min_size: Some(Size::new(820.0, 540.0)),
+        size: Size::new(1040.0, 680.0),
+        min_size: Some(Size::new(820.0, 520.0)),
         exit_on_close_request: false,
         icon: load_window_icon(),
         ..Default::default()
@@ -240,8 +254,8 @@ impl App {
 
         let cfg = core.config.lock().unwrap().clone();
         let persisted_downloads = downloader::list_downloads(&core);
-
         let client_for_update = core.http_client.clone();
+
         let app = Self {
             core,
             main_window: None,
@@ -249,18 +263,19 @@ impl App {
             dark: cfg.theme != "light",
             download_dir: cfg.download_dir,
             dl_url: String::new(),
-            dl_format: "Auto".into(),
+            dl_inspecting: false,
+            dl_preview: None,
+            dl_preview_format: String::new(),
             dl_threads: cfg.dl_threads,
             dl_playlist: false,
             dl_filter: DownloadFilter::All,
-            dl_tools: Vec::new(),
             downloads: persisted_downloads,
             dl_error: None,
             installing_tool: None,
-            tool_notice: None,
+            tool_install_progress: 0.0,
+            tool_install_stage: String::new(),
             engines: Vec::new(),
             jobs: Vec::new(),
-            convert_output_dir: cfg.convert_output_dir,
             drag_hover: false,
             conv_error: None,
             update_checking: true,
@@ -273,7 +288,6 @@ impl App {
         let init_task = Task::batch([
             open_main_window(),
             Task::perform(converter::detect_engines(), Message::EnginesDetected),
-            Task::perform(downloader::detect_dl_tools(), Message::DlToolsDetected),
             Task::perform(
                 updater::check_for_update(client_for_update),
                 Message::UpdateChecked,
@@ -308,16 +322,19 @@ impl App {
         cfg.last_route = self.route.as_str().into();
         cfg.download_dir = self.download_dir.clone();
         cfg.dl_threads = self.dl_threads;
-        cfg.convert_output_dir = self.convert_output_dir.clone();
         let _ = self.core.save_config(&cfg);
     }
 
-    fn engine_display_name(&self, engine_key: &str) -> String {
+    fn office_ready(&self) -> bool {
+        // Don't flash the reminder before initial detection completes.
+        if self.engines.is_empty() {
+            return true;
+        }
         self.engines
             .iter()
-            .find(|e| e.name == engine_key)
-            .map(|e| e.display_name.clone())
-            .unwrap_or_else(|| engine_key.to_string())
+            .find(|e| e.name == "Office")
+            .map(|e| e.ready)
+            .unwrap_or(false)
     }
 
     fn upsert_download(&mut self, item: DownloadItem) {
@@ -383,6 +400,16 @@ impl App {
                     self.update_installing = Some(pct);
                     Task::none()
                 }
+                CoreEvent::ToolInstallProgress {
+                    name,
+                    progress,
+                    stage,
+                } => {
+                    self.installing_tool = Some(name);
+                    self.tool_install_progress = progress;
+                    self.tool_install_stage = stage;
+                    Task::none()
+                }
                 CoreEvent::TrayShowWindow => {
                     if let Some(id) = self.main_window {
                         Task::batch([window::minimize(id, false), window::gain_focus(id)])
@@ -410,13 +437,53 @@ impl App {
                 Task::none()
             }
 
-            // Downloads
+            // Downloads (2-step)
             Message::DownloadUrlChanged(val) => {
                 self.dl_url = val;
                 Task::none()
             }
-            Message::DownloadFormatChanged(val) => {
-                self.dl_format = val;
+            Message::InspectDownloadUrl => {
+                if self.dl_inspecting {
+                    return Task::none();
+                }
+                let url = self.dl_url.trim().to_string();
+                if url.is_empty() {
+                    self.dl_error = Some("Paste a URL first".into());
+                    return Task::none();
+                }
+                self.dl_inspecting = true;
+                self.dl_error = None;
+                self.dl_preview = None;
+                self.dl_playlist = false;
+                let core = Arc::clone(&self.core);
+                Task::perform(
+                    downloader::inspect_download_url(core, url),
+                    Message::LinkInspected,
+                )
+            }
+            Message::LinkInspected(res) => {
+                self.dl_inspecting = false;
+                match res {
+                    Ok(preview) => {
+                        self.dl_error = None;
+                        self.dl_playlist = false;
+                        self.dl_preview_format = match &preview.kind {
+                            LinkKind::DirectFile { .. } => "Direct HTTP".into(),
+                            LinkKind::Media { formats, .. } => {
+                                formats.first().cloned().unwrap_or_else(|| "Video · Best MP4".into())
+                            }
+                        };
+                        self.dl_preview = Some(preview);
+                    }
+                    Err(e) => {
+                        self.dl_preview = None;
+                        self.dl_error = Some(e);
+                    }
+                }
+                Task::none()
+            }
+            Message::PreviewFormatChanged(fmt) => {
+                self.dl_preview_format = fmt;
                 Task::none()
             }
             Message::DownloadThreadsChanged(label) => {
@@ -428,25 +495,23 @@ impl App {
                 self.dl_playlist = !self.dl_playlist;
                 Task::none()
             }
-            Message::DlToolsDetected(res) => {
-                if let Ok(list) = res {
-                    self.dl_tools = list;
-                }
+            Message::ClearPreview => {
+                self.dl_preview = None;
+                self.dl_playlist = false;
                 Task::none()
             }
-            Message::StartDownload => {
-                let url = self.dl_url.trim().to_string();
-                if url.is_empty() {
-                    self.dl_error = Some("Paste a URL first".into());
+            Message::ConfirmDownload => {
+                let Some(preview) = self.dl_preview.take() else {
                     return Task::none();
-                }
+                };
                 self.dl_error = None;
-                let format = self.dl_format.clone();
+                let fmt = self.dl_preview_format.clone();
                 let playlist = self.dl_playlist;
                 let threads = self.dl_threads;
+                self.dl_playlist = false;
                 let core = Arc::clone(&self.core);
                 Task::perform(
-                    downloader::start_download(core, url, format, playlist, threads),
+                    downloader::start_download_from_preview(core, preview, fmt, playlist, threads),
                     Message::DownloadStarted,
                 )
             }
@@ -502,9 +567,16 @@ impl App {
                     Ok(Some(dir)) => {
                         self.download_dir = dir;
                         self.dl_error = None;
+                        self.conv_error = None;
                     }
                     Ok(None) => {}
-                    Err(e) => self.dl_error = Some(e),
+                    Err(e) => {
+                        if self.route == Route::Converter {
+                            self.conv_error = Some(e);
+                        } else {
+                            self.dl_error = Some(e);
+                        }
+                    }
                 }
                 Task::none()
             }
@@ -520,10 +592,6 @@ impl App {
             }
 
             // Shared tools
-            Message::RefreshEngines => Task::batch([
-                Task::perform(converter::detect_engines(), Message::EnginesDetected),
-                Task::perform(downloader::detect_dl_tools(), Message::DlToolsDetected),
-            ]),
             Message::EnginesDetected(res) => match res {
                 Ok(list) => {
                     self.engines = list;
@@ -547,12 +615,9 @@ impl App {
                     return Task::none();
                 }
                 self.installing_tool = Some(name.clone());
-                self.tool_notice = Some(format!("Downloading {} into Hustfy folder...", name));
-                if self.route == Route::Converter {
-                    self.conv_error = None;
-                } else {
-                    self.dl_error = None;
-                }
+                self.tool_install_progress = 0.0;
+                self.tool_install_stage = format!("Preparing {}...", name);
+                self.conv_error = None;
                 let core = Arc::clone(&self.core);
                 Task::perform(
                     converter::install_tool_local(core, name),
@@ -561,56 +626,15 @@ impl App {
             }
             Message::ToolInstalled(res) => {
                 self.installing_tool = None;
-                match res {
-                    Ok(msg) => {
-                        self.tool_notice = Some(msg);
-                    }
-                    Err(e) => {
-                        self.tool_notice = None;
-                        if self.route == Route::Converter {
-                            self.conv_error = Some(e);
-                        } else {
-                            self.dl_error = Some(e);
-                        }
-                    }
+                self.tool_install_progress = 0.0;
+                self.tool_install_stage.clear();
+                if let Err(e) = res {
+                    self.conv_error = Some(e);
                 }
-                Task::batch([
-                    Task::perform(converter::detect_engines(), Message::EnginesDetected),
-                    Task::perform(downloader::detect_dl_tools(), Message::DlToolsDetected),
-                ])
-            }
-            Message::DismissToolNotice => {
-                self.tool_notice = None;
-                Task::none()
+                Task::perform(converter::detect_engines(), Message::EnginesDetected)
             }
 
             // Converter
-            Message::PickConvertOutputDir => {
-                let core = Arc::clone(&self.core);
-                Task::perform(
-                    converter::pick_convert_output_dir(core),
-                    Message::ConvertOutputDirPicked,
-                )
-            }
-            Message::ConvertOutputDirPicked(res) => {
-                match res {
-                    Ok(Some(dir)) => {
-                        self.convert_output_dir = Some(dir);
-                        self.conv_error = None;
-                    }
-                    Ok(None) => {}
-                    Err(e) => self.conv_error = Some(e),
-                }
-                Task::none()
-            }
-            Message::ResetConvertOutputDir => {
-                if let Err(e) = converter::reset_convert_output_dir(&self.core) {
-                    self.conv_error = Some(e);
-                } else {
-                    self.convert_output_dir = None;
-                }
-                Task::none()
-            }
             Message::PickConverterFiles => {
                 let core = Arc::clone(&self.core);
                 Task::perform(
@@ -766,7 +790,7 @@ impl App {
         let body = container(main_content)
             .width(Length::Fill)
             .height(Length::Fill)
-            .padding(Padding::from([24, 28]))
+            .padding(Padding::from([22, 26]))
             .style(theme::content_style(p));
 
         row![sidebar, divider, body]
@@ -783,7 +807,67 @@ impl App {
             .count();
         let job_count = self.jobs.len();
 
-        let brand = row![
+        // 3 compact utility icons beside the logo: Theme, Check Update, Shared Folder
+        let theme_icon_btn = icon_tooltip(
+            button(if self.dark {
+                icons::sun(14.0, p.muted)
+            } else {
+                icons::moon(14.0, p.muted)
+            })
+            .on_press(Message::ToggleTheme)
+            .padding(Padding::from([6, 6]))
+            .style(theme::ghost_btn_style(p)),
+            if self.dark {
+                "Light mode"
+            } else {
+                "Dark mode"
+            },
+            p,
+            tooltip::Position::Bottom,
+        );
+
+        let update_has_new = self.update_available.is_some();
+        let update_tip = if let Some(info) = &self.update_available {
+            format!("Update to {}", info.tag_name)
+        } else if self.update_checking {
+            "Checking for updates...".into()
+        } else {
+            format!("Check update (v{})", updater::CURRENT_VERSION)
+        };
+        let update_btn_el = button(icons::refresh(
+            14.0,
+            if update_has_new {
+                p.primary_fg
+            } else {
+                p.muted
+            },
+        ))
+        .on_press_maybe(if self.update_installing.is_some() || self.update_checking {
+            None
+        } else if update_has_new {
+            Some(Message::InstallUpdate)
+        } else {
+            Some(Message::CheckForUpdate)
+        })
+        .padding(Padding::from([6, 6]));
+        let update_btn_styled: Element<'_, Message> = if update_has_new {
+            update_btn_el.style(theme::primary_btn_style(p)).into()
+        } else {
+            update_btn_el.style(theme::ghost_btn_style(p)).into()
+        };
+        let update_icon_btn = icon_tooltip(update_btn_styled, update_tip, p, tooltip::Position::Bottom);
+
+        let folder_icon_btn = icon_tooltip(
+            button(icons::folder(14.0, p.muted))
+                .on_press(Message::PickDownloadDir)
+                .padding(Padding::from([6, 6]))
+                .style(theme::ghost_btn_style(p)),
+            format!("Save folder: {}", self.download_dir),
+            p,
+            tooltip::Position::Bottom,
+        );
+
+        let top_bar = row![
             container(text("H").size(13).color(p.primary_fg))
                 .width(24)
                 .height(24)
@@ -797,9 +881,13 @@ impl App {
                     },
                     ..Default::default()
                 }),
-            text("Hustfy").size(15).color(p.text),
+            text("Hustfy").size(14.5).color(p.text),
+            space::horizontal(),
+            theme_icon_btn,
+            update_icon_btn,
+            folder_icon_btn,
         ]
-        .spacing(10)
+        .spacing(4)
         .align_y(Alignment::Center);
 
         fn nav_item<'a>(
@@ -851,66 +939,8 @@ impl App {
         )
         .into();
 
-        let theme_btn = button(
-            row![
-                if self.dark {
-                    icons::sun(14.0, p.muted)
-                } else {
-                    icons::moon(14.0, p.muted)
-                },
-                text(if self.dark { "Light mode" } else { "Dark mode" }).size(12.5),
-            ]
-            .spacing(9)
-            .align_y(Alignment::Center),
-        )
-        .on_press(Message::ToggleTheme)
-        .padding(Padding::from([8, 12]))
-        .width(Length::Fill)
-        .style(theme::ghost_btn_style(p));
-
-        let updater_el: Element<'_, Message> = if let Some(pct) = self.update_installing {
-            column![
-                text(format!("Updating... {:.0}%", pct.clamp(0.0, 100.0)))
-                    .size(11.0)
-                    .color(p.muted),
-                progress_bar(0.0..=100.0, pct.clamp(0.0, 100.0))
-                    .girth(4.0)
-                    .style(theme::progress_style(p)),
-            ]
-            .spacing(5)
-            .width(Length::Fill)
-            .into()
-        } else if let Some(info) = &self.update_available {
-            button(
-                text(format!("Update to {}", info.tag_name))
-                    .size(12.0),
-            )
-            .on_press(Message::InstallUpdate)
-            .padding(Padding::from([8, 12]))
-            .width(Length::Fill)
-            .style(theme::primary_btn_style(p))
-            .into()
-        } else {
-            let label = if self.update_checking {
-                "Checking updates...".to_string()
-            } else {
-                format!("v{} · Check update", updater::CURRENT_VERSION)
-            };
-            let mut ucol = column![button(text(label).size(11.5))
-                .on_press_maybe((!self.update_checking).then_some(Message::CheckForUpdate))
-                .padding(Padding::from([6, 10]))
-                .width(Length::Fill)
-                .style(theme::ghost_btn_style(p))]
-            .spacing(3)
-            .width(Length::Fill);
-            if let Some(st) = &self.update_status {
-                ucol = ucol.push(text(st.as_str()).size(10.5).color(p.muted));
-            }
-            ucol.into()
-        };
-
-        let col = column![
-            brand,
+        let mut col = column![
+            top_bar,
             space::vertical().height(20),
             text("WORKSPACE").size(10.5).color(p.muted),
             space::vertical().height(6),
@@ -931,41 +961,49 @@ impl App {
                 Some(job_count)
             ),
             space::vertical().height(Length::Fill),
-            updater_el,
-            space::vertical().height(4),
-            text("Closes to System Tray").size(11).color(p.muted),
-            space::vertical().height(8),
-            theme_btn,
         ]
         .spacing(4)
-        .padding(Padding::from([20, 14]))
+        .padding(Padding::from([18, 12]))
         .height(Length::Fill);
 
+        if let Some(pct) = self.update_installing {
+            col = col
+                .push(
+                    column![
+                        text(format!("Updating... {:.0}%", pct.clamp(0.0, 100.0)))
+                            .size(11.0)
+                            .color(p.muted),
+                        progress_bar(0.0..=100.0, pct.clamp(0.0, 100.0))
+                            .girth(4.0)
+                            .style(theme::progress_style(p)),
+                    ]
+                    .spacing(4)
+                    .width(Length::Fill),
+                )
+                .push(space::vertical().height(6));
+        } else if let Some(info) = &self.update_available {
+            col = col
+                .push(
+                    button(text(format!("Update to {}", info.tag_name)).size(12.0))
+                        .on_press(Message::InstallUpdate)
+                        .padding(Padding::from([7, 12]))
+                        .width(Length::Fill)
+                        .style(theme::primary_btn_style(p)),
+                )
+                .push(space::vertical().height(6));
+        } else if let Some(st) = &self.update_status {
+            col = col
+                .push(text(st.as_str()).size(10.5).color(p.muted))
+                .push(space::vertical().height(4));
+        }
+
+        col = col.push(text("Closes to System Tray").size(11).color(p.muted));
+
         container(col)
-            .width(214)
+            .width(232)
             .height(Length::Fill)
             .style(theme::sidebar_style(p))
             .into()
-    }
-
-    fn view_tool_notice(&self, p: theme::Palette) -> Option<Element<'_, Message>> {
-        let msg = self.tool_notice.as_deref()?;
-        Some(
-            container(
-                row![
-                    text(msg).size(12.0).color(p.text).width(Length::Fill),
-                    button(icons::close(11.0, p.muted))
-                        .on_press(Message::DismissToolNotice)
-                        .padding(Padding::from([2, 6]))
-                        .style(theme::ghost_btn_style(p)),
-                ]
-                .align_y(Alignment::Center),
-            )
-            .padding(Padding::from([8, 12]))
-            .width(Length::Fill)
-            .style(theme::card_style(p))
-            .into(),
-        )
     }
 
     fn view_downloads(&self, p: theme::Palette) -> Element<'_, Message> {
@@ -979,125 +1017,49 @@ impl App {
             .sum();
         let done_count = self.downloads.iter().filter(|d| d.status == "done").count();
 
-        let mut title_row = row![text("Download Manager").size(20).color(p.text)]
-            .spacing(8)
-            .align_y(Alignment::Center);
-
-        for tool in &self.dl_tools {
-            let dot = if tool.ready { "●" } else { "○" };
-            let is_installing = self.installing_tool.as_deref() == Some(tool.name.as_str());
-            if tool.ready || !tool.installable {
-                title_row = title_row.push(
-                    container(
-                        text(format!("{} {}", dot, tool.name))
-                            .size(11.0)
-                            .color(if tool.ready { p.text } else { p.muted }),
-                    )
-                    .padding(Padding::from([3, 9]))
-                    .style(theme::pill_style(p, tool.ready)),
-                );
-            } else {
-                let label = if is_installing {
-                    format!("Installing {}...", tool.name)
-                } else {
-                    format!("{} {} · Install", dot, tool.name)
-                };
-                title_row = title_row.push(
-                    button(text(label).size(11.0))
-                        .on_press_maybe(
-                            self.installing_tool
-                                .is_none()
-                                .then(|| Message::InstallEngine(tool.name.clone())),
-                        )
-                        .padding(Padding::from([3, 9]))
-                        .style(theme::secondary_btn_style(p)),
-                );
-            }
-        }
-
-        let subtitle = if queued_count > 0 {
-            format!(
-                "{} active · {} queued · {} · {}",
-                active_count,
-                queued_count,
-                format_speed(total_speed),
-                self.download_dir
-            )
-        } else {
-            format!(
-                "{} active · {} · {}",
-                active_count,
-                format_speed(total_speed),
-                self.download_dir
-            )
-        };
-
-        let header = row![
-            column![title_row, text(subtitle).size(12.0).color(p.muted)]
-                .spacing(3)
-                .width(Length::Fill),
-            button(
-                row![icons::folder(13.0, p.text), text("Folder").size(12.0)]
-                    .spacing(6)
-                    .align_y(Alignment::Center),
-            )
-            .on_press(Message::PickDownloadDir)
-            .padding(Padding::from([7, 12]))
-            .style(theme::secondary_btn_style(p)),
-            button(text("Open Folder").size(12.0))
-                .on_press(Message::OpenPath(self.download_dir.clone()))
-                .padding(Padding::from([7, 12]))
-                .style(theme::secondary_btn_style(p)),
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center);
-
-        let formats: Vec<String> = DOWNLOAD_FORMATS.iter().map(|s| s.to_string()).collect();
-        let threads: Vec<String> = THREAD_OPTIONS.iter().map(|s| s.to_string()).collect();
         let input_bar = row![
             text_input(
-                "Paste any public file, video, audio, or cloud share link...",
+                "Paste any public link and press Enter...",
                 &self.dl_url
             )
             .on_input(Message::DownloadUrlChanged)
-            .on_submit(Message::StartDownload)
-            .padding(Padding::from([10, 12]))
+            .on_submit(Message::InspectDownloadUrl)
+            .padding(Padding::from([11, 14]))
             .size(13.0)
             .width(Length::Fill)
             .style(theme::input_style(p)),
-            pick_list(
-                formats,
-                Some(self.dl_format.clone()),
-                Message::DownloadFormatChanged
+            button(
+                text(if self.dl_inspecting {
+                    "Checking..."
+                } else {
+                    "Check"
+                })
+                .size(13.0),
             )
-            .text_size(12.5)
-            .padding(Padding::from([10, 10]))
-            .width(142)
-            .style(theme::pick_style(p))
-            .menu_style(theme::menu_style(p)),
-            pick_list(
-                threads,
-                Some(threads_to_label(self.dl_threads)),
-                Message::DownloadThreadsChanged
-            )
-            .text_size(12.5)
-            .padding(Padding::from([10, 10]))
-            .width(86)
-            .style(theme::pick_style(p))
-            .menu_style(theme::menu_style(p)),
-            button(text("Playlist").size(12.0))
-                .on_press(Message::TogglePlaylist)
-                .padding(Padding::from([10, 11]))
-                .style(theme::filter_btn_style(p, self.dl_playlist)),
-            button(text("Download").size(13.0))
-                .on_press(Message::StartDownload)
-                .padding(Padding::from([10, 16]))
-                .style(theme::primary_btn_style(p)),
+            .on_press_maybe((!self.dl_inspecting).then_some(Message::InspectDownloadUrl))
+            .padding(Padding::from([11, 18]))
+            .style(theme::primary_btn_style(p)),
         ]
         .spacing(8)
         .align_y(Alignment::Center);
 
-        let filters = row![
+        let mut content = Column::new().spacing(14).width(Length::Fill);
+        content = content.push(input_bar);
+
+        if let Some(preview) = &self.dl_preview {
+            content = content.push(self.view_download_preview(preview, p));
+        }
+
+        if let Some(err) = &self.dl_error {
+            content = content.push(
+                container(text(err.as_str()).size(12.0).color(p.error_fg))
+                    .padding(Padding::from([8, 12]))
+                    .width(Length::Fill)
+                    .style(theme::error_box_style(p)),
+            );
+        }
+
+        let mut filters = row![
             button(text(format!("All ({})", self.downloads.len())).size(12.0))
                 .on_press(Message::SetDownloadFilter(DownloadFilter::All))
                 .padding(Padding::from([5, 11]))
@@ -1120,29 +1082,19 @@ impl App {
                     self.dl_filter == DownloadFilter::Completed,
                 )),
             space::horizontal(),
-            button(text("Clear completed").size(12.0))
-                .on_press(Message::ClearDoneDownloads)
-                .padding(Padding::from([5, 10]))
-                .style(theme::ghost_btn_style(p)),
         ]
         .spacing(6)
         .align_y(Alignment::Center);
 
-        let mut content = Column::new().spacing(14).width(Length::Fill);
-        content = content.push(header).push(input_bar);
-
-        if let Some(notice) = self.view_tool_notice(p) {
-            content = content.push(notice);
+        if active_count > 0 {
+            filters = filters.push(text(format_speed(total_speed)).size(11.5).color(p.muted));
         }
-
-        if let Some(err) = &self.dl_error {
-            content = content.push(
-                container(text(err.as_str()).size(12.0).color(p.error_fg))
-                    .padding(Padding::from([8, 12]))
-                    .width(Length::Fill)
-                    .style(theme::error_box_style(p)),
-            );
-        }
+        filters = filters.push(
+            button(text("Clear completed").size(12.0))
+                .on_press(Message::ClearDoneDownloads)
+                .padding(Padding::from([5, 10]))
+                .style(theme::ghost_btn_style(p)),
+        );
 
         content = content.push(filters);
 
@@ -1162,7 +1114,7 @@ impl App {
             let empty = container(
                 column![
                     text("No downloads yet").size(13.5).color(p.text),
-                    text("Paste any public file URL, cloud share link, or video/audio link above to start.")
+                    text("Paste a link above and press Enter to confirm format.")
                         .size(12.0)
                         .color(p.muted),
                 ]
@@ -1187,6 +1139,128 @@ impl App {
         }
 
         content.into()
+    }
+
+    fn view_download_preview<'a>(
+        &'a self,
+        preview: &'a LinkPreview,
+        p: theme::Palette,
+    ) -> Element<'a, Message> {
+        let threads: Vec<String> = THREAD_OPTIONS.iter().map(|s| s.to_string()).collect();
+
+        let body = match &preview.kind {
+            LinkKind::DirectFile {
+                filename,
+                total_bytes,
+                ..
+            } => {
+                let meta = if *total_bytes > 0 {
+                    format!("{} · Direct file", format_bytes(*total_bytes))
+                } else {
+                    "Direct file".into()
+                };
+                row![
+                    column![
+                        text(filename.as_str()).size(13.5).color(p.text),
+                        text(meta).size(11.5).color(p.muted),
+                    ]
+                    .spacing(3)
+                    .width(Length::Fill),
+                    pick_list(
+                        threads,
+                        Some(threads_to_label(self.dl_threads)),
+                        Message::DownloadThreadsChanged
+                    )
+                    .text_size(12.0)
+                    .padding(Padding::from([7, 10]))
+                    .width(86)
+                    .style(theme::pick_style(p))
+                    .menu_style(theme::menu_style(p)),
+                    button(text("Download").size(12.5))
+                        .on_press(Message::ConfirmDownload)
+                        .padding(Padding::from([8, 16]))
+                        .style(theme::primary_btn_style(p)),
+                    button(icons::close(12.0, p.muted))
+                        .on_press(Message::ClearPreview)
+                        .padding(Padding::from([7, 8]))
+                        .style(theme::ghost_btn_style(p)),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center)
+            }
+            LinkKind::Media {
+                title,
+                site,
+                duration_secs,
+                formats,
+                has_playlist,
+            } => {
+                let meta = match duration_secs {
+                    Some(d) if *d > 0 => format!("{} · {}", site, format_duration(*d)),
+                    _ => site.clone(),
+                };
+                let mut controls = row![
+                    column![
+                        text(title.as_str()).size(13.5).color(p.text),
+                        text(meta).size(11.5).color(p.muted),
+                    ]
+                    .spacing(3)
+                    .width(Length::Fill),
+                    pick_list(
+                        formats.clone(),
+                        Some(self.dl_preview_format.clone()),
+                        Message::PreviewFormatChanged
+                    )
+                    .text_size(12.0)
+                    .padding(Padding::from([7, 10]))
+                    .width(152)
+                    .style(theme::pick_style(p))
+                    .menu_style(theme::menu_style(p)),
+                    pick_list(
+                        threads,
+                        Some(threads_to_label(self.dl_threads)),
+                        Message::DownloadThreadsChanged
+                    )
+                    .text_size(12.0)
+                    .padding(Padding::from([7, 10]))
+                    .width(86)
+                    .style(theme::pick_style(p))
+                    .menu_style(theme::menu_style(p)),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center);
+
+                if *has_playlist {
+                    controls = controls.push(
+                        button(text("Playlist").size(12.0))
+                            .on_press(Message::TogglePlaylist)
+                            .padding(Padding::from([7, 11]))
+                            .style(theme::filter_btn_style(p, self.dl_playlist)),
+                    );
+                }
+
+                controls = controls
+                    .push(
+                        button(text("Download").size(12.5))
+                            .on_press(Message::ConfirmDownload)
+                            .padding(Padding::from([8, 16]))
+                            .style(theme::primary_btn_style(p)),
+                    )
+                    .push(
+                        button(icons::close(12.0, p.muted))
+                            .on_press(Message::ClearPreview)
+                            .padding(Padding::from([7, 8]))
+                            .style(theme::ghost_btn_style(p)),
+                    );
+                controls
+            }
+        };
+
+        container(body)
+            .padding(Padding::from([12, 14]))
+            .width(Length::Fill)
+            .style(theme::card_style(p))
+            .into()
     }
 
     fn view_download_card<'a>(
@@ -1221,12 +1295,15 @@ impl App {
                 );
             }
             "done" if !item.file_path.is_empty() => {
-                actions = actions.push(
-                    button(text("Open").size(12.0))
+                actions = actions.push(icon_tooltip(
+                    button(icons::folder(14.0, p.text))
                         .on_press(Message::OpenPath(item.file_path.clone()))
-                        .padding(Padding::from([5, 10]))
+                        .padding(Padding::from([6, 9]))
                         .style(theme::secondary_btn_style(p)),
-                );
+                    "Open file location",
+                    p,
+                    tooltip::Position::Top,
+                ));
             }
             _ => {}
         }
@@ -1241,9 +1318,6 @@ impl App {
             column![
                 row![
                     text(item.title.as_str()).size(13.5).color(p.text),
-                    container(text(item.engine.as_str()).size(10.5).color(p.muted))
-                        .padding(Padding::from([1, 7]))
-                        .style(theme::pill_style(p, false)),
                     text(item.format.as_str()).size(11.5).color(p.muted),
                 ]
                 .spacing(8)
@@ -1316,88 +1390,6 @@ impl App {
     }
 
     fn view_converter(&self, p: theme::Palette) -> Element<'_, Message> {
-        let mut engine_row = row![text("Convert").size(20).color(p.text)]
-            .spacing(8)
-            .align_y(Alignment::Center);
-
-        for eng in &self.engines {
-            let dot = if eng.ready { "●" } else { "○" };
-            let is_installing = self.installing_tool.as_deref() == Some(eng.name.as_str());
-            if eng.ready || !eng.installable {
-                engine_row = engine_row.push(
-                    container(
-                        text(format!("{} {}", dot, eng.display_name))
-                            .size(11.0)
-                            .color(if eng.ready { p.text } else { p.muted }),
-                    )
-                    .padding(Padding::from([3, 9]))
-                    .style(theme::pill_style(p, eng.ready)),
-                );
-            } else {
-                let label = if is_installing {
-                    format!("Installing {}...", eng.display_name)
-                } else {
-                    format!("{} {} · Install", dot, eng.display_name)
-                };
-                engine_row = engine_row.push(
-                    button(text(label).size(11.0))
-                        .on_press_maybe(
-                            self.installing_tool
-                                .is_none()
-                                .then(|| Message::InstallEngine(eng.name.clone())),
-                        )
-                        .padding(Padding::from([3, 9]))
-                        .style(theme::secondary_btn_style(p)),
-                );
-            }
-        }
-
-        let header = row![
-            engine_row,
-            space::horizontal(),
-            button(
-                row![icons::refresh(12.0, p.text), text("Refresh").size(12.0)]
-                    .spacing(5)
-                    .align_y(Alignment::Center),
-            )
-            .on_press(Message::RefreshEngines)
-            .padding(Padding::from([6, 11]))
-            .style(theme::secondary_btn_style(p)),
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center);
-
-        let output_label = match &self.convert_output_dir {
-            Some(dir) => format!("Output: {}", dir),
-            None => "Output: Same as source".into(),
-        };
-        let mut output_bar = row![
-            icons::folder(13.0, p.muted),
-            text(output_label).size(12.0).color(p.muted).width(Length::Fill),
-            button(text("Output Folder").size(12.0))
-                .on_press(Message::PickConvertOutputDir)
-                .padding(Padding::from([6, 11]))
-                .style(theme::secondary_btn_style(p)),
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center);
-
-        if let Some(dir) = &self.convert_output_dir {
-            output_bar = output_bar
-                .push(
-                    button(text("Same as Source").size(12.0))
-                        .on_press(Message::ResetConvertOutputDir)
-                        .padding(Padding::from([6, 11]))
-                        .style(theme::ghost_btn_style(p)),
-                )
-                .push(
-                    button(text("Open").size(12.0))
-                        .on_press(Message::OpenPath(dir.clone()))
-                        .padding(Padding::from([6, 11]))
-                        .style(theme::secondary_btn_style(p)),
-                );
-        }
-
         let drop_zone = container(
             column![
                 icons::upload(20.0, if self.drag_hover { p.text } else { p.muted }),
@@ -1408,19 +1400,16 @@ impl App {
                 })
                 .size(14.0)
                 .color(p.text),
-                text("Documents (DOC/DOCX/PDF/PPTX/TXT), Audio, Video, Images, Data/Spreadsheets, Archives")
-                    .size(12.0)
-                    .color(p.muted),
                 space::vertical().height(4),
                 button(text("Choose Files").size(12.5))
                     .on_press(Message::PickConverterFiles)
-                    .padding(Padding::from([8, 16]))
+                    .padding(Padding::from([8, 18]))
                     .style(theme::primary_btn_style(p)),
             ]
-            .spacing(6)
+            .spacing(8)
             .align_x(Alignment::Center),
         )
-        .padding(Padding::from([24, 20]))
+        .padding(Padding::from([28, 20]))
         .width(Length::Fill)
         .center_x(Length::Fill)
         .style(theme::dropzone_style(p, self.drag_hover));
@@ -1453,15 +1442,11 @@ impl App {
         .spacing(8)
         .align_y(Alignment::Center);
 
-        let mut content = Column::new().spacing(14).width(Length::Fill);
-        content = content
-            .push(header)
-            .push(container(output_bar).padding(Padding::from([8, 12])).width(Length::Fill).style(theme::card_style(p)))
-            .push(drop_zone);
-
-        if let Some(notice) = self.view_tool_notice(p) {
-            content = content.push(notice);
-        }
+        let mut content = Column::new()
+            .spacing(14)
+            .width(Length::Fill)
+            .height(Length::Fill);
+        content = content.push(drop_zone);
 
         if let Some(err) = &self.conv_error {
             content = content.push(
@@ -1484,6 +1469,44 @@ impl App {
                     .height(Length::Fill)
                     .style(theme::scroll_style(p)),
             );
+        } else {
+            content = content.push(space::vertical().height(Length::Fill));
+        }
+
+        // Subtle bottom-right note ONLY when neither MS Office nor LibreOffice is present (or while installing LibreOffice)
+        let installing_lo = self.installing_tool.as_deref() == Some("LibreOffice")
+            || self.installing_tool.as_deref() == Some("Office");
+        if installing_lo {
+            let note = row![
+                space::horizontal(),
+                text(format!(
+                    "{} {:.0}%",
+                    self.tool_install_stage,
+                    self.tool_install_progress.clamp(0.0, 100.0)
+                ))
+                .size(11.0)
+                .color(p.muted),
+            ]
+            .width(Length::Fill);
+            content = content.push(note);
+        } else if !self.office_ready() {
+            let note = row![
+                space::horizontal(),
+                button(
+                    text("MS Office not detected · Install LibreOffice")
+                        .size(11.0)
+                        .color(p.muted),
+                )
+                .on_press_maybe(
+                    self.installing_tool
+                        .is_none()
+                        .then(|| Message::InstallEngine("Office".into())),
+                )
+                .padding(Padding::from([3, 8]))
+                .style(theme::ghost_btn_style(p)),
+            ]
+            .width(Length::Fill);
+            content = content.push(note);
         }
 
         content.into()
@@ -1497,21 +1520,24 @@ impl App {
         let id_for_pick = job.id.clone();
         let target_options: Vec<String> = job.targets.iter().map(|t| t.to_uppercase()).collect();
         let selected_target = Some(job.to_ext.to_uppercase());
-        let engine_label = self.engine_display_name(&job.engine);
 
         let action_btn: Element<'_, Message> = match job.status.as_str() {
             "converting" => text("Converting...").size(12.0).color(p.muted).into(),
-            "done" if !job.output_path.is_empty() => button(text("Open").size(12.0))
-                .on_press(Message::OpenPath(job.output_path.clone()))
-                .padding(Padding::from([6, 12]))
-                .style(theme::secondary_btn_style(p))
-                .into(),
+            "done" if !job.output_path.is_empty() => icon_tooltip(
+                button(icons::folder(14.0, p.text))
+                    .on_press(Message::OpenPath(job.output_path.clone()))
+                    .padding(Padding::from([6, 9]))
+                    .style(theme::secondary_btn_style(p)),
+                "Open file location",
+                p,
+                tooltip::Position::Top,
+            ),
             "error" => button(text("Retry").size(12.0))
                 .on_press(Message::StartConvertJob(job.id.clone()))
                 .padding(Padding::from([6, 12]))
                 .style(theme::secondary_btn_style(p))
                 .into(),
-            _ if !job.engine_ready => button(text("Install Engine").size(12.0))
+            _ if !job.engine_ready => button(text("Install").size(12.0))
                 .on_press_maybe(
                     self.installing_tool
                         .is_none()
@@ -1563,17 +1589,6 @@ impl App {
             .width(92)
             .style(theme::pick_style(p))
             .menu_style(theme::menu_style(p)),
-            container(
-                text(format!(
-                    "{} {}",
-                    if job.engine_ready { "●" } else { "○" },
-                    engine_label
-                ))
-                .size(11.0)
-                .color(if job.engine_ready { p.text } else { p.muted }),
-            )
-            .padding(Padding::from([3, 9]))
-            .style(theme::pill_style(p, job.engine_ready)),
             action_btn,
             button(icons::close(12.0, p.muted))
                 .on_press(Message::RemoveConverterJob(job.id.clone()))

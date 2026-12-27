@@ -242,18 +242,16 @@ pub fn normalize_download_url(raw: &str) -> Result<String, String> {
         return Ok(parsed.to_string());
     }
 
-    if host == "drive.google.com" {
+    if host == "drive.google.com" || host == "drive.usercontent.google.com" {
         let path = parsed.path().to_string();
         let file_id = if let Some(rest) = path.strip_prefix("/file/d/") {
             rest.split('/').next().filter(|s| !s.is_empty()).map(str::to_string)
-        } else if path == "/open" || path == "/uc" {
+        } else {
             parsed
                 .query_pairs()
                 .find(|(k, _)| k == "id")
                 .map(|(_, v)| v.into_owned())
                 .filter(|s| !s.is_empty())
-        } else {
-            None
         };
         if let Some(id) = file_id {
             let mut out = Url::parse("https://drive.usercontent.google.com/download").unwrap();
@@ -266,6 +264,525 @@ pub fn normalize_download_url(raw: &str) -> Result<String, String> {
     }
 
     Ok(parsed.to_string())
+}
+
+pub fn is_gdrive_url(raw: &str) -> bool {
+    Url::parse(raw)
+        .ok()
+        .and_then(|u| {
+            u.host_str().map(|h| {
+                let h = h.to_ascii_lowercase();
+                h == "drive.google.com" || h == "drive.usercontent.google.com"
+            })
+        })
+        .unwrap_or(false)
+}
+
+fn extract_html_attr(tag: &str, attr_name: &str) -> Option<String> {
+    let lower = tag.to_ascii_lowercase();
+    let needle = format!("{}=", attr_name.to_ascii_lowercase());
+    let mut search = 0usize;
+    while let Some(rel) = lower[search..].find(&needle) {
+        let idx = search + rel;
+        let prev_ok = idx == 0
+            || !tag[..idx]
+                .chars()
+                .next_back()
+                .map(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+                .unwrap_or(false);
+        if !prev_ok {
+            search = idx + needle.len();
+            continue;
+        }
+        let val_start = idx + needle.len();
+        let rest = &tag[val_start..];
+        let val = if let Some(after_q) = rest.strip_prefix('"') {
+            after_q.split('"').next().unwrap_or("")
+        } else if let Some(after_q) = rest.strip_prefix('\'') {
+            after_q.split('\'').next().unwrap_or("")
+        } else {
+            rest.split(|c: char| c.is_ascii_whitespace() || c == '>')
+                .next()
+                .unwrap_or("")
+        };
+        return Some(val.replace("&amp;", "&").to_string());
+    }
+    None
+}
+
+pub fn parse_gdrive_confirm_form(html: &str) -> Result<Option<String>, String> {
+    let lower = html.to_ascii_lowercase();
+    const AUTH_MARKERS: &[&str] = &[
+        "accounts.google.com/servicelogin",
+        "accounts.google.com/v3/signin",
+        "you need access",
+        "request access",
+    ];
+    if AUTH_MARKERS.iter().any(|m| lower.contains(m)) {
+        return Err(
+            "Private or login-required Google Drive link — Hustfy only downloads public links."
+                .into(),
+        );
+    }
+
+    let mut pos = 0usize;
+    while let Some(f_rel) = lower[pos..].find("<form") {
+        let f_start = pos + f_rel;
+        let f_end = lower[f_start..]
+            .find("</form>")
+            .map(|e| f_start + e)
+            .unwrap_or(html.len());
+        let form_html = &html[f_start..f_end];
+        let form_lower = &lower[f_start..f_end];
+        pos = f_end;
+
+        if !form_lower.contains("download-form")
+            && !form_lower.contains("drive.usercontent.google.com/download")
+        {
+            continue;
+        }
+
+        let mut pairs: Vec<(String, String)> = Vec::new();
+        let mut ip = 0usize;
+        while let Some(i_rel) = form_lower[ip..].find("<input") {
+            let i_start = ip + i_rel;
+            let Some(gt_rel) = form_html[i_start..].find('>') else {
+                break;
+            };
+            let tag = &form_html[i_start..=i_start + gt_rel];
+            ip = i_start + gt_rel + 1;
+            if let Some(name) = extract_html_attr(tag, "name") {
+                if name.eq_ignore_ascii_case("authuser") {
+                    continue;
+                }
+                if let Some(val) = extract_html_attr(tag, "value") {
+                    pairs.push((name, val));
+                }
+            }
+        }
+
+        if pairs.iter().any(|(k, v)| k == "id" && !v.is_empty()) {
+            let has_export = pairs.iter().any(|(k, _)| k == "export");
+            let has_confirm = pairs.iter().any(|(k, _)| k == "confirm");
+            if !has_export {
+                pairs.push(("export".into(), "download".into()));
+            }
+            if !has_confirm {
+                pairs.push(("confirm".into(), "t".into()));
+            }
+            let mut out = Url::parse("https://drive.usercontent.google.com/download").unwrap();
+            {
+                let mut q = out.query_pairs_mut();
+                for (k, v) in pairs {
+                    q.append_pair(&k, &v);
+                }
+            }
+            return Ok(Some(out.to_string()));
+        }
+    }
+
+    Ok(None)
+}
+
+#[derive(Debug, Clone)]
+pub enum LinkKind {
+    DirectFile {
+        filename: String,
+        total_bytes: u64,
+        accept_ranges: bool,
+    },
+    Media {
+        title: String,
+        site: String,
+        duration_secs: Option<u64>,
+        formats: Vec<String>,
+        has_playlist: bool,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct LinkPreview {
+    pub url: String,
+    pub kind: LinkKind,
+    pub probe: Option<ProbeResult>,
+}
+
+pub fn url_looks_like_playlist(raw: &str) -> bool {
+    if let Ok(u) = Url::parse(raw) {
+        if u.query_pairs().any(|(k, _)| k == "list") {
+            return true;
+        }
+        let p = u.path().to_ascii_lowercase();
+        return p.contains("/playlist") || p.contains("/sets/") || p.contains("/album/");
+    }
+    false
+}
+
+pub fn build_media_formats_from_heights(heights: &[u64], has_video: bool) -> Vec<String> {
+    if !has_video {
+        return vec!["Audio · MP3".into(), "Audio · M4A".into()];
+    }
+    let mut out = vec!["Video · Best MP4".to_string()];
+    let tiers: &[(u64, u64, &str)] = &[
+        (2160, u64::MAX, "Video · 4K (2160p)"),
+        (1440, 2160, "Video · 1440p"),
+        (1080, 1440, "Video · 1080p"),
+        (720, 1080, "Video · 720p"),
+        (480, 720, "Video · 480p"),
+        (360, 480, "Video · 360p"),
+    ];
+    for &(lo, hi, label) in tiers {
+        if heights.iter().any(|&h| h >= lo && h < hi) {
+            out.push(label.to_string());
+        }
+    }
+    out.push("Audio · MP3".into());
+    out.push("Audio · M4A".into());
+    out
+}
+
+pub fn parse_target_video_height(format: &str) -> Option<u32> {
+    if format.contains("2160") || format.contains("4K") {
+        Some(2160)
+    } else if format.contains("1440") {
+        Some(1440)
+    } else if format.contains("1080") {
+        Some(1080)
+    } else if format.contains("720") {
+        Some(720)
+    } else if format.contains("480") {
+        Some(480)
+    } else if format.contains("360") {
+        Some(360)
+    } else {
+        None
+    }
+}
+
+async fn resolve_gdrive_direct(
+    client: &reqwest::Client,
+    url: &str,
+) -> Result<Option<ProbeResult>, String> {
+    let resp = client
+        .get(url)
+        .header(RANGE, "bytes=0-0")
+        .timeout(Duration::from_secs(15))
+        .send()
+        .await
+        .map_err(|e| format!("Failed to reach Google Drive: {}", e))?;
+
+    let status = resp.status();
+    if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
+        return Err(
+            "Private or login-required Google Drive link — Hustfy only downloads public links."
+                .into(),
+        );
+    }
+    if !status.is_success() {
+        return Err(format!("Google Drive returned HTTP {}", status));
+    }
+
+    let initial_probe = probe_from_response(&resp);
+    let ct = initial_probe.content_type.to_ascii_lowercase();
+    let is_html = ct.contains("text/html") || ct.contains("xhtml");
+    let has_attachment = initial_probe
+        .content_disposition
+        .as_deref()
+        .map(|cd| cd.to_ascii_lowercase().contains("attachment"))
+        .unwrap_or(false);
+
+    if has_attachment || (!is_html && !ct.is_empty()) {
+        drop(resp);
+        return Ok(Some(initial_probe));
+    }
+
+    // Read up to 128 KB of HTML confirmation page (large-file virus scan warning or login prompt).
+    let mut html_bytes = Vec::new();
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let Ok(b) = chunk else { break };
+        let take = b.len().min(131_072usize.saturating_sub(html_bytes.len()));
+        html_bytes.extend_from_slice(&b[..take]);
+        if html_bytes.len() >= 131_072 {
+            break;
+        }
+    }
+    let html = String::from_utf8_lossy(&html_bytes);
+    let confirm_url = parse_gdrive_confirm_form(&html)?
+        .ok_or_else(|| "Google Drive file is not publicly downloadable.".to_string())?;
+
+    let confirmed_probe = probe_url(client, &confirm_url).await.unwrap_or(ProbeResult {
+        final_url: confirm_url,
+        status: 200,
+        content_type: "application/octet-stream".into(),
+        content_disposition: None,
+        total_bytes: 0,
+        accept_ranges: true,
+    });
+    Ok(Some(confirmed_probe))
+}
+
+pub async fn inspect_download_url(
+    core: Arc<AppCore>,
+    raw_url: String,
+) -> Result<LinkPreview, String> {
+    let normalized = normalize_download_url(&raw_url)?;
+
+    // Always resolve Google Drive directly as a file (never send to yt-dlp).
+    if is_gdrive_url(&normalized) {
+        let probe = resolve_gdrive_direct(&core.http_client, &normalized).await?;
+        let p = probe
+            .as_ref()
+            .ok_or_else(|| "Google Drive file could not be resolved.".to_string())?;
+        let fname = p
+            .content_disposition
+            .as_deref()
+            .and_then(parse_content_disposition_filename)
+            .unwrap_or_else(|| {
+                let f = filename_from_url(&p.final_url);
+                if f == "download" || f == "download.bin" {
+                    "gdrive-file".into()
+                } else {
+                    f
+                }
+            });
+        return Ok(LinkPreview {
+            url: p.final_url.clone(),
+            kind: LinkKind::DirectFile {
+                filename: fname,
+                total_bytes: p.total_bytes,
+                accept_ranges: p.accept_ranges,
+            },
+            probe,
+        });
+    }
+
+    if !is_manifest_url(&normalized) {
+        if let Some(p) = probe_url(&core.http_client, &normalized).await {
+            if p.status == 401 {
+                return Err(
+                    "Private or login-required link — Hustfy only downloads public links.".into(),
+                );
+            }
+            let ct = p.content_type.to_ascii_lowercase();
+            let is_attachment = p
+                .content_disposition
+                .as_deref()
+                .map(|cd| cd.to_ascii_lowercase().contains("attachment"))
+                .unwrap_or(false);
+            let is_manifest = ct.contains("mpegurl") || ct.contains("dash+xml");
+            let is_direct = !is_manifest
+                && (is_attachment
+                    || ((200..300).contains(&p.status)
+                        && !ct.is_empty()
+                        && !ct.contains("text/html")
+                        && !ct.contains("xhtml")));
+            if is_direct {
+                let fname = p
+                    .content_disposition
+                    .as_deref()
+                    .and_then(parse_content_disposition_filename)
+                    .unwrap_or_else(|| filename_from_url(&p.final_url));
+                let final_url = p.final_url.clone();
+                let total_bytes = p.total_bytes;
+                let accept_ranges = p.accept_ranges;
+                return Ok(LinkPreview {
+                    url: final_url,
+                    kind: LinkKind::DirectFile {
+                        filename: fname,
+                        total_bytes,
+                        accept_ranges,
+                    },
+                    probe: Some(p),
+                });
+            }
+        }
+    }
+
+    let ytdlp_path = find_binary("yt-dlp")
+        .ok_or_else(|| "yt-dlp not found inside Hustfy tools folder.".to_string())?;
+    let has_ffmpeg = find_binary("ffmpeg").is_some();
+
+    let mut cmd = Command::new(&ytdlp_path);
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd.env("PYTHONUTF8", "1")
+        .env("PYTHONIOENCODING", "utf-8:replace")
+        .args([
+            "--dump-single-json",
+            "--no-warnings",
+            "--no-playlist",
+            "--encoding",
+            "utf-8",
+        ])
+        .arg(&normalized)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+
+    let output = tokio::time::timeout(Duration::from_secs(25), cmd.output())
+        .await
+        .map_err(|_| "Timed out while checking link metadata.".to_string())?
+        .map_err(|e| format!("Failed to run yt-dlp: {}", e))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let raw_err = stderr
+            .lines()
+            .rev()
+            .find(|l| l.contains("ERROR:"))
+            .or_else(|| stderr.lines().rev().find(|l| !l.trim().is_empty()))
+            .unwrap_or("");
+        return Err(classify_ytdlp_error(raw_err, has_ffmpeg));
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let json_val: serde_json::Value = serde_json::from_str(&stdout)
+        .map_err(|_| "Could not read media info from this link.".to_string())?;
+
+    let title = json_val
+        .get("title")
+        .and_then(|v| v.as_str())
+        .unwrap_or("Media")
+        .to_string();
+    let site = json_val
+        .get("extractor_key")
+        .or_else(|| json_val.get("extractor"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("Web")
+        .to_string();
+    let duration_secs = json_val
+        .get("duration")
+        .and_then(|v| v.as_f64())
+        .map(|d| d.max(0.0) as u64);
+
+    let mut heights = Vec::new();
+    let mut has_video = false;
+    if let Some(arr) = json_val.get("formats").and_then(|v| v.as_array()) {
+        for f in arr {
+            let vcodec = f.get("vcodec").and_then(|v| v.as_str()).unwrap_or("none");
+            if vcodec != "none" {
+                has_video = true;
+                if let Some(h) = f.get("height").and_then(|v| v.as_u64()) {
+                    if h > 0 {
+                        heights.push(h);
+                    }
+                }
+            }
+        }
+    } else if json_val.get("height").and_then(|v| v.as_u64()).unwrap_or(0) > 0 {
+        has_video = true;
+        heights.push(json_val["height"].as_u64().unwrap());
+    }
+
+    let formats = build_media_formats_from_heights(&heights, has_video);
+    let has_playlist = url_looks_like_playlist(&normalized)
+        || json_val.get("_type").and_then(|v| v.as_str()) == Some("playlist");
+
+    Ok(LinkPreview {
+        url: normalized,
+        kind: LinkKind::Media {
+            title,
+            site,
+            duration_secs,
+            formats,
+            has_playlist,
+        },
+        probe: None,
+    })
+}
+
+pub async fn start_download_from_preview(
+    core: Arc<AppCore>,
+    preview: LinkPreview,
+    format: String,
+    playlist: bool,
+    threads: u8,
+) -> Result<DownloadItem, String> {
+    let dl_dir = PathBuf::from(core.config.lock().unwrap().download_dir.clone());
+    fs::create_dir_all(&dl_dir).map_err(|e| format!("Failed to create download folder: {}", e))?;
+
+    let (engine, initial_title, total_bytes, resolved_format, resolved_playlist) =
+        match &preview.kind {
+            LinkKind::DirectFile {
+                filename,
+                total_bytes,
+                ..
+            } => (
+                "Rust HTTP".to_string(),
+                filename.clone(),
+                *total_bytes,
+                "Direct HTTP".to_string(),
+                false,
+            ),
+            LinkKind::Media { title, .. } => {
+                ("yt-dlp".to_string(), title.clone(), 0, format, playlist)
+            }
+        };
+
+    let can_start = active_count(&core) < MAX_CONCURRENT_DOWNLOADS;
+    let id = Uuid::new_v4().to_string();
+    let item = DownloadItem {
+        id: id.clone(),
+        title: initial_title,
+        url: preview.url,
+        engine: engine.clone(),
+        format: resolved_format,
+        status: if can_start { "active" } else { "queued" }.into(),
+        downloaded_bytes: 0,
+        total_bytes,
+        progress: 0.0,
+        speed_bps: 0.0,
+        file_path: String::new(),
+        error: None,
+        playlist: resolved_playlist,
+        threads: match threads {
+            8 | 16 | 32 => threads,
+            _ => 0,
+        },
+    };
+
+    let cancel_rx_opt = if can_start {
+        let (tx, rx) = watch::channel(false);
+        core.dl_cancels.lock().unwrap().insert(id.clone(), tx);
+        Some(rx)
+    } else {
+        None
+    };
+
+    core.downloads.lock().unwrap().insert(0, item.clone());
+    emit_update(&core.events, &item);
+    persist_downloads(&core);
+
+    if let Some(cancel_rx) = cancel_rx_opt {
+        let core_clone = Arc::clone(&core);
+        let item_clone = item.clone();
+        let known_probe = preview.probe;
+        tokio::spawn(async move {
+            if engine == "Rust HTTP" {
+                run_http_download(
+                    core_clone.events.clone(),
+                    core_clone.http_client.clone(),
+                    Arc::clone(&core_clone.downloads),
+                    Arc::clone(&core_clone.dl_cancels),
+                    Arc::clone(&core_clone.dl_runtime),
+                    core_clone.app_data_dir.clone(),
+                    item_clone,
+                    dl_dir,
+                    false,
+                    known_probe,
+                    cancel_rx,
+                )
+                .await;
+            } else {
+                run_ytdlp_download(&core_clone, item_clone, dl_dir, cancel_rx).await;
+            }
+            persist_downloads(&core_clone);
+            pump_download_queue(&core_clone);
+        });
+    }
+
+    Ok(item)
 }
 
 fn is_manifest_url(raw: &str) -> bool {
@@ -854,7 +1371,10 @@ async fn run_download_dispatch(
     let dl_dir = PathBuf::from(core.config.lock().unwrap().download_dir.clone());
     let mut initial_probe = None;
 
-    let engine = if is_resume && item.engine != "Auto" {
+    let engine = if is_gdrive_url(&item.url) {
+        initial_probe = resolve_gdrive_direct(&core.http_client, &item.url).await.ok().flatten();
+        "Rust HTTP"
+    } else if is_resume && item.engine != "Auto" {
         if item.engine.starts_with("yt-dlp") {
             "yt-dlp"
         } else {
@@ -1043,35 +1563,26 @@ async fn run_ytdlp_download(
                     "0",
                 ]);
             }
-            "Video · 1080p" => {
-                cmd.args([
-                    "-S",
-                    "vcodec:h264,res:1080,acodec:m4a",
-                    "-f",
-                    "bv*[height<=1080]+ba/b[height<=1080]/bv*+ba/b",
-                    "--merge-output-format",
-                    "mp4",
-                ]);
-            }
-            "Video · 720p" => {
-                cmd.args([
-                    "-S",
-                    "vcodec:h264,res:720,acodec:m4a",
-                    "-f",
-                    "bv*[height<=720]+ba/b[height<=720]/bv*+ba/b",
-                    "--merge-output-format",
-                    "mp4",
-                ]);
-            }
-            _ => {
-                cmd.args([
-                    "-S",
-                    "vcodec:h264,acodec:m4a",
-                    "-f",
-                    "bv*+ba/b",
-                    "--merge-output-format",
-                    "mp4",
-                ]);
+            other => {
+                if let Some(h) = parse_target_video_height(other) {
+                    cmd.args([
+                        "-S",
+                        &format!("vcodec:h264,res:{},acodec:m4a", h),
+                        "-f",
+                        &format!("bv*[height<={}]+ba/b[height<={}]/bv*+ba/b", h, h),
+                        "--merge-output-format",
+                        "mp4",
+                    ]);
+                } else {
+                    cmd.args([
+                        "-S",
+                        "vcodec:h264,acodec:m4a",
+                        "-f",
+                        "bv*+ba/b",
+                        "--merge-output-format",
+                        "mp4",
+                    ]);
+                }
             }
         }
     } else if item.format == "Audio · MP3" || item.format == "Audio · M4A" {
@@ -2173,6 +2684,16 @@ mod tests {
             "https://drive.usercontent.google.com/download?id=XYZ999&export=download&confirm=t"
         );
         assert_eq!(
+            normalize_download_url(
+                "https://drive.usercontent.google.com/download?id=1_jGkogfEF0usLwtosEN6hbArtCAC3qYJ&authuser=0"
+            )
+            .unwrap(),
+            "https://drive.usercontent.google.com/download?id=1_jGkogfEF0usLwtosEN6hbArtCAC3qYJ&export=download&confirm=t"
+        );
+        assert!(is_gdrive_url(
+            "https://drive.usercontent.google.com/download?id=abc&export=download&confirm=t"
+        ));
+        assert_eq!(
             normalize_download_url("example.com/archive.tar.gz").unwrap(),
             "https://example.com/archive.tar.gz"
         );
@@ -2180,6 +2701,44 @@ mod tests {
         assert!(normalize_download_url("javascript:alert(1)").is_err());
         assert!(normalize_download_url("file:///C:/Windows/win.ini").is_err());
         assert!(normalize_download_url("data:text/html,hi").is_err());
+    }
+
+    #[test]
+    fn parses_gdrive_virus_scan_form_and_rejects_private_login() {
+        let scan_html = r#"<html><body><form id="download-form" action="https://drive.usercontent.google.com/download" method="get"><input type="hidden" name="id" value="1_jGkogfEF0us"><input type="hidden" name="export" value="download"><input type="hidden" name="confirm" value="t"><input type="hidden" name="uuid" value="abcd-1234"></form></body></html>"#;
+        let resolved = parse_gdrive_confirm_form(scan_html).unwrap().unwrap();
+        assert!(resolved.starts_with("https://drive.usercontent.google.com/download?"));
+        assert!(resolved.contains("id=1_jGkogfEF0us"));
+        assert!(resolved.contains("uuid=abcd-1234"));
+        assert!(resolved.contains("confirm=t"));
+
+        let login_html = r#"<html><a href="https://accounts.google.com/ServiceLogin?continue=...">Sign in</a></html>"#;
+        assert!(parse_gdrive_confirm_form(login_html).is_err());
+    }
+
+    #[test]
+    fn builds_curated_media_formats_and_parses_heights() {
+        let fmts = build_media_formats_from_heights(&[2160, 1080, 720, 480, 144], true);
+        assert_eq!(
+            fmts,
+            vec![
+                "Video · Best MP4",
+                "Video · 4K (2160p)",
+                "Video · 1080p",
+                "Video · 720p",
+                "Video · 480p",
+                "Audio · MP3",
+                "Audio · M4A",
+            ]
+        );
+        assert_eq!(
+            build_media_formats_from_heights(&[], false),
+            vec!["Audio · MP3", "Audio · M4A"]
+        );
+        assert_eq!(parse_target_video_height("Video · 4K (2160p)"), Some(2160));
+        assert_eq!(parse_target_video_height("Video · 1440p"), Some(1440));
+        assert_eq!(parse_target_video_height("Video · 360p"), Some(360));
+        assert_eq!(parse_target_video_height("Video · Best MP4"), None);
     }
 
     #[test]

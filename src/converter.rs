@@ -129,6 +129,27 @@ fn find_in_winget_packages(exe_name: &str, needle: &str, depth: u8) -> Option<Pa
     None
 }
 
+fn walk_for_file(dir: &Path, exe_name: &str, depth: u8) -> Option<PathBuf> {
+    if depth == 0 || !dir.is_dir() {
+        return None;
+    }
+    for entry in fs::read_dir(dir).ok()?.flatten() {
+        let p = entry.path();
+        if p.is_file() {
+            if let Some(n) = p.file_name().and_then(|s| s.to_str()) {
+                if n.eq_ignore_ascii_case(exe_name) {
+                    return Some(p);
+                }
+            }
+        } else if p.is_dir() {
+            if let Some(found) = walk_for_file(&p, exe_name, depth - 1) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
 pub fn find_binary_in_roots(name: &str, roots: &[PathBuf]) -> Option<PathBuf> {
     let lower = name.to_ascii_lowercase();
     for root in roots {
@@ -144,6 +165,11 @@ pub fn find_binary_in_roots(name: &str, roots: &[PathBuf]) -> Option<PathBuf> {
             ],
             "libreoffice" | "soffice" => vec![
                 root.join("libreoffice").join("program").join("soffice.exe"),
+                root.join("libreoffice")
+                    .join("PFiles64")
+                    .join("LibreOffice")
+                    .join("program")
+                    .join("soffice.exe"),
                 root.join("LibreOfficePortable")
                     .join("App")
                     .join("libreoffice")
@@ -154,6 +180,11 @@ pub fn find_binary_in_roots(name: &str, roots: &[PathBuf]) -> Option<PathBuf> {
         };
         if let Some(found) = candidates.into_iter().find(|p| p.is_file()) {
             return Some(found);
+        }
+        if matches!(lower.as_str(), "libreoffice" | "soffice") {
+            if let Some(found) = walk_for_file(&root.join("libreoffice"), "soffice.exe", 5) {
+                return Some(found);
+            }
         }
     }
     None
@@ -316,6 +347,7 @@ async fn download_to_file_stream(
     client: &reqwest::Client,
     url: &str,
     dst: &Path,
+    progress: Option<(&EventTx, &str, f32, &str)>,
 ) -> Result<(), String> {
     use futures_util::StreamExt;
     use tokio::io::AsyncWriteExt;
@@ -328,20 +360,82 @@ async fn download_to_file_stream(
     if !resp.status().is_success() {
         return Err(format!("Download returned HTTP {}", resp.status()));
     }
+    let total = resp.content_length().unwrap_or(0);
     let mut file = tokio::fs::File::create(dst)
         .await
         .map_err(|e| format!("Failed to create file: {}", e))?;
     let mut stream = resp.bytes_stream();
+    let mut downloaded = 0u64;
+    let mut last_emit = Instant::now();
     while let Some(chunk) = stream.next().await {
         let bytes = chunk.map_err(|e| format!("Stream error: {}", e))?;
         file.write_all(&bytes)
             .await
             .map_err(|e| format!("Write error: {}", e))?;
+        downloaded += bytes.len() as u64;
+        if let Some((tx, name, max_pct, stage)) = progress {
+            if last_emit.elapsed() >= Duration::from_millis(180) && total > 0 {
+                last_emit = Instant::now();
+                let pct = (downloaded as f64 / total as f64 * max_pct as f64)
+                    .clamp(0.0, max_pct as f64) as f32;
+                let _ = tx.send(CoreEvent::ToolInstallProgress {
+                    name: name.to_string(),
+                    progress: pct,
+                    stage: stage.to_string(),
+                });
+            }
+        }
     }
     file.flush()
         .await
         .map_err(|e| format!("Flush error: {}", e))?;
     Ok(())
+}
+
+pub fn parse_latest_libreoffice_version(html: &str) -> Option<String> {
+    let mut best: Option<((u64, u64, u64), String)> = None;
+    let mut rest = html;
+    while let Some(pos) = rest.find("href=\"") {
+        rest = &rest[pos + 6..];
+        let Some(end) = rest.find('"') else {
+            break;
+        };
+        let href = &rest[..end];
+        rest = &rest[end + 1..];
+        let Some(ver) = href.strip_suffix('/') else {
+            continue;
+        };
+        let mut parts = ver.split('.');
+        let (Some(a), Some(b), Some(c), None) = (
+            parts.next().and_then(|s| s.parse::<u64>().ok()),
+            parts.next().and_then(|s| s.parse::<u64>().ok()),
+            parts.next().and_then(|s| s.parse::<u64>().ok()),
+            parts.next(),
+        ) else {
+            continue;
+        };
+        let key = (a, b, c);
+        if best.as_ref().map(|(k, _)| key > *k).unwrap_or(true) {
+            best = Some((key, ver.to_string()));
+        }
+    }
+    best.map(|(_, v)| v)
+}
+
+pub fn parse_libreoffice_msi_name(html: &str) -> Option<String> {
+    let mut rest = html;
+    while let Some(pos) = rest.find("href=\"") {
+        rest = &rest[pos + 6..];
+        let Some(end) = rest.find('"') else {
+            break;
+        };
+        let href = &rest[..end];
+        rest = &rest[end + 1..];
+        if href.starts_with("LibreOffice_") && href.ends_with("_Win_x86-64.msi") {
+            return Some(href.to_string());
+        }
+    }
+    None
 }
 
 pub async fn install_tool_local(core: Arc<AppCore>, name: String) -> Result<String, String> {
@@ -356,6 +450,7 @@ pub async fn install_tool_local(core: Arc<AppCore>, name: String) -> Result<Stri
                 &core.http_client,
                 "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe",
                 &tmp,
+                Some((&core.events, "yt-dlp", 100.0, "Downloading yt-dlp...")),
             )
             .await;
             if let Err(e) = res {
@@ -378,6 +473,7 @@ pub async fn install_tool_local(core: Arc<AppCore>, name: String) -> Result<Stri
                 &core.http_client,
                 "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip",
                 &zip_tmp,
+                Some((&core.events, "FFmpeg", 90.0, "Downloading FFmpeg...")),
             )
             .await;
             if let Err(e) = res {
@@ -424,14 +520,120 @@ pub async fn install_tool_local(core: Arc<AppCore>, name: String) -> Result<Stri
             Ok(format!("Installed FFmpeg in {}", dir.display()))
         }
         "Office" | "LibreOffice" => {
+            let _ = core.events.send(CoreEvent::ToolInstallProgress {
+                name: "LibreOffice".into(),
+                progress: 0.0,
+                stage: "Finding latest LibreOffice...".into(),
+            });
+            let stable_url = "https://download.documentfoundation.org/libreoffice/stable/";
+            let stable_html = core
+                .http_client
+                .get(stable_url)
+                .timeout(Duration::from_secs(20))
+                .send()
+                .await
+                .map_err(|e| format!("Failed to reach LibreOffice mirror: {}", e))?
+                .text()
+                .await
+                .map_err(|e| format!("Failed to read LibreOffice mirror: {}", e))?;
+            let ver = parse_latest_libreoffice_version(&stable_html)
+                .ok_or_else(|| "Could not determine latest LibreOffice version".to_string())?;
+
+            let win_url = format!("{}{}/win/x86_64/", stable_url, ver);
+            let win_html = core
+                .http_client
+                .get(&win_url)
+                .timeout(Duration::from_secs(20))
+                .send()
+                .await
+                .map_err(|e| format!("Failed to list LibreOffice packages: {}", e))?
+                .text()
+                .await
+                .map_err(|e| format!("Failed to read LibreOffice packages: {}", e))?;
+            let msi_name = parse_libreoffice_msi_name(&win_html)
+                .ok_or_else(|| format!("Could not find x64 MSI for LibreOffice {}", ver))?;
+            let msi_url = format!("{}{}", win_url, msi_name);
+
             let lo_dir = tools_dir.join("libreoffice");
-            let _ = std::process::Command::new("explorer.exe")
-                .arg("https://www.libreoffice.org/download/portable-versions/")
-                .spawn();
-            Ok(format!(
-                "Extract LibreOffice Portable into {} (or install Microsoft Office).",
-                lo_dir.display()
-            ))
+            fs::create_dir_all(&lo_dir).map_err(|e| e.to_string())?;
+            let msi_tmp = lo_dir.join("libreoffice.msi.tmp");
+
+            let dl_res = download_to_file_stream(
+                &core.http_client,
+                &msi_url,
+                &msi_tmp,
+                Some((
+                    &core.events,
+                    "LibreOffice",
+                    90.0,
+                    "Downloading LibreOffice...",
+                )),
+            )
+            .await;
+            if let Err(e) = dl_res {
+                let _ = fs::remove_file(&msi_tmp);
+                return Err(e);
+            }
+
+            let _ = core.events.send(CoreEvent::ToolInstallProgress {
+                name: "LibreOffice".into(),
+                progress: 92.0,
+                stage: "Extracting into Hustfy folder...".into(),
+            });
+
+            let msi_clean = canonical_win_path(&msi_tmp);
+            let target_clean = canonical_win_path(&lo_dir);
+            let extract_res = tokio::task::spawn_blocking(move || -> Result<(), String> {
+                let mut cmd = std::process::Command::new("msiexec.exe");
+                #[cfg(windows)]
+                {
+                    cmd.creation_flags(CREATE_NO_WINDOW);
+                    cmd.raw_arg(format!(
+                        "/a \"{}\" TARGETDIR=\"{}\" /qn",
+                        msi_clean, target_clean
+                    ));
+                }
+                #[cfg(not(windows))]
+                {
+                    let _ = (msi_clean, target_clean);
+                    return Err("Local LibreOffice MSI extraction is Windows-only".into());
+                }
+                let mut child = cmd
+                    .spawn()
+                    .map_err(|e| format!("Failed to start msiexec: {}", e))?;
+                let deadline = Instant::now() + Duration::from_secs(600);
+                let status = loop {
+                    match child.try_wait() {
+                        Ok(Some(st)) => break st,
+                        Ok(None) => {
+                            if Instant::now() >= deadline {
+                                let _ = child.kill();
+                                let _ = child.wait();
+                                return Err("LibreOffice extraction timed out".into());
+                            }
+                            std::thread::sleep(Duration::from_millis(250));
+                        }
+                        Err(e) => return Err(format!("msiexec wait error: {}", e)),
+                    }
+                };
+                if !status.success() {
+                    return Err(format!("msiexec failed with code {:?}", status.code()));
+                }
+                Ok(())
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+
+            let _ = fs::remove_file(&msi_tmp);
+            extract_res?;
+
+            if find_binary_in_roots("soffice", &[tools_dir]).is_none() {
+                return Err(
+                    "LibreOffice extracted, but soffice.exe was not found in Hustfy tools folder."
+                        .into(),
+                );
+            }
+            Ok(format!("Installed LibreOffice {} in Hustfy folder", ver))
         }
         other => Err(format!("No local installer configured for {}", other)),
     }
@@ -577,31 +779,6 @@ fn output_path_for(
         }
     }
     candidate
-}
-
-pub async fn pick_convert_output_dir(core: Arc<AppCore>) -> Result<Option<String>, String> {
-    let picked = tokio::task::spawn_blocking(|| {
-        rfd::FileDialog::new()
-            .set_title("Choose output folder for converted files")
-            .pick_folder()
-    })
-    .await
-    .map_err(|e| e.to_string())?;
-
-    let Some(folder) = picked else {
-        return Ok(None);
-    };
-    let path_str = folder.to_string_lossy().to_string();
-    let mut cfg = core.config.lock().unwrap();
-    cfg.convert_output_dir = Some(path_str.clone());
-    core.save_config(&cfg)?;
-    Ok(Some(path_str))
-}
-
-pub fn reset_convert_output_dir(core: &Arc<AppCore>) -> Result<(), String> {
-    let mut cfg = core.config.lock().unwrap();
-    cfg.convert_output_dir = None;
-    core.save_config(&cfg)
 }
 
 fn build_job(path: &Path, statuses: &[EngineStatus]) -> Option<ConverterJob> {
@@ -809,13 +986,9 @@ pub async fn start_convert_job(core: Arc<AppCore>, id: String) -> Result<(), Str
             format!("{} is not installed locally", job.engine)
         });
     }
-    let output_dir = core
-        .config
-        .lock()
-        .unwrap()
-        .convert_output_dir
-        .clone()
-        .map(PathBuf::from);
+    let output_dir = Some(PathBuf::from(
+        core.config.lock().unwrap().download_dir.clone(),
+    ));
     spawn_job(
         core.events.clone(),
         Arc::clone(&core.converter_jobs),
@@ -837,13 +1010,9 @@ pub async fn convert_all_jobs(core: Arc<AppCore>) -> Result<usize, String> {
             .map(|j| j.id.clone())
             .collect()
     };
-    let output_dir = core
-        .config
-        .lock()
-        .unwrap()
-        .convert_output_dir
-        .clone()
-        .map(PathBuf::from);
+    let output_dir = Some(PathBuf::from(
+        core.config.lock().unwrap().download_dir.clone(),
+    ));
     let count = ready_ids.len();
     for id in ready_ids {
         spawn_job(
@@ -2701,23 +2870,49 @@ mod tests {
     }
 
     #[test]
+    fn parses_libreoffice_stable_version_and_msi_name() {
+        let stable_html = r#"<a href="25.8.7/">25.8.7/</a><a href="26.8.3/">26.8.3/</a><a href="26.8.4/">26.8.4/</a>"#;
+        assert_eq!(
+            parse_latest_libreoffice_version(stable_html).as_deref(),
+            Some("26.8.4")
+        );
+        let win_html = r#"<a href="LibreOffice_26.8.4_Win_x86-64.msi">LibreOffice_26.8.4_Win_x86-64.msi</a><a href="LibreOffice_26.8.4_Win_x86-64_sdk.msi">sdk</a>"#;
+        assert_eq!(
+            parse_libreoffice_msi_name(win_html).as_deref(),
+            Some("LibreOffice_26.8.4_Win_x86-64.msi")
+        );
+    }
+
+    #[test]
     fn finds_bundled_tools_inside_hustfy_folder_first() {
         let dir = tempdir().unwrap();
         let tools_root = dir.path().join("tools");
         let ff = tools_root.join("ffmpeg").join("ffmpeg.exe");
         let ytdlp = tools_root.join("yt-dlp").join("yt-dlp.exe");
+        let soffice = tools_root
+            .join("libreoffice")
+            .join("PFiles64")
+            .join("LibreOffice")
+            .join("program")
+            .join("soffice.exe");
         fs::create_dir_all(ff.parent().unwrap()).unwrap();
         fs::create_dir_all(ytdlp.parent().unwrap()).unwrap();
+        fs::create_dir_all(soffice.parent().unwrap()).unwrap();
         fs::write(&ff, b"stub").unwrap();
         fs::write(&ytdlp, b"stub").unwrap();
+        fs::write(&soffice, b"stub").unwrap();
 
         assert_eq!(
             find_binary_in_roots("ffmpeg", &[tools_root.clone()]),
             Some(ff)
         );
         assert_eq!(
-            find_binary_in_roots("yt-dlp", &[tools_root]),
+            find_binary_in_roots("yt-dlp", &[tools_root.clone()]),
             Some(ytdlp)
+        );
+        assert_eq!(
+            find_binary_in_roots("soffice", &[tools_root]),
+            Some(soffice)
         );
     }
 

@@ -7,6 +7,11 @@ pub enum CoreEvent {
     DownloadUpdated(DownloadItem),
     ConverterUpdated(ConverterJob),
     UpdateProgress(f32),
+    ToolInstallProgress {
+        name: String,
+        progress: f32,
+        stage: String,
+    },
     TrayShowWindow,
     TrayQuit,
 }
