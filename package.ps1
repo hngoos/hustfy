@@ -102,6 +102,33 @@ if (-not $SkipDownloads) {
     $ffmpegDir = Join-Path $toolsDir 'ffmpeg'
     New-Item -ItemType Directory -Path $ffmpegDir -Force | Out-Null
     Copy-Item -Path $cachedFfmpeg -Destination (Join-Path $ffmpegDir 'ffmpeg.exe') -Force
+
+    $cachedPdfium = Join-Path $cacheDir 'pdfium.dll'
+    if (-not (Test-Path $cachedPdfium) -or (Get-Item $cachedPdfium).Length -lt 1000000) {
+        $tgzPath = Join-Path $cacheDir 'pdfium-win-x64.tgz'
+        $extractDir = Join-Path $cacheDir 'pdfium-extract'
+        Write-Host 'Downloading PDFium win-x64 binary...'
+        Invoke-WebRequest -Uri 'https://github.com/bblanchon/pdfium-binaries/releases/latest/download/pdfium-win-x64.tgz' `
+            -OutFile $tgzPath -UseBasicParsing
+        if (Test-Path $extractDir) { Remove-Item -Path $extractDir -Recurse -Force }
+        New-Item -ItemType Directory -Path $extractDir -Force | Out-Null
+        tar -xzf $tgzPath -C $extractDir
+        if ($LASTEXITCODE -ne 0) {
+            throw "tar failed extracting pdfium-win-x64.tgz with exit code $LASTEXITCODE"
+        }
+        $dllEntry = Get-ChildItem -Path $extractDir -Recurse -Filter 'pdfium.dll' | Select-Object -First 1
+        if (-not $dllEntry) {
+            throw 'pdfium.dll not found inside pdfium-win-x64.tgz'
+        }
+        Copy-Item -Path $dllEntry.FullName -Destination $cachedPdfium -Force
+        Remove-Item -Path $extractDir -Recurse -Force -ErrorAction SilentlyContinue
+        Remove-Item -Path $tgzPath -Force -ErrorAction SilentlyContinue
+    } else {
+        Write-Host 'Using cached pdfium.dll'
+    }
+    $pdfiumDir = Join-Path $toolsDir 'pdfium'
+    New-Item -ItemType Directory -Path $pdfiumDir -Force | Out-Null
+    Copy-Item -Path $cachedPdfium -Destination (Join-Path $pdfiumDir 'pdfium.dll') -Force
 }
 
 $cargoToml = Get-Content -Path (Join-Path $PSScriptRoot 'Cargo.toml') -Raw

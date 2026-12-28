@@ -1,5 +1,7 @@
 use iced::overlay::menu;
-use iced::widget::{button, container, pick_list, progress_bar, scrollable, text_input};
+use iced::widget::{
+    button, checkbox, container, pick_list, progress_bar, scrollable, slider, text_input,
+};
 use iced::{Background, Border, Color, Shadow, Theme};
 
 #[derive(Debug, Clone, Copy)]
@@ -359,6 +361,51 @@ pub fn scroll_style(p: Palette) -> impl Fn(&Theme, scrollable::Status) -> scroll
                 shadow: Shadow::default(),
                 icon: p.muted,
             },
+        }
+    }
+}
+
+pub fn slider_style(p: Palette) -> impl Fn(&Theme, slider::Status) -> slider::Style {
+    move |_, status| {
+        let active = matches!(status, slider::Status::Hovered | slider::Status::Dragged);
+        slider::Style {
+            rail: slider::Rail {
+                backgrounds: (Background::Color(p.text), Background::Color(p.track)),
+                width: 4.0,
+                border: Border {
+                    radius: 999.0.into(),
+                    width: 0.0,
+                    color: Color::TRANSPARENT,
+                },
+            },
+            handle: slider::Handle {
+                shape: slider::HandleShape::Circle { radius: 7.0 },
+                background: Background::Color(if active { p.primary_hover } else { p.primary_bg }),
+                border_width: 1.5,
+                border_color: p.border_strong,
+            },
+        }
+    }
+}
+
+pub fn checkbox_style(p: Palette) -> impl Fn(&Theme, checkbox::Status) -> checkbox::Style {
+    move |_, status| {
+        let is_checked = matches!(
+            status,
+            checkbox::Status::Active { is_checked: true }
+                | checkbox::Status::Hovered { is_checked: true }
+                | checkbox::Status::Disabled { is_checked: true }
+        );
+        let hovered = matches!(status, checkbox::Status::Hovered { .. });
+        checkbox::Style {
+            background: Background::Color(if is_checked { p.primary_bg } else { p.input_bg }),
+            icon_color: p.primary_fg,
+            border: Border {
+                color: if is_checked || hovered { p.border_strong } else { p.border },
+                width: 1.0,
+                radius: 4.0.into(),
+            },
+            text_color: Some(p.text),
         }
     }
 }

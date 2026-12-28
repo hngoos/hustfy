@@ -1,0 +1,585 @@
+use super::{
+    create_zip_from_entries, encode_image_bytes, flatten_to_rgb, image_output_path,
+    load_image_oriented, source_stem, CREATE_NO_WINDOW,
+};
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+use image::codecs::gif::GifDecoder;
+use image::codecs::jpeg::JpegEncoder;
+use image::imageops::FilterType;
+use image::{AnimationDecoder, DynamicImage, ExtendedColorType, ImageFormat, RgbaImage};
+use krilla::geom::Size;
+use krilla::image::Image as KrillaImage;
+use krilla::page::PageSettings;
+use krilla::Document;
+use libloading::Library;
+use lopdf::{Document as LopdfDoc, Object};
+use std::collections::HashSet;
+use std::ffi::{c_char, c_int, c_void};
+use std::fs::{self, File};
+use std::io::{BufReader, Cursor};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PdfPageMode {
+    Fit,
+    A4,
+    Letter,
+}
+
+impl PdfPageMode {
+    pub const ALL: &'static [PdfPageMode] = &[Self::Fit, Self::A4, Self::Letter];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Fit => "Fit to image",
+            Self::A4 => "A4 (210×297 mm)",
+            Self::Letter => "Letter (8.5×11 in)",
+        }
+    }
+}
+
+pub fn images_to_pdf(
+    inputs: &[PathBuf],
+    out_dir: &Path,
+    page_mode: PdfPageMode,
+    margin_pt: f32,
+) -> Result<PathBuf, String> {
+    if inputs.is_empty() {
+        return Err("Select at least one image to merge into PDF".into());
+    }
+    let margin = margin_pt.clamp(0.0, 96.0);
+    let mut doc = Document::new();
+
+    for path in inputs {
+        let img = load_image_oriented(path)?;
+        let rgb = flatten_to_rgb(&img);
+        let (w, h) = rgb.dimensions();
+        let mut jpeg = Vec::new();
+        let mut enc = JpegEncoder::new_with_quality(Cursor::new(&mut jpeg), 92);
+        enc.encode(rgb.as_raw(), w, h, ExtendedColorType::Rgb8)
+            .map_err(|e| format!("Failed to encode image for PDF: {}", e))?;
+
+        let (page_w, page_h, draw_w, draw_h, ox, oy) = match page_mode {
+            PdfPageMode::Fit => {
+                let pw = (w as f32 + margin * 2.0).max(16.0);
+                let ph = (h as f32 + margin * 2.0).max(16.0);
+                (pw, ph, w as f32, h as f32, margin, margin)
+            }
+            PdfPageMode::A4 | PdfPageMode::Letter => {
+                let (base_w, base_h) = if page_mode == PdfPageMode::A4 {
+                    (595.28f32, 841.89f32)
+                } else {
+                    (612.0f32, 792.0f32)
+                };
+                // Auto-match orientation to the image so wide images fill landscape pages cleanly.
+                let (pw, ph) = if w > h { (base_h, base_w) } else { (base_w, base_h) };
+                let avail_w = (pw - margin * 2.0).max(16.0);
+                let avail_h = (ph - margin * 2.0).max(16.0);
+                let scale = (avail_w / w.max(1) as f32).min(avail_h / h.max(1) as f32);
+                let dw = w as f32 * scale;
+                let dh = h as f32 * scale;
+                (pw, ph, dw, dh, (pw - dw) / 2.0, (ph - dh) / 2.0)
+            }
+        };
+
+        let krilla_img = KrillaImage::from_jpeg(jpeg.into(), false)
+            .map_err(|e| format!("Failed to embed image into PDF: {:?}", e))?;
+        let mut page = doc.start_page_with(
+            PageSettings::from_wh(page_w, page_h)
+                .ok_or_else(|| "Invalid PDF page dimensions".to_string())?,
+        );
+        let mut surface = page.surface();
+        surface.push_transform(&krilla::geom::Transform::from_translate(ox, oy));
+        surface.draw_image(
+            krilla_img,
+            Size::from_wh(draw_w, draw_h).ok_or_else(|| "Invalid draw size".to_string())?,
+        );
+        surface.pop();
+        surface.finish();
+        page.finish();
+    }
+
+    let bytes = doc
+        .finish()
+        .map_err(|e| format!("Failed to write PDF document: {:?}", e))?;
+    let stem = source_stem(&inputs[0]);
+    let out_path = image_output_path(out_dir, &stem, "merged", "pdf");
+    fs::create_dir_all(out_dir).map_err(|e| e.to_string())?;
+    fs::write(&out_path, bytes).map_err(|e| e.to_string())?;
+    Ok(out_path)
+}
+
+/* ---------- PDFium dynamic loader for PDF -> Images ---------- */
+struct PdfiumApi {
+    _lib: Library,
+    load_mem_doc: unsafe extern "C" fn(*const c_void, c_int, *const c_char) -> *mut c_void,
+    close_doc: unsafe extern "C" fn(*mut c_void),
+    get_page_count: unsafe extern "C" fn(*mut c_void) -> c_int,
+    load_page: unsafe extern "C" fn(*mut c_void, c_int) -> *mut c_void,
+    close_page: unsafe extern "C" fn(*mut c_void),
+    get_page_width: unsafe extern "C" fn(*mut c_void) -> f64,
+    get_page_height: unsafe extern "C" fn(*mut c_void) -> f64,
+    bitmap_create: unsafe extern "C" fn(c_int, c_int, c_int) -> *mut c_void,
+    bitmap_fill_rect: unsafe extern "C" fn(*mut c_void, c_int, c_int, c_int, c_int, u32),
+    render_page_bitmap:
+        unsafe extern "C" fn(*mut c_void, *mut c_void, c_int, c_int, c_int, c_int, c_int, c_int),
+    bitmap_get_buffer: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
+    bitmap_get_stride: unsafe extern "C" fn(*mut c_void) -> c_int,
+    bitmap_destroy: unsafe extern "C" fn(*mut c_void),
+}
+
+unsafe impl Send for PdfiumApi {}
+
+static PDFIUM_API: OnceLock<Result<Mutex<PdfiumApi>, String>> = OnceLock::new();
+
+pub fn find_pdfium_dll() -> Option<PathBuf> {
+    if let Some(p) = crate::converter::find_binary("pdfium") {
+        return Some(p);
+    }
+    let data_dir = crate::state::resolve_data_dir();
+    let mut roots = crate::state::bundled_tool_search_dirs(Some(&data_dir));
+    if let Some(exe_dir) = crate::state::exe_dir() {
+        roots.push(exe_dir.join("pdfium"));
+        roots.push(exe_dir);
+    }
+    for r in roots {
+        for cand in [r.join("pdfium").join("pdfium.dll"), r.join("pdfium.dll")] {
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    let dev_cache = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("target")
+        .join("tool-cache")
+        .join("pdfium.dll");
+    dev_cache.is_file().then_some(dev_cache)
+}
+
+fn load_pdfium() -> Result<&'static Mutex<PdfiumApi>, String> {
+    let res = PDFIUM_API.get_or_init(|| unsafe {
+        let dll = find_pdfium_dll()
+            .ok_or_else(|| "pdfium.dll not found in Hustfy tools\\pdfium folder".to_string())?;
+        let lib = Library::new(&dll)
+            .map_err(|e| format!("Failed to load pdfium.dll ({}): {}", dll.display(), e))?;
+        let init: unsafe extern "C" fn() = *lib
+            .get::<unsafe extern "C" fn()>(b"FPDF_InitLibrary\0")
+            .map_err(|e| format!("Missing FPDF_InitLibrary: {}", e))?;
+        let load_mem_doc = *lib
+            .get(b"FPDF_LoadMemDocument\0")
+            .map_err(|e| format!("Missing FPDF_LoadMemDocument: {}", e))?;
+        let close_doc = *lib
+            .get(b"FPDF_CloseDocument\0")
+            .map_err(|e| format!("Missing FPDF_CloseDocument: {}", e))?;
+        let get_page_count = *lib
+            .get(b"FPDF_GetPageCount\0")
+            .map_err(|e| format!("Missing FPDF_GetPageCount: {}", e))?;
+        let load_page = *lib
+            .get(b"FPDF_LoadPage\0")
+            .map_err(|e| format!("Missing FPDF_LoadPage: {}", e))?;
+        let close_page = *lib
+            .get(b"FPDF_ClosePage\0")
+            .map_err(|e| format!("Missing FPDF_ClosePage: {}", e))?;
+        let get_page_width = *lib
+            .get(b"FPDF_GetPageWidth\0")
+            .map_err(|e| format!("Missing FPDF_GetPageWidth: {}", e))?;
+        let get_page_height = *lib
+            .get(b"FPDF_GetPageHeight\0")
+            .map_err(|e| format!("Missing FPDF_GetPageHeight: {}", e))?;
+        let bitmap_create = *lib
+            .get(b"FPDFBitmap_Create\0")
+            .map_err(|e| format!("Missing FPDFBitmap_Create: {}", e))?;
+        let bitmap_fill_rect = *lib
+            .get(b"FPDFBitmap_FillRect\0")
+            .map_err(|e| format!("Missing FPDFBitmap_FillRect: {}", e))?;
+        let render_page_bitmap = *lib
+            .get(b"FPDF_RenderPageBitmap\0")
+            .map_err(|e| format!("Missing FPDF_RenderPageBitmap: {}", e))?;
+        let bitmap_get_buffer = *lib
+            .get(b"FPDFBitmap_GetBuffer\0")
+            .map_err(|e| format!("Missing FPDFBitmap_GetBuffer: {}", e))?;
+        let bitmap_get_stride = *lib
+            .get(b"FPDFBitmap_GetStride\0")
+            .map_err(|e| format!("Missing FPDFBitmap_GetStride: {}", e))?;
+        let bitmap_destroy = *lib
+            .get(b"FPDFBitmap_Destroy\0")
+            .map_err(|e| format!("Missing FPDFBitmap_Destroy: {}", e))?;
+
+        init();
+        Ok(Mutex::new(PdfiumApi {
+            _lib: lib,
+            load_mem_doc,
+            close_doc,
+            get_page_count,
+            load_page,
+            close_page,
+            get_page_width,
+            get_page_height,
+            bitmap_create,
+            bitmap_fill_rect,
+            render_page_bitmap,
+            bitmap_get_buffer,
+            bitmap_get_stride,
+            bitmap_destroy,
+        }))
+    });
+    res.as_ref().map_err(|e| e.clone())
+}
+
+pub fn parse_page_spec(spec: &str, total_pages: usize) -> Vec<usize> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("all") {
+        return (0..total_pages).collect();
+    }
+    let mut set = HashSet::new();
+    for part in trimmed.split(',') {
+        let p = part.trim();
+        if p.is_empty() {
+            continue;
+        }
+        if let Some((a, b)) = p.split_once('-') {
+            if let (Ok(start), Ok(end)) = (a.trim().parse::<usize>(), b.trim().parse::<usize>()) {
+                let lo = start.min(end).max(1);
+                let hi = start.max(end).min(total_pages);
+                for n in lo..=hi {
+                    set.insert(n - 1);
+                }
+            }
+        } else if let Ok(n) = p.parse::<usize>() {
+            if n >= 1 && n <= total_pages {
+                set.insert(n - 1);
+            }
+        }
+    }
+    let mut pages: Vec<usize> = set.into_iter().collect();
+    pages.sort();
+    pages
+}
+
+pub fn pdf_to_images(
+    input: &Path,
+    out_dir: &Path,
+    pages_spec: &str,
+    dpi: u32,
+    out_ext: &str,
+    zip_output: bool,
+) -> Result<Vec<PathBuf>, String> {
+    let pdf_bytes = fs::read(input).map_err(|e| format!("Failed to read PDF: {}", e))?;
+    let api_mutex = load_pdfium()?;
+    let api = api_mutex.lock().unwrap_or_else(|e| e.into_inner());
+    let scale = (dpi.clamp(72, 600) as f64) / 72.0;
+    let ext = out_ext.trim_start_matches('.').to_ascii_lowercase();
+    let stem = source_stem(input);
+
+    let mut rendered: Vec<(String, Vec<u8>)> = Vec::new();
+    unsafe {
+        let doc = (api.load_mem_doc)(
+            pdf_bytes.as_ptr() as *const c_void,
+            pdf_bytes.len() as c_int,
+            std::ptr::null(),
+        );
+        if doc.is_null() {
+            return Err("Failed to open PDF (file may be corrupted or password-protected)".into());
+        }
+
+        let total = (api.get_page_count)(doc).max(0) as usize;
+        let pages = parse_page_spec(pages_spec, total);
+        if pages.is_empty() {
+            (api.close_doc)(doc);
+            return Err("No valid PDF pages matched the page range".into());
+        }
+
+        for page_idx in pages {
+            let page = (api.load_page)(doc, page_idx as c_int);
+            if page.is_null() {
+                continue;
+            }
+            let pw = (api.get_page_width)(page).max(1.0);
+            let ph = (api.get_page_height)(page).max(1.0);
+            let px_w = (pw * scale).round().clamp(1.0, 8192.0) as c_int;
+            let px_h = (ph * scale).round().clamp(1.0, 8192.0) as c_int;
+
+            let bitmap = (api.bitmap_create)(px_w, px_h, 0);
+            if !bitmap.is_null() {
+                // Fill white background (ARGB 0xFFFFFFFF) before rendering.
+                (api.bitmap_fill_rect)(bitmap, 0, 0, px_w, px_h, 0xFFFF_FFFF);
+                // FPDF_ANNOT (0x01) | FPDF_PRINTING (0x800)
+                (api.render_page_bitmap)(bitmap, page, 0, 0, px_w, px_h, 0, 0x01 | 0x800);
+                let buf = (api.bitmap_get_buffer)(bitmap) as *const u8;
+                let stride = (api.bitmap_get_stride)(bitmap) as usize;
+                let w = px_w as usize;
+                let h = px_h as usize;
+                let mut rgba = vec![255u8; w * h * 4];
+                for y in 0..h {
+                    let row = std::slice::from_raw_parts(buf.add(y * stride), w * 4);
+                    let dst_row = &mut rgba[y * w * 4..(y + 1) * w * 4];
+                    for x in 0..w {
+                        let si = x * 4;
+                        // PDFium BGRx -> RGBA
+                        dst_row[si] = row[si + 2];
+                        dst_row[si + 1] = row[si + 1];
+                        dst_row[si + 2] = row[si];
+                        dst_row[si + 3] = 255;
+                    }
+                }
+                (api.bitmap_destroy)(bitmap);
+                let img = DynamicImage::ImageRgba8(
+                    RgbaImage::from_raw(px_w as u32, px_h as u32, rgba)
+                        .ok_or_else(|| "Bitmap buffer mismatch".to_string())?,
+                );
+                let encoded = encode_image_bytes(&img, &ext, 95)?;
+                rendered.push((format!("{}_page_{:03}.{}", stem, page_idx + 1, ext), encoded));
+            }
+            (api.close_page)(page);
+        }
+        (api.close_doc)(doc);
+    }
+
+    if rendered.is_empty() {
+        return Err("PDFium rendered no pages".into());
+    }
+    fs::create_dir_all(out_dir).map_err(|e| e.to_string())?;
+    if zip_output && rendered.len() > 1 {
+        let out_zip = image_output_path(out_dir, &stem, "pages", "zip");
+        create_zip_from_entries(&out_zip, rendered)?;
+        Ok(vec![out_zip])
+    } else {
+        let mut outs = Vec::with_capacity(rendered.len());
+        for (name, bytes) in rendered {
+            let p_stem = Path::new(&name)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("page");
+            let path = image_output_path(out_dir, p_stem, "", &ext);
+            fs::write(&path, bytes).map_err(|e| e.to_string())?;
+            outs.push(path);
+        }
+        Ok(outs)
+    }
+}
+
+pub fn extract_images_from_pdf(input: &Path, out_dir: &Path) -> Result<PathBuf, String> {
+    let doc = LopdfDoc::load(input).map_err(|e| format!("Failed to read PDF: {}", e))?;
+    let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut idx = 1usize;
+    let mut seen_ids = HashSet::new();
+
+    for (obj_id, object) in doc.objects.iter() {
+        if !seen_ids.insert(*obj_id) {
+            continue;
+        }
+        let Ok(stream) = object.as_stream() else {
+            continue;
+        };
+        let is_image = stream
+            .dict
+            .get(b"Subtype")
+            .ok()
+            .and_then(|o| o.as_name().ok())
+            .map(|n| n == b"Image")
+            .unwrap_or(false);
+        if !is_image {
+            continue;
+        }
+        let width = stream
+            .dict
+            .get(b"Width")
+            .ok()
+            .and_then(|o| o.as_i64().ok())
+            .unwrap_or(0) as u32;
+        let height = stream
+            .dict
+            .get(b"Height")
+            .ok()
+            .and_then(|o| o.as_i64().ok())
+            .unwrap_or(0) as u32;
+        if width == 0 || height == 0 {
+            continue;
+        }
+
+        let filter = stream.dict.get(b"Filter").ok().and_then(|o| match o {
+            Object::Name(n) => Some(n.as_slice()),
+            Object::Array(arr) => arr.last().and_then(|x| x.as_name().ok()),
+            _ => None,
+        });
+
+        // Raw DCTDecode streams are native JPEGs — extract bit-exact with zero re-encoding.
+        if filter == Some(b"DCTDecode") {
+            entries.push((format!("image_{:03}.jpg", idx), stream.content.clone()));
+            idx += 1;
+            continue;
+        }
+
+        let cs = stream
+            .dict
+            .get(b"ColorSpace")
+            .ok()
+            .and_then(|o| o.as_name().ok())
+            .unwrap_or(b"DeviceRGB");
+        let bpc = stream
+            .dict
+            .get(b"BitsPerComponent")
+            .ok()
+            .and_then(|o| o.as_i64().ok())
+            .unwrap_or(8);
+        if bpc != 8 {
+            continue;
+        }
+
+        if let Ok(decoded) = stream.decompressed_content() {
+            let expected_px = (width as usize) * (height as usize);
+            let mut png_bytes = Vec::new();
+            let converted = if cs == b"DeviceGray" && decoded.len() >= expected_px {
+                let mut cur = Cursor::new(&mut png_bytes);
+                image::GrayImage::from_raw(width, height, decoded[..expected_px].to_vec())
+                    .map(|g| DynamicImage::ImageLuma8(g).write_to(&mut cur, ImageFormat::Png).is_ok())
+                    .unwrap_or(false)
+            } else if decoded.len() >= expected_px * 3 && cs == b"DeviceRGB" {
+                let mut cur = Cursor::new(&mut png_bytes);
+                image::RgbImage::from_raw(width, height, decoded[..expected_px * 3].to_vec())
+                    .map(|r| DynamicImage::ImageRgb8(r).write_to(&mut cur, ImageFormat::Png).is_ok())
+                    .unwrap_or(false)
+            } else if decoded.len() >= expected_px * 4 && cs == b"DeviceCMYK" {
+                let mut rgb = Vec::with_capacity(expected_px * 3);
+                for px in decoded[..expected_px * 4].chunks_exact(4) {
+                    let c = px[0] as f32 / 255.0;
+                    let m = px[1] as f32 / 255.0;
+                    let y = px[2] as f32 / 255.0;
+                    let k = px[3] as f32 / 255.0;
+                    rgb.push((255.0 * (1.0 - c) * (1.0 - k)).round() as u8);
+                    rgb.push((255.0 * (1.0 - m) * (1.0 - k)).round() as u8);
+                    rgb.push((255.0 * (1.0 - y) * (1.0 - k)).round() as u8);
+                }
+                let mut cur = Cursor::new(&mut png_bytes);
+                image::RgbImage::from_raw(width, height, rgb)
+                    .map(|r| DynamicImage::ImageRgb8(r).write_to(&mut cur, ImageFormat::Png).is_ok())
+                    .unwrap_or(false)
+            } else {
+                false
+            };
+
+            if converted && !png_bytes.is_empty() {
+                entries.push((format!("image_{:03}.png", idx), png_bytes));
+                idx += 1;
+            }
+        }
+    }
+
+    if entries.is_empty() {
+        return Err("No embedded raster images found in this PDF".into());
+    }
+    let out_zip = image_output_path(out_dir, &source_stem(input), "images", "zip");
+    create_zip_from_entries(&out_zip, entries)?;
+    Ok(out_zip)
+}
+
+fn is_video_ext(path: &Path) -> bool {
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    matches!(
+        ext.as_str(),
+        "mp4" | "mov" | "mkv" | "webm" | "avi" | "flv" | "wmv" | "m4v"
+    )
+}
+
+pub fn make_gif(
+    inputs: &[PathBuf],
+    out_dir: &Path,
+    fps: u8,
+    max_width: u32,
+) -> Result<PathBuf, String> {
+    if inputs.is_empty() {
+        return Err("Select images or a video clip to create a GIF".into());
+    }
+    let safe_fps = fps.clamp(1, 30);
+    let safe_w = max_width.clamp(120, 1920);
+    let out_path = image_output_path(out_dir, &source_stem(&inputs[0]), "anim", "gif");
+    fs::create_dir_all(out_dir).map_err(|e| e.to_string())?;
+
+    if inputs.len() == 1 && is_video_ext(&inputs[0]) {
+        let ffmpeg = crate::converter::find_binary("ffmpeg")
+            .ok_or_else(|| "FFmpeg is required to turn video into GIF".to_string())?;
+        let vf = format!(
+            "fps={},scale={}:-1:flags=lanczos,split[s0][s1];[s0]palettegen[p];[s1][p]paletteuse",
+            safe_fps, safe_w
+        );
+        let mut cmd = std::process::Command::new(&ffmpeg);
+        #[cfg(windows)]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        cmd.args(["-y", "-i"])
+            .arg(&inputs[0])
+            .args(["-vf", &vf])
+            .arg(&out_path)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped());
+        let out = cmd.output().map_err(|e| e.to_string())?;
+        if !out.status.success() || !out_path.is_file() {
+            return Err("FFmpeg failed to convert video into GIF".into());
+        }
+        return Ok(out_path);
+    }
+
+    let first = load_image_oriented(&inputs[0])?;
+    let aspect = first.height() as f32 / first.width().max(1) as f32;
+    let target_w = first.width().min(safe_w).max(1);
+    let target_h = (target_w as f32 * aspect).round().clamp(1.0, 1920.0) as u32;
+    let w_u16 = target_w.min(u16::MAX as u32) as u16;
+    let h_u16 = target_h.min(u16::MAX as u32) as u16;
+    let delay_cs = (100.0 / safe_fps as f32).round().max(2.0) as u16;
+
+    let mut file = File::create(&out_path).map_err(|e| e.to_string())?;
+    let mut encoder = gif::Encoder::new(&mut file, w_u16, h_u16, &[])
+        .map_err(|e| format!("Failed to init GIF encoder: {}", e))?;
+    encoder
+        .set_repeat(gif::Repeat::Infinite)
+        .map_err(|e| e.to_string())?;
+
+    for path in inputs {
+        let img = load_image_oriented(path)?;
+        let mut rgba = img
+            .resize_exact(target_w, target_h, FilterType::Lanczos3)
+            .to_rgba8()
+            .into_raw();
+        let mut frame = gif::Frame::from_rgba_speed(w_u16, h_u16, &mut rgba, 10);
+        frame.delay = delay_cs;
+        frame.dispose = gif::DisposalMethod::Background;
+        encoder
+            .write_frame(&frame)
+            .map_err(|e| format!("Failed to write GIF frame: {}", e))?;
+    }
+    drop(encoder);
+    Ok(out_path)
+}
+
+pub fn extract_gif_frames(
+    input: &Path,
+    out_dir: &Path,
+    frame_ext: &str,
+) -> Result<PathBuf, String> {
+    let file = File::open(input).map_err(|e| format!("Failed to open GIF: {}", e))?;
+    let decoder = GifDecoder::new(BufReader::new(file))
+        .map_err(|e| format!("Invalid GIF file: {}", e))?;
+    let frames = decoder
+        .into_frames()
+        .collect_frames()
+        .map_err(|e| format!("Failed to decode GIF frames: {}", e))?;
+    if frames.is_empty() {
+        return Err("GIF contains no frames".into());
+    }
+    let ext = frame_ext.trim_start_matches('.').to_ascii_lowercase();
+    let mut entries = Vec::with_capacity(frames.len());
+    for (i, frame) in frames.into_iter().enumerate() {
+        let img = DynamicImage::ImageRgba8(frame.into_buffer());
+        let bytes = encode_image_bytes(&img, &ext, 95)?;
+        entries.push((format!("frame_{:04}.{}", i + 1, ext), bytes));
+    }
+    let out_zip = image_output_path(out_dir, &source_stem(input), "frames", "zip");
+    create_zip_from_entries(&out_zip, entries)?;
+    Ok(out_zip)
+}

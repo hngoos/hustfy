@@ -1,4 +1,5 @@
 use crate::icons;
+use crate::image_ui::{ImageMessage, ImageWorkspace};
 use crate::notify;
 use crate::theme;
 use crate::tray;
@@ -36,12 +37,14 @@ pub fn set_bootstrap(core: Arc<AppCore>, rx: UnboundedReceiver<CoreEvent>, start
 pub enum Route {
     Downloads,
     Converter,
+    Image,
 }
 
 impl Route {
     fn from_str(s: &str) -> Self {
         match s {
             "converter" => Self::Converter,
+            "image" => Self::Image,
             _ => Self::Downloads,
         }
     }
@@ -50,6 +53,7 @@ impl Route {
         match self {
             Self::Downloads => "downloads",
             Self::Converter => "converter",
+            Self::Image => "image",
         }
     }
 }
@@ -160,6 +164,9 @@ pub enum Message {
     RemoveConverterJob(String),
     ClearDoneConverterJobs,
 
+    // Image toolkit
+    Image(ImageMessage),
+
     // Auto-updater
     StartDeferredUpdateCheck,
     CheckForUpdate,
@@ -206,6 +213,9 @@ pub struct App {
     jobs: Vec<ConverterJob>,
     drag_hover: bool,
     conv_error: Option<String>,
+
+    // Image toolkit state
+    image_ws: ImageWorkspace,
 
     // Auto-updater state
     update_checking: bool,
@@ -307,6 +317,7 @@ impl App {
         let init_w = cfg.window_width;
         let init_h = cfg.window_height;
 
+        let image_ws = ImageWorkspace::new(Arc::clone(&core));
         let app = Self {
             core,
             main_window: None,
@@ -334,6 +345,7 @@ impl App {
             jobs: Vec::new(),
             drag_hover: false,
             conv_error: None,
+            image_ws,
             update_checking: false,
             update_manual: false,
             update_available: None,
@@ -390,6 +402,7 @@ impl App {
             } if modifiers.control() && !modifiers.alt() && !modifiers.shift() => match c.as_str() {
                 "1" => Some(Message::SelectRoute(Route::Downloads)),
                 "2" => Some(Message::SelectRoute(Route::Converter)),
+                "3" => Some(Message::SelectRoute(Route::Image)),
                 _ => None,
             },
             _ => None,
@@ -493,6 +506,9 @@ impl App {
             }
             Message::FileDropped(path) => {
                 self.drag_hover = false;
+                if self.route == Route::Image {
+                    return self.image_ws.handle_file_dropped(path).map(Message::Image);
+                }
                 self.route = Route::Converter;
                 self.save_config();
                 let core = Arc::clone(&self.core);
@@ -545,6 +561,8 @@ impl App {
                     progress,
                     stage,
                 } => {
+                    self.image_ws
+                        .on_tool_install_progress(name.clone(), progress, stage.clone());
                     self.installing_tool = Some(name);
                     self.tool_install_progress = progress;
                     self.tool_install_stage = stage;
@@ -880,6 +898,9 @@ impl App {
                 Task::none()
             }
 
+            // Image toolkit
+            Message::Image(im) => self.image_ws.update(im).map(Message::Image),
+
             // Auto-updater
             Message::StartDeferredUpdateCheck => {
                 if self.update_checking
@@ -1002,6 +1023,7 @@ impl App {
         let main_content = match self.route {
             Route::Downloads => self.view_downloads(p),
             Route::Converter => self.view_converter(p),
+            Route::Image => self.image_ws.view(p, self.dark).map(Message::Image),
         };
 
         let body = container(main_content)
@@ -1150,6 +1172,15 @@ impl App {
             },
         )
         .into();
+        let img_icon = icons::image_icon(
+            15.0,
+            if self.route == Route::Image {
+                p.text
+            } else {
+                p.muted
+            },
+        )
+        .into();
 
         let mut col = column![
             top_bar,
@@ -1169,6 +1200,14 @@ impl App {
                 Route::Converter,
                 conv_icon,
                 Some(job_count)
+            ),
+            nav_item(
+                self.route,
+                p,
+                "Image",
+                Route::Image,
+                img_icon,
+                None
             ),
             space::vertical().height(Length::Fill),
         ]

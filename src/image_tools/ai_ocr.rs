@@ -1,0 +1,542 @@
+use super::{
+    image_output_path, load_image_oriented, save_image_format, source_stem, CREATE_NO_WINDOW,
+};
+use crate::events::CoreEvent;
+use crate::state::AppCore;
+use futures_util::StreamExt;
+use image::imageops::FilterType;
+use image::{DynamicImage, RgbaImage};
+use ort::session::Session;
+use ort::value::TensorRef;
+use std::fs::{self, File};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+use tokio::io::AsyncWriteExt;
+use uuid::Uuid;
+use zip::ZipArchive;
+
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+
+const ORT_ZIP_URL: &str =
+    "https://github.com/microsoft/onnxruntime/releases/download/v1.20.1/onnxruntime-win-x64-1.20.1.zip";
+const SILUETA_URL: &str =
+    "https://github.com/danielgatis/rembg/releases/download/v0.0.0/silueta.onnx";
+const REALESRGAN_URL: &str =
+    "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.5.0/realesrgan-ncnn-vulkan-20220424-windows.zip";
+
+pub fn list_windows_ocr_languages() -> Vec<String> {
+    let script = r#"
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+Add-Type -AssemblyName System.Runtime.WindowsRuntime
+[void][Windows.Media.Ocr.OcrEngine, Windows.Foundation, ContentType=WindowsRuntime]
+[Windows.Media.Ocr.OcrEngine]::AvailableRecognizerLanguages | ForEach-Object { $_.LanguageTag }
+"#;
+    let mut cmd = std::process::Command::new("powershell.exe");
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd.args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-Command",
+        script,
+    ])
+    .stdin(std::process::Stdio::null())
+    .stdout(std::process::Stdio::piped())
+    .stderr(std::process::Stdio::null());
+    let Ok(out) = cmd.output() else {
+        return vec!["en-US".into()];
+    };
+    let langs: Vec<String> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty())
+        .collect();
+    if langs.is_empty() {
+        vec!["en-US".into()]
+    } else {
+        langs
+    }
+}
+
+pub fn run_windows_ocr(input: &Path, lang_tag: Option<&str>) -> Result<String, String> {
+    // Convert non-standard formats (HEIC/AVIF/SVG/WebP) to a temp PNG for WinRT BitmapDecoder.
+    let ext = input
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    let (ocr_path, cleanup_tmp) = if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "bmp" | "tiff" | "tif") {
+        (input.to_path_buf(), None)
+    } else {
+        let img = load_image_oriented(input)?;
+        let tmp = std::env::temp_dir().join(format!("hustfy-ocr-{}.png", Uuid::new_v4()));
+        save_image_format(&img, &tmp, "png", 100)?;
+        (tmp.clone(), Some(tmp))
+    };
+
+    let script = r#"
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+Add-Type -AssemblyName System.Runtime.WindowsRuntime
+[void][Windows.Storage.StorageFile, Windows.Storage, ContentType=WindowsRuntime]
+[void][Windows.Graphics.Imaging.BitmapDecoder, Windows.Foundation, ContentType=WindowsRuntime]
+[void][Windows.Graphics.Imaging.SoftwareBitmap, Windows.Foundation, ContentType=WindowsRuntime]
+[void][Windows.Media.Ocr.OcrEngine, Windows.Foundation, ContentType=WindowsRuntime]
+[void][Windows.Globalization.Language, Windows.Foundation, ContentType=WindowsRuntime]
+
+$asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
+    $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'
+})[0]
+function Await($WinRtTask, $ResultType) {
+    $asTask = $asTaskGeneric.MakeGenericMethod($ResultType)
+    $netTask = $asTask.Invoke($null, @($WinRtTask))
+    $netTask.Wait(-1) | Out-Null
+    $netTask.Result
+}
+
+$imgPath = $env:HUSTFY_OCR_PATH
+$langTag = $env:HUSTFY_OCR_LANG
+$file = Await ([Windows.Storage.StorageFile]::GetFileFromPathAsync($imgPath)) ([Windows.Storage.StorageFile])
+$stream = Await ($file.OpenAsync([Windows.Storage.FileAccessMode]::Read)) ([Windows.Storage.Streams.IRandomAccessStream])
+$decoder = Await ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
+$bitmap = Await ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
+$stream.Dispose()
+
+$engine = $null
+if ($langTag -and $langTag -ne 'auto') {
+    $lang = New-Object Windows.Globalization.Language($langTag)
+    $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($lang)
+}
+if (-not $engine) {
+    $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()
+}
+if (-not $engine) {
+    $langs = [Windows.Media.Ocr.OcrEngine]::AvailableRecognizerLanguages
+    if ($langs.Count -gt 0) { $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($langs[0]) }
+}
+if (-not $engine) { throw 'No Windows OCR language pack installed.' }
+
+$res = Await ($engine.RecognizeAsync($bitmap)) ([Windows.Media.Ocr.OcrResult])
+($res.Lines | ForEach-Object { $_.Text }) -join "`n"
+"#;
+
+    let mut cmd = std::process::Command::new("powershell.exe");
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd.args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-Command",
+        script,
+    ])
+    .env("HUSTFY_OCR_PATH", ocr_path.to_string_lossy().to_string())
+    .env("HUSTFY_OCR_LANG", lang_tag.unwrap_or("auto"))
+    .stdin(std::process::Stdio::null())
+    .stdout(std::process::Stdio::piped())
+    .stderr(std::process::Stdio::piped());
+
+    let output = cmd.output().map_err(|e| format!("Failed to start Windows OCR: {}", e));
+    if let Some(tmp) = cleanup_tmp {
+        let _ = fs::remove_file(tmp);
+    }
+    let out = output?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if err.is_empty() {
+            "Windows OCR failed".into()
+        } else {
+            err
+        });
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/* ---------- AI tool paths inside Hustfy's tools\ai\ ---------- */
+fn ai_root_in_search(app_data_dir: &Path) -> PathBuf {
+    for dir in crate::state::bundled_tool_search_dirs(Some(app_data_dir)) {
+        let cand = dir.join("ai");
+        if cand.is_dir() {
+            return cand;
+        }
+    }
+    crate::state::resolve_tools_dir(app_data_dir).join("ai")
+}
+
+pub fn rembg_paths(app_data_dir: &Path) -> (PathBuf, PathBuf) {
+    let root = ai_root_in_search(app_data_dir);
+    (root.join("onnxruntime.dll"), root.join("silueta.onnx"))
+}
+
+pub fn is_rembg_ready(app_data_dir: &Path) -> bool {
+    let (dll, model) = rembg_paths(app_data_dir);
+    dll.is_file() && model.is_file()
+}
+
+pub fn upscale_paths(app_data_dir: &Path) -> (PathBuf, PathBuf) {
+    let dir = ai_root_in_search(app_data_dir).join("realesrgan");
+    (
+        dir.join("realesrgan-ncnn-vulkan.exe"),
+        dir.join("models").join("realesrgan-x4plus.bin"),
+    )
+}
+
+pub fn is_upscale_ready(app_data_dir: &Path) -> bool {
+    let (exe, model) = upscale_paths(app_data_dir);
+    exe.is_file() && model.is_file()
+}
+
+async fn download_with_progress(
+    core: &AppCore,
+    url: &str,
+    dst: &Path,
+    tool_name: &str,
+    stage: &str,
+    base_pct: f32,
+    span_pct: f32,
+) -> Result<(), String> {
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let resp = core
+        .http_client
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| format!("Download failed: {}", e))?;
+    if !resp.status().is_success() {
+        return Err(format!("Download returned HTTP {}", resp.status()));
+    }
+    let total = resp.content_length().unwrap_or(0);
+    let mut file = tokio::fs::File::create(dst)
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut stream = resp.bytes_stream();
+    let mut done = 0u64;
+    let mut last_emit = Instant::now();
+    let _ = core.events.send(CoreEvent::ToolInstallProgress {
+        name: tool_name.into(),
+        progress: base_pct,
+        stage: stage.into(),
+    });
+    while let Some(chunk) = tokio::time::timeout(Duration::from_secs(45), stream.next())
+        .await
+        .map_err(|_| "Download timed out".to_string())?
+    {
+        let bytes = chunk.map_err(|e| e.to_string())?;
+        file.write_all(&bytes).await.map_err(|e| e.to_string())?;
+        done += bytes.len() as u64;
+        if last_emit.elapsed() >= Duration::from_millis(120) {
+            last_emit = Instant::now();
+            if total > 0 {
+                let pct = base_pct + (done as f32 / total as f32) * span_pct;
+                let _ = core.events.send(CoreEvent::ToolInstallProgress {
+                    name: tool_name.into(),
+                    progress: pct.clamp(0.0, 99.0),
+                    stage: stage.into(),
+                });
+            }
+        }
+    }
+    file.flush().await.map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+pub async fn install_ai_rembg(core: Arc<AppCore>) -> Result<String, String> {
+    let ai_dir = crate::state::resolve_tools_dir(&core.app_data_dir).join("ai");
+    fs::create_dir_all(&ai_dir).map_err(|e| e.to_string())?;
+    let dll_dst = ai_dir.join("onnxruntime.dll");
+    let model_dst = ai_dir.join("silueta.onnx");
+
+    if !dll_dst.is_file() {
+        let zip_tmp = ai_dir.join("ort.zip.tmp");
+        let res = download_with_progress(
+            &core,
+            ORT_ZIP_URL,
+            &zip_tmp,
+            "Remove Background",
+            "Downloading ONNX Runtime...",
+            0.0,
+            55.0,
+        )
+        .await;
+        if let Err(e) = res {
+            let _ = fs::remove_file(&zip_tmp);
+            return Err(e);
+        }
+        let zip_c = zip_tmp.clone();
+        let dll_c = dll_dst.clone();
+        let extract_res = tokio::task::spawn_blocking(move || -> Result<(), String> {
+            let f = File::open(&zip_c).map_err(|e| e.to_string())?;
+            let mut archive = ZipArchive::new(f).map_err(|e| e.to_string())?;
+            let mut idx_found = None;
+            for i in 0..archive.len() {
+                let entry = archive.by_index(i).map_err(|e| e.to_string())?;
+                let norm = entry.name().replace('\\', "/").to_ascii_lowercase();
+                if norm.ends_with("/lib/onnxruntime.dll") {
+                    idx_found = Some(i);
+                    break;
+                }
+            }
+            let Some(i) = idx_found else {
+                return Err("onnxruntime.dll not found inside archive".into());
+            };
+            let mut entry = archive.by_index(i).map_err(|e| e.to_string())?;
+            let mut out = File::create(&dll_c).map_err(|e| e.to_string())?;
+            io::copy(&mut entry, &mut out).map_err(|e| e.to_string())?;
+            out.flush().map_err(|e| e.to_string())?;
+            Ok(())
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+        let _ = fs::remove_file(&zip_tmp);
+        extract_res?;
+    }
+
+    if !model_dst.is_file() {
+        let model_tmp = ai_dir.join("silueta.onnx.tmp");
+        let res = download_with_progress(
+            &core,
+            SILUETA_URL,
+            &model_tmp,
+            "Remove Background",
+            "Downloading Silueta model...",
+            55.0,
+            43.0,
+        )
+        .await;
+        if let Err(e) = res {
+            let _ = fs::remove_file(&model_tmp);
+            return Err(e);
+        }
+        fs::rename(&model_tmp, &model_dst).map_err(|e| e.to_string())?;
+    }
+
+    let _ = core.events.send(CoreEvent::ToolInstallProgress {
+        name: "Remove Background".into(),
+        progress: 100.0,
+        stage: "Ready".into(),
+    });
+    Ok("Remove Background AI installed in tools\\ai".into())
+}
+
+pub async fn install_ai_upscale(core: Arc<AppCore>) -> Result<String, String> {
+    let dest = crate::state::resolve_tools_dir(&core.app_data_dir)
+        .join("ai")
+        .join("realesrgan");
+    fs::create_dir_all(&dest).map_err(|e| e.to_string())?;
+    let zip_tmp = dest.join("realesrgan.zip.tmp");
+    let res = download_with_progress(
+        &core,
+        REALESRGAN_URL,
+        &zip_tmp,
+        "Upscale AI",
+        "Downloading Real-ESRGAN...",
+        0.0,
+        88.0,
+    )
+    .await;
+    if let Err(e) = res {
+        let _ = fs::remove_file(&zip_tmp);
+        return Err(e);
+    }
+    let _ = core.events.send(CoreEvent::ToolInstallProgress {
+        name: "Upscale AI".into(),
+        progress: 92.0,
+        stage: "Extracting Real-ESRGAN...".into(),
+    });
+    let zip_c = zip_tmp.clone();
+    let dest_c = dest.clone();
+    let extract_res = tokio::task::spawn_blocking(move || -> Result<(), String> {
+        let f = File::open(&zip_c).map_err(|e| e.to_string())?;
+        let mut archive = ZipArchive::new(f).map_err(|e| e.to_string())?;
+        for i in 0..archive.len() {
+            let mut entry = archive.by_index(i).map_err(|e| e.to_string())?;
+            let Some(rel) = entry.enclosed_name().map(|p| p.to_path_buf()) else {
+                continue;
+            };
+            let out_p = dest_c.join(rel);
+            if entry.is_dir() {
+                fs::create_dir_all(&out_p).map_err(|e| e.to_string())?;
+            } else {
+                if let Some(parent) = out_p.parent() {
+                    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                }
+                let mut out = File::create(&out_p).map_err(|e| e.to_string())?;
+                io::copy(&mut entry, &mut out).map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    let _ = fs::remove_file(&zip_tmp);
+    extract_res?;
+
+    Ok("Real-ESRGAN installed in tools\\ai\\realesrgan".into())
+}
+
+static REMBG_SESSION: OnceLock<Result<(ort::environment::Environment, Mutex<Session>), String>> =
+    OnceLock::new();
+
+fn get_rembg_session(app_data_dir: &Path) -> Result<&'static Mutex<Session>, String> {
+    let res = REMBG_SESSION.get_or_init(|| {
+        let (dll, model) = rembg_paths(app_data_dir);
+        if !dll.is_file() || !model.is_file() {
+            return Err("Background remover model is not installed yet".into());
+        }
+        let env = ort::init_from(&dll)
+            .map_err(|e| format!("Failed to init ONNX Runtime: {}", e))?
+            .build()
+            .map_err(|e| format!("Failed to build ONNX environment: {}", e))?;
+        let session = Session::builder(&env)
+            .map_err(|e| format!("ONNX session builder error: {}", e))?
+            .commit_from_file(&model)
+            .map_err(|e| format!("Failed to load silueta.onnx: {}", e))?;
+        Ok((env, Mutex::new(session)))
+    });
+    res.as_ref().map(|(_, s)| s).map_err(|e| e.clone())
+}
+
+pub fn remove_background_ai(
+    app_data_dir: &Path,
+    input: &Path,
+    out_dir: &Path,
+    bg_color: Option<[u8; 3]>,
+) -> Result<PathBuf, String> {
+    let img = load_image_oriented(input)?;
+    let (ow, oh) = (img.width(), img.height());
+    let model_in = 320usize;
+    let resized = img
+        .resize_exact(model_in as u32, model_in as u32, FilterType::Triangle)
+        .to_rgb8();
+
+    // NCHW tensor with ImageNet normalization.
+    let mean = [0.485f32, 0.456f32, 0.406f32];
+    let std = [0.229f32, 0.224f32, 0.225f32];
+    let mut tensor = vec![0.0f32; 3 * model_in * model_in];
+    let plane = model_in * model_in;
+    for y in 0..model_in {
+        for x in 0..model_in {
+            let px = resized.get_pixel(x as u32, y as u32).0;
+            let idx = y * model_in + x;
+            tensor[idx] = (px[0] as f32 / 255.0 - mean[0]) / std[0];
+            tensor[plane + idx] = (px[1] as f32 / 255.0 - mean[1]) / std[1];
+            tensor[2 * plane + idx] = (px[2] as f32 / 255.0 - mean[2]) / std[2];
+        }
+    }
+
+    let session_mutex = get_rembg_session(app_data_dir)?;
+    let mut session = session_mutex.lock().unwrap_or_else(|e| e.into_inner());
+    let input_tensor = TensorRef::from_array_view(([1usize, 3, model_in, model_in], tensor.as_slice()))
+        .map_err(|e| format!("Tensor error: {}", e))?;
+    let input_name = session.inputs()[0].name().to_string();
+    let outputs = session
+        .run(ort::inputs![input_name => input_tensor])
+        .map_err(|e| format!("ONNX inference error: {}", e))?;
+    let (_, mask_slice) = outputs[0]
+        .try_extract_tensor::<f32>()
+        .map_err(|e| format!("Output tensor error: {}", e))?;
+    if mask_slice.len() < plane {
+        return Err("Unexpected mask output size".into());
+    }
+
+    let mut min_v = f32::INFINITY;
+    let mut max_v = f32::NEG_INFINITY;
+    for &v in &mask_slice[..plane] {
+        min_v = min_v.min(v);
+        max_v = max_v.max(v);
+    }
+    let span = (max_v - min_v).max(1e-6);
+    let mut mask_img = image::GrayImage::new(model_in as u32, model_in as u32);
+    for (i, &v) in mask_slice[..plane].iter().enumerate() {
+        let norm = ((v - min_v) / span).clamp(0.0, 1.0);
+        let x = (i % model_in) as u32;
+        let y = (i / model_in) as u32;
+        mask_img.put_pixel(x, y, image::Luma([(norm * 255.0).round() as u8]));
+    }
+    drop(outputs);
+    drop(session);
+
+    let full_mask = image::imageops::resize(&mask_img, ow, oh, FilterType::Lanczos3);
+    let mut out_rgba: RgbaImage = img.to_rgba8();
+    for (x, y, px) in out_rgba.enumerate_pixels_mut() {
+        let alpha = full_mask.get_pixel(x, y).0[0];
+        if let Some(bg) = bg_color {
+            let a = alpha as f32 / 255.0;
+            let inv = 1.0 - a;
+            px[0] = (px[0] as f32 * a + bg[0] as f32 * inv).round().clamp(0.0, 255.0) as u8;
+            px[1] = (px[1] as f32 * a + bg[1] as f32 * inv).round().clamp(0.0, 255.0) as u8;
+            px[2] = (px[2] as f32 * a + bg[2] as f32 * inv).round().clamp(0.0, 255.0) as u8;
+            px[3] = 255;
+        } else {
+            px[3] = ((px[3] as u16 * alpha as u16) / 255) as u8;
+        }
+    }
+
+    let out_ext = if bg_color.is_some() { "png" } else { "png" };
+    let out_path = image_output_path(out_dir, &source_stem(input), "nobg", out_ext);
+    save_image_format(&DynamicImage::ImageRgba8(out_rgba), &out_path, out_ext, 100)?;
+    Ok(out_path)
+}
+
+pub fn upscale_image_ai(
+    app_data_dir: &Path,
+    input: &Path,
+    out_dir: &Path,
+    scale: u8,
+    anime: bool,
+    out_ext: &str,
+) -> Result<PathBuf, String> {
+    let (exe, _) = upscale_paths(app_data_dir);
+    if !exe.is_file() {
+        return Err("Real-ESRGAN AI is not installed yet".into());
+    }
+    let tmp_in = std::env::temp_dir().join(format!("hustfy-up-in-{}.png", Uuid::new_v4()));
+    let tmp_out = std::env::temp_dir().join(format!("hustfy-up-out-{}.png", Uuid::new_v4()));
+    let src_img = load_image_oriented(input)?;
+    let (orig_w, orig_h) = (src_img.width(), src_img.height());
+    save_image_format(&src_img, &tmp_in, "png", 100)?;
+
+    let model_name = if anime {
+        "realesrgan-x4plus-anime"
+    } else {
+        "realesrgan-x4plus"
+    };
+    let mut cmd = std::process::Command::new(&exe);
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd.args(["-i"])
+        .arg(&tmp_in)
+        .args(["-o"])
+        .arg(&tmp_out)
+        .args(["-n", model_name, "-s", "4", "-f", "png"])
+        .current_dir(exe.parent().unwrap_or_else(|| Path::new(".")))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped());
+    let output = cmd.output().map_err(|e| format!("Failed to run Real-ESRGAN: {}", e));
+    let _ = fs::remove_file(&tmp_in);
+    let out = output?;
+    if !out.status.success() || !tmp_out.is_file() {
+        let _ = fs::remove_file(&tmp_out);
+        let tail = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("Real-ESRGAN failed: {}", tail.lines().last().unwrap_or("unknown error")));
+    }
+
+    let mut upscaled = image::open(&tmp_out).map_err(|e| format!("Upscaled output error: {}", e))?;
+    let _ = fs::remove_file(&tmp_out);
+    if scale == 2 {
+        upscaled = upscaled.resize_exact(orig_w * 2, orig_h * 2, FilterType::Lanczos3);
+    }
+    let suffix = if scale == 2 { "2x" } else { "4x" };
+    let out_path = image_output_path(out_dir, &source_stem(input), suffix, out_ext);
+    save_image_format(&upscaled, &out_path, out_ext, 95)?;
+    Ok(out_path)
+}

@@ -1,0 +1,937 @@
+pub mod ai_ocr;
+pub mod edit;
+pub mod geometry;
+pub mod optimize;
+pub mod pdf_gif;
+pub mod utilities;
+
+use image::codecs::jpeg::JpegEncoder;
+use image::codecs::png::{CompressionType, FilterType as PngFilter, PngEncoder};
+use image::codecs::webp::WebPEncoder;
+use image::imageops::FilterType;
+use image::metadata::Orientation;
+use image::{
+    DynamicImage, ExtendedColorType, ImageDecoder, ImageEncoder, ImageFormat, ImageReader, Rgb,
+    RgbImage,
+};
+use std::fs::{self, File};
+use std::io::{BufWriter, Write};
+use std::path::{Path, PathBuf};
+use uuid::Uuid;
+use zip::write::SimpleFileOptions;
+use zip::ZipWriter;
+
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+
+#[cfg(windows)]
+pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ToolCategory {
+    All,
+    Optimize,
+    ResizeCrop,
+    Edit,
+    PdfGif,
+    Utilities,
+    AiOcr,
+}
+
+impl ToolCategory {
+    pub const ALL: &'static [ToolCategory] = &[
+        ToolCategory::All,
+        ToolCategory::Optimize,
+        ToolCategory::ResizeCrop,
+        ToolCategory::Edit,
+        ToolCategory::PdfGif,
+        ToolCategory::Utilities,
+        ToolCategory::AiOcr,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Optimize => "Optimize",
+            Self::ResizeCrop => "Resize & Crop",
+            Self::Edit => "Edit",
+            Self::PdfGif => "PDF & GIF",
+            Self::Utilities => "Utilities",
+            Self::AiOcr => "AI & OCR",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ToolId {
+    // Optimize (5)
+    Compress,
+    JpgSizeReducer,
+    GifCompress,
+    SvgCompress,
+    ExifMetadata,
+    // Resize & Crop (6)
+    Resize,
+    Crop,
+    RotateFlip,
+    Straighten,
+    SplitGrid,
+    Combine,
+    // Edit (7)
+    Watermark,
+    AddText,
+    DateStamp,
+    ContrastDuotone,
+    BlurRedact,
+    ScreenshotBeautifier,
+    PixelArt,
+    // PDF & GIF (5)
+    ImagesToPdf,
+    PdfToImages,
+    ExtractPdfImages,
+    GifMaker,
+    GifFrameExtractor,
+    // Utilities (7)
+    QrCode,
+    Base64,
+    Favicon,
+    ColorPicker,
+    Compare,
+    ImageToSvg,
+    UrlToImage,
+    // AI & OCR (3)
+    Ocr,
+    RemoveBg,
+    Upscale,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ToolMeta {
+    pub id: ToolId,
+    pub title: &'static str,
+    pub subtitle: &'static str,
+    pub category: ToolCategory,
+    pub badge: Option<&'static str>,
+}
+
+pub fn all_tools() -> &'static [ToolMeta] {
+    &[
+        // Optimize (5)
+        ToolMeta {
+            id: ToolId::Compress,
+            title: "Compress Image",
+            subtitle: "Shrink JPG, PNG & WebP with quality slider",
+            category: ToolCategory::Optimize,
+            badge: Some("Batch"),
+        },
+        ToolMeta {
+            id: ToolId::JpgSizeReducer,
+            title: "JPG Size Reducer",
+            subtitle: "Hit an exact target KB limit for forms",
+            category: ToolCategory::Optimize,
+            badge: Some("Batch"),
+        },
+        ToolMeta {
+            id: ToolId::GifCompress,
+            title: "GIF Compressor",
+            subtitle: "Reduce animated GIF colors & scale",
+            category: ToolCategory::Optimize,
+            badge: None,
+        },
+        ToolMeta {
+            id: ToolId::SvgCompress,
+            title: "SVG Compressor",
+            subtitle: "Minify SVG markup & drop editor bloat",
+            category: ToolCategory::Optimize,
+            badge: Some("Batch"),
+        },
+        ToolMeta {
+            id: ToolId::ExifMetadata,
+            title: "EXIF Metadata",
+            subtitle: "Inspect tags or strip camera/GPS data",
+            category: ToolCategory::Optimize,
+            badge: Some("Privacy"),
+        },
+        // Resize & Crop (6)
+        ToolMeta {
+            id: ToolId::Resize,
+            title: "Resize Image",
+            subtitle: "Exact pixels, percent or social presets",
+            category: ToolCategory::ResizeCrop,
+            badge: Some("Batch"),
+        },
+        ToolMeta {
+            id: ToolId::Crop,
+            title: "Crop Image",
+            subtitle: "Drag box with aspect lock or circle cut",
+            category: ToolCategory::ResizeCrop,
+            badge: Some("Canvas"),
+        },
+        ToolMeta {
+            id: ToolId::RotateFlip,
+            title: "Rotate & Flip",
+            subtitle: "90° / 180° turns and mirror flips",
+            category: ToolCategory::ResizeCrop,
+            badge: Some("Batch"),
+        },
+        ToolMeta {
+            id: ToolId::Straighten,
+            title: "Straighten",
+            subtitle: "Level tilted scans with optional auto-crop",
+            category: ToolCategory::ResizeCrop,
+            badge: Some("Live"),
+        },
+        ToolMeta {
+            id: ToolId::SplitGrid,
+            title: "Image Splitter",
+            subtitle: "Slice into 1..6 × 1..6 grid tiles (ZIP)",
+            category: ToolCategory::ResizeCrop,
+            badge: Some("Canvas"),
+        },
+        ToolMeta {
+            id: ToolId::Combine,
+            title: "Combine Images",
+            subtitle: "Join horizontally, vertically or in a grid",
+            category: ToolCategory::ResizeCrop,
+            badge: Some("Multi"),
+        },
+        // Edit (7)
+        ToolMeta {
+            id: ToolId::Watermark,
+            title: "Watermark",
+            subtitle: "Stamp text or logo across images",
+            category: ToolCategory::Edit,
+            badge: Some("Batch"),
+        },
+        ToolMeta {
+            id: ToolId::AddText,
+            title: "Add Text",
+            subtitle: "Place styled text caption with backdrop",
+            category: ToolCategory::Edit,
+            badge: Some("Live"),
+        },
+        ToolMeta {
+            id: ToolId::DateStamp,
+            title: "Date Stamp",
+            subtitle: "90s film amber or clean EXIF timestamp",
+            category: ToolCategory::Edit,
+            badge: Some("Batch"),
+        },
+        ToolMeta {
+            id: ToolId::ContrastDuotone,
+            title: "Contrast & Duotone",
+            subtitle: "Brightness, contrast, saturation & tone",
+            category: ToolCategory::Edit,
+            badge: Some("Live"),
+        },
+        ToolMeta {
+            id: ToolId::BlurRedact,
+            title: "Blur / Redact",
+            subtitle: "Draw boxes to blur, pixelate or black out",
+            category: ToolCategory::Edit,
+            badge: Some("Canvas"),
+        },
+        ToolMeta {
+            id: ToolId::ScreenshotBeautifier,
+            title: "Screenshot Frame",
+            subtitle: "Gradients, shadow, padding & window dots",
+            category: ToolCategory::Edit,
+            badge: Some("Live"),
+        },
+        ToolMeta {
+            id: ToolId::PixelArt,
+            title: "Pixel Art",
+            subtitle: "Retro block size & palette to PNG or SVG",
+            category: ToolCategory::Edit,
+            badge: Some("Live"),
+        },
+        // PDF & GIF (5)
+        ToolMeta {
+            id: ToolId::ImagesToPdf,
+            title: "Images to PDF",
+            subtitle: "Merge ordered images into one PDF",
+            category: ToolCategory::PdfGif,
+            badge: Some("Multi"),
+        },
+        ToolMeta {
+            id: ToolId::PdfToImages,
+            title: "PDF to Images",
+            subtitle: "Render PDF pages at 150–300 DPI offline",
+            category: ToolCategory::PdfGif,
+            badge: Some("PDFium"),
+        },
+        ToolMeta {
+            id: ToolId::ExtractPdfImages,
+            title: "Extract PDF Images",
+            subtitle: "Pull original embedded photos to ZIP",
+            category: ToolCategory::PdfGif,
+            badge: None,
+        },
+        ToolMeta {
+            id: ToolId::GifMaker,
+            title: "GIF Maker",
+            subtitle: "Build animated GIF from images or video",
+            category: ToolCategory::PdfGif,
+            badge: Some("Multi"),
+        },
+        ToolMeta {
+            id: ToolId::GifFrameExtractor,
+            title: "GIF Frames",
+            subtitle: "Export every GIF frame into a ZIP",
+            category: ToolCategory::PdfGif,
+            badge: None,
+        },
+        // Utilities (7)
+        ToolMeta {
+            id: ToolId::QrCode,
+            title: "QR Code",
+            subtitle: "Custom colors & export PNG/JPG/SVG/PDF",
+            category: ToolCategory::Utilities,
+            badge: None,
+        },
+        ToolMeta {
+            id: ToolId::Base64,
+            title: "Image ↔ Base64",
+            subtitle: "Encode Data URL/HTML/CSS or decode back",
+            category: ToolCategory::Utilities,
+            badge: None,
+        },
+        ToolMeta {
+            id: ToolId::Favicon,
+            title: "Favicon / ICO",
+            subtitle: "Multi-size ICO & optional web icon pack",
+            category: ToolCategory::Utilities,
+            badge: None,
+        },
+        ToolMeta {
+            id: ToolId::ColorPicker,
+            title: "Color Picker",
+            subtitle: "HEX/RGB/HSL, palette & WCAG contrast",
+            category: ToolCategory::Utilities,
+            badge: Some("Canvas"),
+        },
+        ToolMeta {
+            id: ToolId::Compare,
+            title: "Compare Images",
+            subtitle: "Split slider, overlay & diff heatmap",
+            category: ToolCategory::Utilities,
+            badge: Some("Canvas"),
+        },
+        ToolMeta {
+            id: ToolId::ImageToSvg,
+            title: "Image to SVG",
+            subtitle: "Trace raster graphics into vector SVG",
+            category: ToolCategory::Utilities,
+            badge: None,
+        },
+        ToolMeta {
+            id: ToolId::UrlToImage,
+            title: "URL to Image",
+            subtitle: "Capture public web page via local browser",
+            category: ToolCategory::Utilities,
+            badge: None,
+        },
+        // AI & OCR (3)
+        ToolMeta {
+            id: ToolId::Ocr,
+            title: "Image to Text",
+            subtitle: "Offline Windows OCR (0 MB extra)",
+            category: ToolCategory::AiOcr,
+            badge: Some("OCR"),
+        },
+        ToolMeta {
+            id: ToolId::RemoveBg,
+            title: "Remove Background",
+            subtitle: "Offline Silueta AI cutout (tools\\ai)",
+            category: ToolCategory::AiOcr,
+            badge: Some("AI"),
+        },
+        ToolMeta {
+            id: ToolId::Upscale,
+            title: "Upscale 2x / 4x",
+            subtitle: "Real-ESRGAN Vulkan GPU upscaling",
+            category: ToolCategory::AiOcr,
+            badge: Some("AI"),
+        },
+    ]
+}
+
+pub fn tool_meta(id: ToolId) -> ToolMeta {
+    *all_tools()
+        .iter()
+        .find(|m| m.id == id)
+        .expect("every ToolId has metadata")
+}
+
+#[derive(Debug, Clone)]
+pub struct PreviewBitmap {
+    pub width: u32,
+    pub height: u32,
+    pub orig_width: u32,
+    pub orig_height: u32,
+    pub rgba: Vec<u8>,
+}
+
+pub fn make_preview(img: &DynamicImage, max_edge: u32) -> PreviewBitmap {
+    let orig_width = img.width();
+    let orig_height = img.height();
+    let scaled = if orig_width > max_edge || orig_height > max_edge {
+        img.resize(max_edge, max_edge, FilterType::Triangle)
+    } else {
+        img.clone()
+    };
+    let rgba = scaled.to_rgba8();
+    let (width, height) = rgba.dimensions();
+    PreviewBitmap {
+        width,
+        height,
+        orig_width,
+        orig_height,
+        rgba: rgba.into_raw(),
+    }
+}
+
+pub fn load_image_oriented(path: &Path) -> Result<DynamicImage, String> {
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+
+    if ext == "svg" {
+        let bytes = fs::read(path).map_err(|e| format!("Failed to read SVG: {}", e))?;
+        return utilities::rasterize_svg_to_image(&bytes, 1024);
+    }
+
+    if matches!(ext.as_str(), "heic" | "heif" | "avif") {
+        let ffmpeg = crate::converter::find_binary("ffmpeg")
+            .ok_or_else(|| format!("FFmpeg is required to decode .{} images", ext))?;
+        let tmp_png = std::env::temp_dir().join(format!("hustfy-img-{}.png", Uuid::new_v4()));
+        let mut cmd = std::process::Command::new(&ffmpeg);
+        #[cfg(windows)]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        cmd.args(["-y", "-i"])
+            .arg(path)
+            .args(["-frames:v", "1"])
+            .arg(&tmp_png)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped());
+        let output = cmd
+            .output()
+            .map_err(|e| format!("Failed to run FFmpeg: {}", e))?;
+        if !output.status.success() || !tmp_png.is_file() {
+            let _ = fs::remove_file(&tmp_png);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let tail: String = stderr
+                .lines()
+                .rev()
+                .take(3)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect::<Vec<_>>()
+                .join(" | ");
+            return Err(format!("Failed to decode .{}: {}", ext, tail));
+        }
+        let img_res = image::open(&tmp_png).map_err(|e| format!("Decoded image unreadable: {}", e));
+        let _ = fs::remove_file(&tmp_png);
+        return img_res;
+    }
+
+    let reader = ImageReader::open(path)
+        .map_err(|e| format!("Failed to open image: {}", e))?
+        .with_guessed_format()
+        .map_err(|e| format!("Failed to detect image format: {}", e))?;
+    let mut decoder = reader
+        .into_decoder()
+        .map_err(|e| format!("Failed to decode image: {}", e))?;
+    let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+    let mut img =
+        DynamicImage::from_decoder(decoder).map_err(|e| format!("Failed to decode image: {}", e))?;
+    img.apply_orientation(orientation);
+    Ok(img)
+}
+
+pub fn flatten_to_rgb_with_bg(img: &DynamicImage, bg: [u8; 3]) -> RgbImage {
+    let rgba = img.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    let mut rgb = RgbImage::new(w, h);
+    for (x, y, px) in rgba.enumerate_pixels() {
+        let a = px[3] as f32 / 255.0;
+        let inv = 1.0 - a;
+        let r = (px[0] as f32 * a + bg[0] as f32 * inv).round().clamp(0.0, 255.0) as u8;
+        let g = (px[1] as f32 * a + bg[1] as f32 * inv).round().clamp(0.0, 255.0) as u8;
+        let b = (px[2] as f32 * a + bg[2] as f32 * inv).round().clamp(0.0, 255.0) as u8;
+        rgb.put_pixel(x, y, Rgb([r, g, b]));
+    }
+    rgb
+}
+
+pub fn flatten_to_rgb(img: &DynamicImage) -> RgbImage {
+    flatten_to_rgb_with_bg(img, [255, 255, 255])
+}
+
+pub fn encode_image_bytes(img: &DynamicImage, ext: &str, quality: u8) -> Result<Vec<u8>, String> {
+    let q = quality.clamp(1, 100);
+    let mut buf = Vec::new();
+    match ext.to_ascii_lowercase().as_str() {
+        "jpg" | "jpeg" => {
+            let rgb = flatten_to_rgb(img);
+            let (w, h) = rgb.dimensions();
+            let mut enc = JpegEncoder::new_with_quality(&mut buf, q);
+            enc.encode(rgb.as_raw(), w, h, ExtendedColorType::Rgb8)
+                .map_err(|e| format!("JPEG encode failed: {}", e))?;
+        }
+        "png" => {
+            let rgba = img.to_rgba8();
+            let (w, h) = rgba.dimensions();
+            let enc = PngEncoder::new_with_quality(
+                &mut buf,
+                CompressionType::Best,
+                PngFilter::Adaptive,
+            );
+            enc.write_image(rgba.as_raw(), w, h, ExtendedColorType::Rgba8)
+                .map_err(|e| format!("PNG encode failed: {}", e))?;
+        }
+        "webp" => {
+            let rgba = img.to_rgba8();
+            let (w, h) = rgba.dimensions();
+            // image 0.25's built-in WebP encoder is lossless-only.
+            let enc = WebPEncoder::new_lossless(&mut buf);
+            enc.encode(rgba.as_raw(), w, h, ExtendedColorType::Rgba8)
+                .map_err(|e| format!("WebP encode failed: {}", e))?;
+        }
+        "bmp" => {
+            let rgb = flatten_to_rgb(img);
+            let mut cur = std::io::Cursor::new(&mut buf);
+            DynamicImage::ImageRgb8(rgb)
+                .write_to(&mut cur, ImageFormat::Bmp)
+                .map_err(|e| format!("BMP encode failed: {}", e))?;
+        }
+        "tiff" | "tif" => {
+            let mut cur = std::io::Cursor::new(&mut buf);
+            DynamicImage::ImageRgba8(img.to_rgba8())
+                .write_to(&mut cur, ImageFormat::Tiff)
+                .map_err(|e| format!("TIFF encode failed: {}", e))?;
+        }
+        "gif" => {
+            let mut cur = std::io::Cursor::new(&mut buf);
+            DynamicImage::ImageRgba8(img.to_rgba8())
+                .write_to(&mut cur, ImageFormat::Gif)
+                .map_err(|e| format!("GIF encode failed: {}", e))?;
+        }
+        "ico" => {
+            let resized = if img.width() > 256 || img.height() > 256 {
+                img.resize(256, 256, FilterType::Lanczos3)
+            } else {
+                img.clone()
+            };
+            let mut cur = std::io::Cursor::new(&mut buf);
+            DynamicImage::ImageRgba8(resized.to_rgba8())
+                .write_to(&mut cur, ImageFormat::Ico)
+                .map_err(|e| format!("ICO encode failed: {}", e))?;
+        }
+        other => return Err(format!("Unsupported output image format: {}", other)),
+    }
+    Ok(buf)
+}
+
+pub fn save_image_format(
+    img: &DynamicImage,
+    out_path: &Path,
+    ext: &str,
+    quality: u8,
+) -> Result<(), String> {
+    if let Some(parent) = out_path.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let ext_lower = ext.to_ascii_lowercase();
+    if ext_lower == "webp" && quality < 100 {
+        if let Some(ffmpeg) = crate::converter::find_binary("ffmpeg") {
+            let tmp_png = std::env::temp_dir().join(format!("hustfy-webp-{}.png", Uuid::new_v4()));
+            let png_bytes = encode_image_bytes(img, "png", 100)?;
+            fs::write(&tmp_png, png_bytes).map_err(|e| e.to_string())?;
+            let q = quality.clamp(10, 99).to_string();
+            let mut cmd = std::process::Command::new(&ffmpeg);
+            #[cfg(windows)]
+            cmd.creation_flags(CREATE_NO_WINDOW);
+            cmd.args(["-y", "-i"])
+                .arg(&tmp_png)
+                .args(["-c:v", "libwebp", "-quality", &q])
+                .arg(out_path)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            let ok = cmd.status().map(|s| s.success()).unwrap_or(false) && out_path.is_file();
+            let _ = fs::remove_file(&tmp_png);
+            if ok {
+                return Ok(());
+            }
+        }
+    }
+    let bytes = encode_image_bytes(img, &ext_lower, quality)?;
+    let mut f = BufWriter::new(File::create(out_path).map_err(|e| e.to_string())?);
+    f.write_all(&bytes).map_err(|e| e.to_string())?;
+    f.flush().map_err(|e| e.to_string())
+}
+
+pub fn image_output_path(dir: &Path, stem: &str, suffix: &str, ext: &str) -> PathBuf {
+    let clean_stem: String = stem
+        .chars()
+        .map(|c| {
+            if matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let base = if suffix.is_empty() {
+        clean_stem.clone()
+    } else {
+        format!("{}_{}", clean_stem, suffix)
+    };
+    let clean_ext = ext.trim_start_matches('.').to_ascii_lowercase();
+    let mut candidate = dir.join(format!("{}.{}", base, clean_ext));
+    if candidate.exists() {
+        for i in 1..1000 {
+            let next = dir.join(format!("{} ({}).{}", base, i, clean_ext));
+            if !next.exists() {
+                candidate = next;
+                break;
+            }
+        }
+    }
+    candidate
+}
+
+pub fn source_stem(path: &Path) -> String {
+    path.file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("image")
+        .to_string()
+}
+
+pub fn create_zip_from_entries(out_zip: &Path, entries: Vec<(String, Vec<u8>)>) -> Result<(), String> {
+    if let Some(parent) = out_zip.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let file = File::create(out_zip).map_err(|e| format!("Failed to create ZIP: {}", e))?;
+    let mut zip = ZipWriter::new(file);
+    let opts = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+    for (name, data) in entries {
+        zip.start_file(&name, opts).map_err(|e| e.to_string())?;
+        zip.write_all(&data).map_err(|e| e.to_string())?;
+    }
+    zip.finish().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+pub fn parse_hex_color(hex: &str, fallback: [u8; 3]) -> [u8; 3] {
+    let s = hex.trim().trim_start_matches('#');
+    if s.len() == 6 {
+        if let (Ok(r), Ok(g), Ok(b)) = (
+            u8::from_str_radix(&s[0..2], 16),
+            u8::from_str_radix(&s[2..4], 16),
+            u8::from_str_radix(&s[4..6], 16),
+        ) {
+            return [r, g, b];
+        }
+    } else if s.len() == 3 {
+        let chars: Vec<char> = s.chars().collect();
+        let expand = |c: char| format!("{}{}", c, c);
+        if let (Ok(r), Ok(g), Ok(b)) = (
+            u8::from_str_radix(&expand(chars[0]), 16),
+            u8::from_str_radix(&expand(chars[1]), 16),
+            u8::from_str_radix(&expand(chars[2]), 16),
+        ) {
+            return [r, g, b];
+        }
+    }
+    fallback
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::{ImageBuffer, Rgba, RgbaImage};
+    use std::io::Read;
+    use tempfile::tempdir;
+    use zip::ZipArchive;
+
+    fn make_sample_png(dir: &Path, name: &str, w: u32, h: u32) -> PathBuf {
+        let path = dir.join(name);
+        let img = ImageBuffer::from_fn(w, h, |x, y| {
+            let r = ((x * 255) / w.max(1)) as u8;
+            let g = ((y * 255) / h.max(1)) as u8;
+            let b = (((x + y) * 127) / (w + h).max(1)) as u8;
+            Rgba([r, g, b, 255])
+        });
+        img.save(&path).unwrap();
+        path
+    }
+
+    fn make_sample_gif(dir: &Path, name: &str) -> PathBuf {
+        let path = dir.join(name);
+        let mut file = File::create(&path).unwrap();
+        let mut enc = gif::Encoder::new(&mut file, 64, 64, &[]).unwrap();
+        enc.set_repeat(gif::Repeat::Infinite).unwrap();
+        for c in [[255u8, 40, 40, 255], [40, 200, 255, 255], [50, 220, 90, 255]] {
+            let mut px = c.repeat(64 * 64);
+            let mut fr = gif::Frame::from_rgba_speed(64, 64, &mut px, 10);
+            fr.delay = 10;
+            enc.write_frame(&fr).unwrap();
+        }
+        drop(enc);
+        path
+    }
+
+    #[test]
+    fn optimize_tools_compress_reduce_gif_svg_and_exif() {
+        let dir = tempdir().unwrap();
+        let out = dir.path().join("out");
+        let src_png = make_sample_png(dir.path(), "grad.png", 320, 240);
+        let src_jpg = dir.path().join("photo.jpg");
+        image::open(&src_png).unwrap().to_rgb8().save(&src_jpg).unwrap();
+
+        let c_jpg = optimize::compress_image(&src_jpg, &out, Some("jpg"), 70).unwrap();
+        assert!(c_jpg.output_path.is_file() && c_jpg.output_bytes > 0);
+        let c_png = optimize::compress_image(&src_png, &out, Some("png"), 60).unwrap();
+        assert!(c_png.output_path.is_file() && c_png.output_bytes > 0);
+        let c_webp = optimize::compress_image(&src_png, &out, Some("webp"), 100).unwrap();
+        assert!(c_webp.output_path.is_file() && c_webp.output_bytes > 0);
+
+        let reduced = optimize::reduce_jpg_to_kb(&src_png, &out, 15).unwrap();
+        assert!(reduced.output_bytes <= 15 * 1024 + 512, "got {} bytes", reduced.output_bytes);
+
+        let src_gif = make_sample_gif(dir.path(), "anim.gif");
+        let c_gif = optimize::compress_gif(&src_gif, &out, 64, 75).unwrap();
+        assert!(c_gif.detail.starts_with("3 frames"), "detail={}", c_gif.detail);
+
+        let svg_path = dir.path().join("raw.svg");
+        fs::write(
+            &svg_path,
+            "<!-- comment -->\n<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"10\" height=\"10\" inkscape:label=\"x\">\n  <metadata><foo/></metadata>\n  <rect width=\"10\" height=\"10\" fill=\"#000\"/>\n</svg>",
+        )
+        .unwrap();
+        let c_svg = optimize::compress_svg(&svg_path, &out).unwrap();
+        let min_txt = fs::read_to_string(&c_svg.output_path).unwrap();
+        assert!(c_svg.output_bytes < c_svg.original_bytes);
+        assert!(!min_txt.contains("comment") && !min_txt.contains("inkscape:"));
+
+        let meta_rows = optimize::read_exif_metadata(&src_png).unwrap();
+        assert!(meta_rows.iter().any(|(k, _)| k == "Dimensions"));
+        let stripped = optimize::strip_exif_metadata(&src_jpg, &out).unwrap();
+        assert!(stripped.is_file());
+    }
+
+    #[test]
+    fn geometry_tools_resize_crop_rotate_straighten_split_combine() {
+        let dir = tempdir().unwrap();
+        let out = dir.path().join("out");
+        let p1 = make_sample_png(dir.path(), "a.png", 200, 100);
+        let p2 = make_sample_png(dir.path(), "b.png", 100, 100);
+
+        let resized = geometry::resize_image(&p1, &out, Some(100), None, true, None, Some("png")).unwrap();
+        let ri = image::open(&resized).unwrap();
+        assert_eq!((ri.width(), ri.height()), (100, 50));
+
+        let src_gif = make_sample_gif(dir.path(), "g.gif");
+        let resized_gif = geometry::resize_image(&src_gif, &out, Some(32), Some(32), true, None, Some("gif")).unwrap();
+        assert!(resized_gif.is_file());
+
+        let circle = geometry::crop_image(&p2, &out, 0.0, 0.0, 1.0, 1.0, true, "png").unwrap();
+        let ci = image::open(&circle).unwrap().to_rgba8();
+        assert_eq!(ci.get_pixel(0, 0).0[3], 0, "circle corner must be transparent");
+        assert!(ci.get_pixel(50, 50).0[3] > 200, "circle center must be opaque");
+
+        let rot = geometry::rotate_flip_image(&p1, &out, 90, true, false, Some("png")).unwrap();
+        let roti = image::open(&rot).unwrap();
+        assert_eq!((roti.width(), roti.height()), (100, 200));
+
+        let str_p = geometry::straighten_image(&p1, &out, 12.0, true, "png").unwrap();
+        let stri = image::open(&str_p).unwrap();
+        assert!(stri.width() > 50 && stri.height() > 20);
+
+        let grid_zip = geometry::split_image_grid(&p1, &out, 2, 3, "png").unwrap();
+        let mut za = ZipArchive::new(File::open(&grid_zip).unwrap()).unwrap();
+        assert_eq!(za.len(), 6);
+        let mut buf = Vec::new();
+        za.by_index(0).unwrap().read_to_end(&mut buf).unwrap();
+        assert!(!buf.is_empty());
+
+        let comb_h = geometry::combine_images(&[p1.clone(), p2.clone()], &out, geometry::CombineLayout::Horizontal, 10, [255, 255, 255, 255], "png").unwrap();
+        let ch_img = image::open(&comb_h).unwrap();
+        assert_eq!((ch_img.width(), ch_img.height()), (310, 100));
+
+        let comb_v = geometry::combine_images(&[p1.clone(), p2.clone()], &out, geometry::CombineLayout::Vertical, 10, [255, 255, 255, 255], "png").unwrap();
+        let cv_img = image::open(&comb_v).unwrap();
+        assert_eq!((cv_img.width(), cv_img.height()), (200, 210));
+    }
+
+    #[test]
+    fn edit_tools_watermark_text_date_tone_redact_beautify_pixel() {
+        let dir = tempdir().unwrap();
+        let out = dir.path().join("out");
+        let p = make_sample_png(dir.path(), "edit.png", 240, 180);
+        let logo = make_sample_png(dir.path(), "logo.png", 40, 40);
+
+        let wm_t = edit::watermark_image(
+            &p,
+            &out,
+            &edit::WatermarkMode::Text("HUSTFY".into()),
+            0.7,
+            8.0,
+            edit::WatermarkPos::BottomRight,
+            [255, 255, 255],
+            "png",
+        )
+        .unwrap();
+        assert!(wm_t.is_file());
+
+        let wm_l = edit::watermark_image(
+            &p,
+            &out,
+            &edit::WatermarkMode::Logo(logo),
+            0.8,
+            15.0,
+            edit::WatermarkPos::Tiled,
+            [255, 255, 255],
+            "png",
+        )
+        .unwrap();
+        assert!(wm_l.is_file());
+
+        let txt = edit::add_text_to_image(&p, &out, "Hello", 28.0, [255, 255, 255], 0.5, 0.5, true, "png").unwrap();
+        assert!(txt.is_file());
+
+        let dt = edit::add_date_stamp(&p, &out, None, edit::DateStampStyle::Film90s, edit::WatermarkPos::BottomRight, "png").unwrap();
+        assert!(dt.is_file());
+
+        let tone = edit::adjust_contrast_duotone(&p, &out, 0.1, 0.2, -0.3, Some(([10, 10, 20], [240, 230, 200])), "png").unwrap();
+        assert!(tone.is_file());
+
+        let orig_img = image::open(&p).unwrap().to_rgba8();
+        let redacted = edit::apply_redactions(
+            &p,
+            &out,
+            &[edit::RedactBox {
+                x: 0.25,
+                y: 0.25,
+                w: 0.5,
+                h: 0.5,
+                kind: edit::RedactKind::BlackBox,
+                strength: 12,
+            }],
+            "png",
+        )
+        .unwrap();
+        let red_img = image::open(&redacted).unwrap().to_rgba8();
+        assert_eq!(red_img.get_pixel(120, 90).0, [0, 0, 0, 255]);
+        assert_eq!(red_img.get_pixel(0, 0).0, orig_img.get_pixel(0, 0).0);
+
+        let framed = edit::beautify_screenshot(&p, &out, 32, 12, true, true, edit::BeautifyBg::Ocean, "png").unwrap();
+        let fi = image::open(&framed).unwrap();
+        assert_eq!((fi.width(), fi.height()), (240 + 64, 180 + 34 + 64));
+
+        let px_png = edit::image_to_pixel_art(&p, &out, 12, 8, false).unwrap();
+        let px_svg = edit::image_to_pixel_art(&p, &out, 12, 8, true).unwrap();
+        assert!(px_png.is_file());
+        assert!(fs::read_to_string(&px_svg).unwrap().contains("<rect "));
+    }
+
+    #[test]
+    fn pdf_gif_and_pdfium_roundtrip() {
+        let dir = tempdir().unwrap();
+        let out = dir.path().join("out");
+        let p1 = make_sample_png(dir.path(), "p1.png", 160, 120);
+        let p2 = make_sample_png(dir.path(), "p2.png", 120, 160);
+
+        let pdf = pdf_gif::images_to_pdf(&[p1.clone(), p2.clone()], &out, pdf_gif::PdfPageMode::A4, 24.0).unwrap();
+        assert!(fs::read(&pdf).unwrap().starts_with(b"%PDF-"));
+
+        let extracted_zip = pdf_gif::extract_images_from_pdf(&pdf, &out).unwrap();
+        let za = ZipArchive::new(File::open(&extracted_zip).unwrap()).unwrap();
+        assert_eq!(za.len(), 2, "expected 2 embedded images");
+
+        let gif_out = pdf_gif::make_gif(&[p1, p2], &out, 5, 160).unwrap();
+        let frames_zip = pdf_gif::extract_gif_frames(&gif_out, &out, "png").unwrap();
+        let fza = ZipArchive::new(File::open(&frames_zip).unwrap()).unwrap();
+        assert_eq!(fza.len(), 2);
+
+        if pdf_gif::find_pdfium_dll().is_some() {
+            let rendered = pdf_gif::pdf_to_images(&pdf, &out, "1-2", 100, "png", false).unwrap();
+            assert_eq!(rendered.len(), 2);
+            for rp in rendered {
+                let im = image::open(&rp).unwrap();
+                assert!(im.width() > 50 && im.height() > 50);
+            }
+        }
+    }
+
+    #[test]
+    fn utilities_qr_b64_favicon_color_compare_svg() {
+        let dir = tempdir().unwrap();
+        let out = dir.path().join("out");
+        let p1 = make_sample_png(dir.path(), "u1.png", 128, 128);
+
+        let (qr_png, bmp) = utilities::generate_qr_code("https://github.com/hngoos/hustfy", &out, "#111111", "#FFFFFF", 256, "png").unwrap();
+        let (qr_svg, _) = utilities::generate_qr_code("hustfy", &out, "#000000", "#FFFFFF", 256, "svg").unwrap();
+        let (qr_pdf, _) = utilities::generate_qr_code("hustfy", &out, "#000000", "#FFFFFF", 256, "pdf").unwrap();
+        assert!(qr_png.is_file() && bmp.width >= 200);
+        assert!(fs::read_to_string(&qr_svg).unwrap().contains("<svg"));
+        assert!(fs::read(&qr_pdf).unwrap().starts_with(b"%PDF-"));
+
+        let data_url = utilities::encode_image_base64(&p1, utilities::Base64Format::DataUrl).unwrap();
+        assert!(data_url.starts_with("data:image/png;base64,"));
+        let decoded = utilities::decode_base64_to_image(&data_url, &out).unwrap();
+        assert_eq!(fs::read(&decoded).unwrap(), fs::read(&p1).unwrap());
+
+        let ico = utilities::generate_favicon_ico(&p1, &out, false).unwrap();
+        let ico_bytes = fs::read(&ico).unwrap();
+        assert_eq!(u16::from_le_bytes([ico_bytes[4], ico_bytes[5]]), 6);
+        let pack = utilities::generate_favicon_ico(&p1, &out, true).unwrap();
+        let pza = ZipArchive::new(File::open(&pack).unwrap()).unwrap();
+        assert!(pza.len() >= 6);
+
+        let contrast = utilities::wcag_contrast([0, 0, 0], [255, 255, 255]);
+        assert!((contrast - 21.0).abs() < 0.05, "contrast={}", contrast);
+        let im = image::open(&p1).unwrap();
+        let sample = utilities::sample_color_at(&im, 0.5, 0.5);
+        assert!(sample.hex.starts_with('#') && sample.hex.len() == 7);
+        assert!(!utilities::extract_dominant_palette(&im, 6).is_empty());
+
+        let (_, sim_same) = utilities::compare_images_diff(&im, &im);
+        assert!(sim_same > 99.9, "sim_same={}", sim_same);
+        let white = DynamicImage::ImageRgba8(RgbaImage::from_pixel(128, 128, Rgba([255, 255, 255, 255])));
+        let (_, sim_diff) = utilities::compare_images_diff(&im, &white);
+        assert!(sim_diff < 90.0, "sim_diff={}", sim_diff);
+
+        let traced = utilities::raster_to_svg(&p1, &out, true, 5).unwrap();
+        let svg_bytes = fs::read(&traced).unwrap();
+        assert!(String::from_utf8_lossy(&svg_bytes).contains("<svg"));
+        let raster_back = utilities::rasterize_svg_to_image(&svg_bytes, 256).unwrap();
+        assert!(raster_back.width() >= 128);
+    }
+
+    #[test]
+    fn windows_ocr_recognizes_clean_text_image() {
+        if !cfg!(windows) {
+            return;
+        }
+        let dir = tempdir().unwrap();
+        let mut canvas = RgbaImage::from_pixel(520, 140, Rgba([255, 255, 255, 255]));
+        edit::draw_text_rgba(&mut canvas, "HUSTFY", 60, 32, 84.0, [0, 0, 0, 255], false, None);
+        let path = dir.path().join("ocr_test.png");
+        canvas.save(&path).unwrap();
+
+        let text = ai_ocr::run_windows_ocr(&path, Some("en-US")).unwrap();
+        assert!(
+            text.to_ascii_uppercase().contains("HUSTFY"),
+            "OCR output did not contain HUSTFY: {:?}",
+            text
+        );
+    }
+}

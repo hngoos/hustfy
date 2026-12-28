@@ -121,7 +121,7 @@ impl AppConfig {
             self.theme = Self::default_theme();
         }
         self.last_route = match self.last_route.as_str() {
-            "downloads" | "converter" => self.last_route,
+            "downloads" | "converter" | "image" => self.last_route,
             _ => Self::default_last_route(),
         };
         if self.download_dir.trim().is_empty() {

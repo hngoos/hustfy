@@ -184,6 +184,10 @@ pub fn find_binary_in_roots(name: &str, roots: &[PathBuf]) -> Option<PathBuf> {
                     .join("program")
                     .join("soffice.exe"),
             ],
+            "pdfium" => vec![
+                root.join("pdfium").join("pdfium.dll"),
+                root.join("pdfium.dll"),
+            ],
             _ => Vec::new(),
         };
         if let Some(found) = candidates.into_iter().find(|p| p.is_file()) {
@@ -697,8 +701,8 @@ pub fn normalize_ext(path: &Path) -> String {
 
 pub fn category_for_ext(ext: &str) -> &'static str {
     match ext {
-        "png" | "jpg" | "jpeg" | "webp" | "avif" | "gif" | "bmp" | "ico" | "tiff" | "qoi"
-        | "tga" => "Image",
+        "png" | "jpg" | "jpeg" | "webp" | "avif" | "heic" | "heif" | "svg" | "gif" | "bmp"
+        | "ico" | "tiff" | "qoi" | "tga" => "Image",
         "mp4" | "mkv" | "webm" | "mov" | "avi" | "flv" | "wmv" | "ts" | "m4v" | "mp3" | "wav"
         | "flac" | "m4a" | "ogg" | "aac" | "opus" | "wma" => "Video / Audio",
         "json" | "yaml" | "yml" | "toml" | "csv" | "tsv" => "Data",
@@ -713,9 +717,11 @@ pub fn category_for_ext(ext: &str) -> &'static str {
 pub fn get_targets_for_ext(from_ext: &str) -> Vec<String> {
     let list: &[&str] = match from_ext {
         "png" | "jpg" | "webp" | "gif" | "bmp" | "ico" | "tiff" | "qoi" | "tga" => &[
-            "webp", "png", "jpg", "bmp", "ico", "gif", "tiff", "qoi", "tga", "pdf", "avif",
+            "webp", "png", "jpg", "bmp", "ico", "gif", "tiff", "qoi", "tga", "pdf", "avif", "svg",
         ],
-        "avif" => &["png", "jpg", "webp", "bmp", "gif", "tiff", "pdf"],
+        "avif" => &["png", "jpg", "webp", "bmp", "gif", "tiff", "pdf", "svg"],
+        "heic" | "heif" => &["jpg", "png", "webp", "bmp", "gif", "tiff", "pdf", "avif"],
+        "svg" => &["png", "jpg", "webp", "bmp", "ico", "tiff", "pdf"],
         "mp4" | "mov" | "mkv" | "webm" | "avi" | "flv" | "wmv" | "ts" | "m4v" => &[
             "mp4", "mov", "mkv", "webm", "avi", "gif", "mp3", "wav", "aac", "m4a", "flac", "ogg",
             "opus",
@@ -766,7 +772,7 @@ pub fn resolve_engine(from_ext: &str, to_ext: &str) -> &'static str {
 
     match category_for_ext(from_ext) {
         "Image" => {
-            if from_ext == "avif" || to_ext == "avif" {
+            if matches!(from_ext, "avif" | "heic" | "heif") || to_ext == "avif" {
                 "FFmpeg"
             } else {
                 "Rust Native"
@@ -1190,7 +1196,22 @@ fn execute_conversion(
 
     let note = match job.engine.as_str() {
         "Rust Native" => match job.category.as_str() {
-            "Image" => convert_image_native(&src, &dst, &job.to_ext)?,
+            "Image" => {
+                if job.to_ext == "svg" {
+                    let out_dir = dst.parent().unwrap_or_else(|| Path::new("."));
+                    let built = crate::image_tools::utilities::raster_to_svg(&src, out_dir, true, 6)?;
+                    if built != dst {
+                        let _ = fs::rename(&built, &dst).or_else(|_| {
+                            fs::copy(&built, &dst).map(|_| {
+                                let _ = fs::remove_file(&built);
+                            })
+                        });
+                    }
+                    "Vector SVG".into()
+                } else {
+                    convert_image_native(&src, &dst, &job.to_ext)?
+                }
+            }
             "Data" => {
                 convert_data_native(&src, &dst, &job.from_ext, &job.to_ext)?;
                 "Lossless data".into()
@@ -1252,7 +1273,36 @@ fn execute_conversion(
         }
         "FFmpeg" => {
             let bin = find_binary("ffmpeg").ok_or("FFmpeg not installed locally")?;
-            convert_ffmpeg(&bin, &src, &dst, &job.to_ext, cancel, on_progress)?
+            if job.category == "Image"
+                && matches!(job.from_ext.as_str(), "heic" | "heif" | "avif")
+                && matches!(job.to_ext.as_str(), "pdf" | "svg" | "ico")
+            {
+                let tmp_png = std::env::temp_dir().join(format!("hustfy-heic-{}.png", Uuid::new_v4()));
+                let note = convert_ffmpeg(&bin, &src, &tmp_png, "png", cancel, on_progress)?;
+                let res = if job.to_ext == "svg" {
+                    let out_dir = dst.parent().unwrap_or_else(|| Path::new("."));
+                    crate::image_tools::utilities::raster_to_svg(&tmp_png, out_dir, true, 6)
+                        .and_then(|built| {
+                            if built != dst {
+                                fs::rename(&built, &dst)
+                                    .or_else(|_| {
+                                        fs::copy(&built, &dst).map(|_| {
+                                            let _ = fs::remove_file(&built);
+                                        })
+                                    })
+                                    .map_err(|e| e.to_string())?;
+                            }
+                            Ok::<_, String>("HEIC → SVG".into())
+                        })
+                } else {
+                    convert_image_native(&tmp_png, &dst, &job.to_ext)
+                        .map(|n| format!("{} → {}", note, n))
+                };
+                let _ = fs::remove_file(&tmp_png);
+                res?
+            } else {
+                convert_ffmpeg(&bin, &src, &dst, &job.to_ext, cancel, on_progress)?
+            }
         }
         other => return Err(format!("Unknown engine: {}", other)),
     };
@@ -1352,17 +1402,28 @@ fn write_image_as_pdf(img: &DynamicImage, dst: &Path) -> Result<(), String> {
 }
 
 pub fn convert_image_native(src: &Path, dst: &Path, target_ext: &str) -> Result<String, String> {
-    let reader = ImageReader::open(src)
-        .map_err(|e| format!("Failed to open image: {}", e))?
-        .with_guessed_format()
-        .map_err(|e| format!("Failed to detect image format: {}", e))?;
-    let mut decoder = reader
-        .into_decoder()
-        .map_err(|e| format!("Failed to decode image: {}", e))?;
-    let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
-    let mut img =
-        DynamicImage::from_decoder(decoder).map_err(|e| format!("Failed to decode image: {}", e))?;
-    img.apply_orientation(orientation);
+    let ext = src
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    let img = if ext == "svg" {
+        let bytes = fs::read(src).map_err(|e| format!("Failed to read SVG: {}", e))?;
+        crate::image_tools::utilities::rasterize_svg_to_image(&bytes, 1024)?
+    } else {
+        let reader = ImageReader::open(src)
+            .map_err(|e| format!("Failed to open image: {}", e))?
+            .with_guessed_format()
+            .map_err(|e| format!("Failed to detect image format: {}", e))?;
+        let mut decoder = reader
+            .into_decoder()
+            .map_err(|e| format!("Failed to decode image: {}", e))?;
+        let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+        let mut img = DynamicImage::from_decoder(decoder)
+            .map_err(|e| format!("Failed to decode image: {}", e))?;
+        img.apply_orientation(orientation);
+        img
+    };
     let note = match target_ext {
         "pdf" => {
             write_image_as_pdf(&img, dst)?;
@@ -3272,8 +3333,28 @@ mod tests {
         assert_eq!(resolve_engine("mp4", "mov"), "FFmpeg");
         assert_eq!(resolve_engine("mp4", "wav"), "FFmpeg");
         assert_eq!(resolve_engine("png", "webp"), "Rust Native");
+        assert_eq!(resolve_engine("png", "svg"), "Rust Native");
+        assert_eq!(resolve_engine("svg", "png"), "Rust Native");
+        assert_eq!(resolve_engine("heic", "jpg"), "FFmpeg");
         assert_eq!(resolve_engine("md", "pdf"), "Rust Native");
         assert_eq!(resolve_engine("zip", "tar.gz"), "Rust Native");
+    }
+
+    #[test]
+    fn converts_svg_to_png_and_png_to_svg_in_converter() {
+        let dir = tempdir().unwrap();
+        let svg_in = dir.path().join("icon.svg");
+        fs::write(
+            &svg_in,
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><rect x="8" y="8" width="48" height="48" fill="#111111"/></svg>"##,
+        )
+        .unwrap();
+        let png_out = dir.path().join("icon.png");
+        convert_image_native(&svg_in, &png_out, "png").unwrap();
+        assert!(png_out.is_file() && fs::metadata(&png_out).unwrap().len() > 0);
+
+        let svg_out = crate::image_tools::utilities::raster_to_svg(&png_out, dir.path(), false, 6).unwrap();
+        assert!(fs::read_to_string(&svg_out).unwrap().contains("<svg"));
     }
 
     #[test]

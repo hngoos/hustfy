@@ -8,7 +8,7 @@
   </p>
 </div>
 
-A lightweight, all-in-one desktop toolkit for everyday tasks.
+A lightweight, all-in-one desktop toolkit for everyday tasks — **Download Manager**, **File Converter**, and **Image Toolkit**.
 
 ## Download
 

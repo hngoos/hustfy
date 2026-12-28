@@ -1,6 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod icons;
+mod image_canvas;
+mod image_ui;
 mod notify;
 mod single_instance;
 mod theme;
