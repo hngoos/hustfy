@@ -732,6 +732,55 @@ pub async fn inspect_download_url(
     })
 }
 
+#[cfg(windows)]
+pub fn available_disk_bytes(dir: &Path) -> Option<u64> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetDiskFreeSpaceExW(
+            directory_name: *const u16,
+            free_bytes_available: *mut u64,
+            total_number_of_bytes: *mut u64,
+            total_number_of_free_bytes: *mut u64,
+        ) -> i32;
+    }
+
+    let mut cur = dir;
+    while !cur.exists() {
+        cur = cur.parent()?;
+    }
+    let wide: Vec<u16> = cur
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut free_avail: u64 = 0;
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(
+            wide.as_ptr(),
+            &mut free_avail,
+            std::ptr::null_mut(),
+            std::ptr::null_mut::<c_void>() as *mut u64,
+        )
+    };
+    (ok != 0).then_some(free_avail)
+}
+
+#[cfg(not(windows))]
+pub fn available_disk_bytes(_dir: &Path) -> Option<u64> {
+    None
+}
+
+fn has_active_download_for_url(core: &AppCore, url: &str) -> bool {
+    core.downloads
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|d| d.url == url && matches!(d.status.as_str(), "active" | "queued"))
+}
+
 pub async fn start_download_from_preview(
     core: Arc<AppCore>,
     preview: LinkPreview,
@@ -739,6 +788,9 @@ pub async fn start_download_from_preview(
     playlist: bool,
     threads: u8,
 ) -> Result<DownloadItem, String> {
+    if has_active_download_for_url(&core, &preview.url) {
+        return Err("This link is already downloading.".into());
+    }
     let dl_dir = PathBuf::from(core.config.lock().unwrap().download_dir.clone());
     fs::create_dir_all(&dl_dir).map_err(|e| format!("Failed to create download folder: {}", e))?;
 
@@ -1140,6 +1192,9 @@ pub async fn start_download(
     threads: u8,
 ) -> Result<DownloadItem, String> {
     let normalized = normalize_download_url(&url)?;
+    if has_active_download_for_url(&core, &normalized) {
+        return Err("This link is already downloading.".into());
+    }
     let parsed = Url::parse(&normalized).map_err(|_| "Enter a valid URL (http/https)".to_string())?;
     let dl_dir = PathBuf::from(core.config.lock().unwrap().download_dir.clone());
     fs::create_dir_all(&dl_dir).map_err(|e| format!("Failed to create download folder: {}", e))?;
@@ -2224,6 +2279,30 @@ async fn run_http_download(
         d.file_path = final_path.to_string_lossy().to_string();
     });
 
+    if total_bytes > 0 {
+        let existing = fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
+        let needed = total_bytes
+            .saturating_sub(existing)
+            .saturating_add(16 * 1024 * 1024);
+        if let Some(avail) = available_disk_bytes(&dl_dir) {
+            if avail < needed {
+                cancels.lock().unwrap().remove(&item.id);
+                let msg = format!(
+                    "Not enough free disk space in save folder (need {:.1} MB, {:.1} MB available)",
+                    needed as f64 / (1024.0 * 1024.0),
+                    avail as f64 / (1024.0 * 1024.0)
+                );
+                update_item_and_emit(&app, &downloads, &item.id, |d| {
+                    d.status = "error".into();
+                    d.speed_bps = 0.0;
+                    d.error = Some(msg);
+                });
+                persist_downloads_state(&app_data_dir, &downloads, &runtime);
+                return;
+            }
+        }
+    }
+
     if use_multipart && conn_count > 1 {
         let initial_chunks = resume_chunks.unwrap_or_else(|| {
             let chunk_size = (total_bytes + conn_count as u64 - 1) / conn_count as u64;
@@ -3164,6 +3243,37 @@ mod tests {
             normalize_download_url("https://docs.google.com/presentation/d/ppt456/edit").unwrap(),
             "https://docs.google.com/presentation/d/ppt456/export?format=pptx"
         );
+    }
+
+    #[test]
+    fn checks_disk_space_and_blocks_duplicate_active_urls() {
+        let avail = available_disk_bytes(&std::env::temp_dir());
+        #[cfg(windows)]
+        assert!(avail.unwrap_or(0) > 0);
+        let _ = avail;
+
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let core = AppCore::load(tx);
+        let make = |status: &str| DownloadItem {
+            id: Uuid::new_v4().to_string(),
+            title: "t".into(),
+            url: "https://example.com/same.zip".into(),
+            engine: "Rust HTTP".into(),
+            format: "Direct HTTP".into(),
+            status: status.into(),
+            downloaded_bytes: 0,
+            total_bytes: 0,
+            progress: 0.0,
+            speed_bps: 0.0,
+            file_path: String::new(),
+            error: None,
+            playlist: false,
+            threads: 0,
+        };
+        core.downloads.lock().unwrap().push(make("done"));
+        assert!(!has_active_download_for_url(&core, "https://example.com/same.zip"));
+        core.downloads.lock().unwrap().push(make("queued"));
+        assert!(has_active_download_for_url(&core, "https://example.com/same.zip"));
     }
 
     #[tokio::test]

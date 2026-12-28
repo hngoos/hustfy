@@ -107,7 +107,7 @@ pub fn set_start_with_windows(enabled: bool) -> Result<(), String> {
                 let _ = RegCloseKey(hkey);
                 e.to_string()
             })?;
-            let cmd = wide(&format!("\"{}\"", exe.to_string_lossy()));
+            let cmd = wide(&format!("\"{}\" --tray", exe.to_string_lossy()));
             let byte_len = (cmd.len() * 2) as u32;
             let set_rc = RegSetValueExW(
                 hkey,
@@ -139,6 +139,81 @@ pub fn set_start_with_windows(enabled: bool) -> Result<(), String> {
 pub fn set_start_with_windows(_enabled: bool) -> Result<(), String> {
     Ok(())
 }
+
+pub fn sync_start_with_windows_if_enabled() {
+    if !is_start_with_windows_enabled() {
+        return;
+    }
+    if let Some(dir) = hustfy_lib::state::exe_dir() {
+        if !hustfy_lib::state::is_dev_target_dir(&dir) {
+            let _ = set_start_with_windows(true);
+        }
+    }
+}
+
+#[cfg(windows)]
+pub fn apply_window_taskbar_icon(hwnd_raw: u64) {
+    use std::ffi::c_void;
+
+    if hwnd_raw == 0 {
+        return;
+    }
+    const IMAGE_ICON: u32 = 1;
+    const LR_DEFAULTSIZE: u32 = 0x0000_0040;
+    const LR_SHARED: u32 = 0x0000_8000;
+    const WM_SETICON: u32 = 0x0080;
+    const ICON_SMALL: usize = 0;
+    const ICON_BIG: usize = 1;
+    const SM_CXSMICON: i32 = 49;
+    const SM_CYSMICON: i32 = 50;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetModuleHandleW(module_name: *const u16) -> *mut c_void;
+    }
+    #[link(name = "user32")]
+    extern "system" {
+        fn LoadImageW(
+            inst: *mut c_void,
+            name: *const u16,
+            img_type: u32,
+            cx: i32,
+            cy: i32,
+            load: u32,
+        ) -> *mut c_void;
+        fn GetSystemMetrics(index: i32) -> i32;
+        fn SendMessageW(hwnd: *mut c_void, msg: u32, wparam: usize, lparam: isize) -> isize;
+    }
+
+    unsafe {
+        let hinst = GetModuleHandleW(std::ptr::null());
+        if hinst.is_null() {
+            return;
+        }
+        let hwnd = hwnd_raw as *mut c_void;
+        // Resource ID 1 matches `1 ICON "..."` emitted by build.rs.
+        let big = LoadImageW(
+            hinst,
+            1usize as *const u16,
+            IMAGE_ICON,
+            0,
+            0,
+            LR_DEFAULTSIZE | LR_SHARED,
+        );
+        if !big.is_null() {
+            let _ = SendMessageW(hwnd, WM_SETICON, ICON_BIG, big as isize);
+        }
+        let sm_w = GetSystemMetrics(SM_CXSMICON);
+        let sm_h = GetSystemMetrics(SM_CYSMICON);
+        let small = LoadImageW(hinst, 1usize as *const u16, IMAGE_ICON, sm_w, sm_h, LR_SHARED);
+        if !small.is_null() {
+            let _ = SendMessageW(hwnd, WM_SETICON, ICON_SMALL, small as isize);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn apply_window_taskbar_icon(_hwnd_raw: u64) {}
 
 fn decode_tray_icon() -> Result<Icon, String> {
     let bytes = include_bytes!("../assets/icon-32.png");
@@ -213,7 +288,7 @@ pub fn init_tray(events: EventTx) -> Result<TrayGuard, String> {
 
     let icon = decode_tray_icon()?;
     let tray = TrayIconBuilder::new()
-        .with_tooltip("Hustfy")
+        .with_tooltip(format!("Hustfy v{}", hustfy_lib::updater::CURRENT_VERSION))
         .with_icon(icon)
         .with_menu(Box::new(menu))
         .build()

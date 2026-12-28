@@ -18,6 +18,10 @@ fn main() -> iced::Result {
         return Ok(());
     };
 
+    let start_hidden = std::env::args().any(|a| a == "--tray" || a == "--minimized");
+    tray::sync_start_with_windows_if_enabled();
+    hustfy_lib::updater::spawn_startup_temp_cleanup();
+
     let (tx, rx) = unbounded_channel::<CoreEvent>();
     instance_guard.spawn_wakeup_listener(tx.clone());
     let core = Arc::new(AppCore::load(tx.clone()));
@@ -25,7 +29,7 @@ fn main() -> iced::Result {
     // Keep tray handle and single-instance guard alive for the entire lifetime of the process.
     let _tray_guard = tray::init_tray(tx).ok();
 
-    ui::set_bootstrap(core, rx);
+    ui::set_bootstrap(core, rx, start_hidden);
 
     iced::daemon(App::boot, App::update, App::view)
         .title(App::title)

@@ -583,6 +583,45 @@ pub async fn check_and_update_ytdlp(core: Arc<AppCore>) -> Result<Option<String>
     Ok(Some(release.tag_name))
 }
 
+pub fn cleanup_stale_temp_dir(temp_root: &Path, now: std::time::SystemTime) {
+    let Ok(entries) = fs::read_dir(temp_root) else {
+        return;
+    };
+    let stale_age = Duration::from_secs(12 * 3600);
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        let remove = if name.starts_with("hustfy-update-") {
+            true
+        } else if name.starts_with("hustfy-arch-") || name.starts_with("hustfy-lo-") {
+            entry
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|mtime| now.duration_since(mtime).ok())
+                .map(|age| age >= stale_age)
+                .unwrap_or(false)
+        } else {
+            false
+        };
+        if remove {
+            let p = entry.path();
+            if p.is_dir() {
+                let _ = fs::remove_dir_all(&p);
+            } else {
+                let _ = fs::remove_file(&p);
+            }
+        }
+    }
+}
+
+pub fn spawn_startup_temp_cleanup() {
+    std::thread::spawn(|| {
+        // Let any self-updating installer process exit before deleting its temp dir.
+        std::thread::sleep(Duration::from_secs(4));
+        cleanup_stale_temp_dir(&std::env::temp_dir(), std::time::SystemTime::now());
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -701,5 +740,20 @@ mod tests {
             .await
             .unwrap()
             .is_none());
+    }
+
+    #[test]
+    fn cleans_stale_update_temp_dirs_without_touching_unrelated_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let upd = dir.path().join("hustfy-update-v1.0.3");
+        let keep = dir.path().join("other-app-temp");
+        fs::create_dir_all(&upd).unwrap();
+        fs::write(upd.join("Hustfy-Setup.exe"), b"MZ").unwrap();
+        fs::create_dir_all(&keep).unwrap();
+        fs::write(keep.join("keep.txt"), b"ok").unwrap();
+
+        cleanup_stale_temp_dir(dir.path(), std::time::SystemTime::now());
+        assert!(!upd.exists());
+        assert!(keep.join("keep.txt").is_file());
     }
 }

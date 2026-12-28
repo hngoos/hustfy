@@ -17,16 +17,19 @@ use iced::{
     Theme,
 };
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::sync::mpsc::UnboundedReceiver;
 
 static INIT_RX: OnceLock<Mutex<Option<UnboundedReceiver<CoreEvent>>>> = OnceLock::new();
 static INIT_CORE: OnceLock<Arc<AppCore>> = OnceLock::new();
+static INIT_START_HIDDEN: AtomicBool = AtomicBool::new(false);
 
-pub fn set_bootstrap(core: Arc<AppCore>, rx: UnboundedReceiver<CoreEvent>) {
+pub fn set_bootstrap(core: Arc<AppCore>, rx: UnboundedReceiver<CoreEvent>, start_hidden: bool) {
     let _ = INIT_CORE.set(core);
     let _ = INIT_RX.set(Mutex::new(Some(rx)));
+    INIT_START_HIDDEN.store(start_hidden, Ordering::Release);
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -106,7 +109,9 @@ fn icon_tooltip<'a>(
 #[derive(Debug, Clone)]
 pub enum Message {
     WindowOpened(window::Id),
+    WindowRawHandle(u64),
     WindowResized(Size),
+    FlushWindowSize(u64),
     WindowCloseRequested(window::Id),
     FileHovered,
     FileHoverLeft,
@@ -156,6 +161,7 @@ pub enum Message {
     ClearDoneConverterJobs,
 
     // Auto-updater
+    StartDeferredUpdateCheck,
     CheckForUpdate,
     UpdateChecked(Result<Option<UpdateInfo>, String>),
     YtDlpChecked {
@@ -172,6 +178,7 @@ pub struct App {
     main_window: Option<window::Id>,
     win_width: f32,
     win_height: f32,
+    resize_save_seq: u64,
     route: Route,
     dark: bool,
 
@@ -294,7 +301,8 @@ impl App {
 
         let cfg = core.config.lock().unwrap().clone();
         let persisted_downloads = downloader::list_downloads(&core);
-        let client_for_update = core.http_client.clone();
+        let start_hidden = INIT_START_HIDDEN.load(Ordering::Acquire);
+        let route = Route::from_str(&cfg.last_route);
 
         let init_w = cfg.window_width;
         let init_h = cfg.window_height;
@@ -304,7 +312,8 @@ impl App {
             main_window: None,
             win_width: init_w,
             win_height: init_h,
-            route: Route::from_str(&cfg.last_route),
+            resize_save_seq: 0,
+            route,
             dark: cfg.theme != "light",
             download_dir: cfg.download_dir,
             dl_url: String::new(),
@@ -325,7 +334,7 @@ impl App {
             jobs: Vec::new(),
             drag_hover: false,
             conv_error: None,
-            update_checking: true,
+            update_checking: false,
             update_manual: false,
             update_available: None,
             update_installing: None,
@@ -334,19 +343,30 @@ impl App {
             update_flash_seq: 0,
         };
 
-        let init_task = Task::batch([
-            open_main_window(init_w, init_h),
-            Task::perform(converter::detect_engines(), Message::EnginesDetected),
-            Task::perform(
-                updater::check_for_update(client_for_update),
-                Message::UpdateChecked,
-            ),
-        ]);
-        (app, init_task)
+        let mut tasks: Vec<Task<Message>> = Vec::new();
+        if start_hidden {
+            tray::trim_working_set();
+        } else {
+            tasks.push(open_main_window(init_w, init_h));
+            if route == Route::Converter {
+                tasks.push(Task::perform(
+                    converter::detect_engines(),
+                    Message::EnginesDetected,
+                ));
+            }
+        }
+        let delay_secs = if start_hidden { 3 } else { 2 };
+        tasks.push(Task::perform(
+            async move {
+                tokio::time::sleep(Duration::from_secs(delay_secs)).await;
+            },
+            |_| Message::StartDeferredUpdateCheck,
+        ));
+        (app, Task::batch(tasks))
     }
 
     pub fn title(&self, _id: window::Id) -> String {
-        "Hustfy".into()
+        format!("Hustfy v{}", updater::CURRENT_VERSION)
     }
 
     pub fn theme(&self, _id: window::Id) -> Theme {
@@ -421,6 +441,10 @@ impl App {
         match message {
             Message::WindowOpened(id) => {
                 self.main_window = Some(id);
+                window::raw_id::<Message>(id).map(Message::WindowRawHandle)
+            }
+            Message::WindowRawHandle(raw) => {
+                tray::apply_window_taskbar_icon(raw);
                 Task::none()
             }
             Message::WindowResized(size) => {
@@ -430,8 +454,22 @@ impl App {
                     if (self.win_width - nw).abs() > 1.0 || (self.win_height - nh).abs() > 1.0 {
                         self.win_width = nw;
                         self.win_height = nh;
-                        self.save_config();
+                        self.resize_save_seq = self.resize_save_seq.wrapping_add(1);
+                        let seq = self.resize_save_seq;
+                        return Task::perform(
+                            async move {
+                                tokio::time::sleep(Duration::from_millis(500)).await;
+                                seq
+                            },
+                            Message::FlushWindowSize,
+                        );
                     }
+                }
+                Task::none()
+            }
+            Message::FlushWindowSize(seq) => {
+                if seq == self.resize_save_seq {
+                    self.save_config();
                 }
                 Task::none()
             }
@@ -843,6 +881,18 @@ impl App {
             }
 
             // Auto-updater
+            Message::StartDeferredUpdateCheck => {
+                if self.update_checking
+                    || self.update_installing.is_some()
+                    || self.update_available.is_some()
+                {
+                    return Task::none();
+                }
+                self.update_checking = true;
+                self.update_manual = false;
+                let client = self.core.http_client.clone();
+                Task::perform(updater::check_for_update(client), Message::UpdateChecked)
+            }
             Message::CheckForUpdate => {
                 if self.update_checking || self.update_installing.is_some() {
                     return Task::none();

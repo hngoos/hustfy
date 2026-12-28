@@ -111,10 +111,16 @@ if ($cargoToml -match '(?m)^version\s*=\s*"([^"]+)"') {
     $appVersion = '1.0.0'
 }
 
+if (Test-Path $OutDir) {
+    Get-ChildItem -Path $OutDir -File | Where-Object {
+        $_.Name -like 'Hustfy-*.exe' -or $_.Name -like 'Hustfy-*.zip'
+    } | Remove-Item -Force -ErrorAction SilentlyContinue
+}
+
 Write-Host "Building portable archive v$appVersion ..."
 Add-Type -AssemblyName System.IO.Compression
 Add-Type -AssemblyName System.IO.Compression.FileSystem
-$portableZip = Join-Path $OutDir 'Hustfy-Portable.zip'
+$portableZip = Join-Path $OutDir "Hustfy-v$appVersion-Portable.zip"
 if (Test-Path $portableZip) {
     Remove-Item -Path $portableZip -Force
 }
@@ -134,7 +140,7 @@ if ($LASTEXITCODE -ne 0) {
 
 Remove-Item -Path (Join-Path $OutDir 'staging') -Recurse -Force -ErrorAction SilentlyContinue
 
-$setupExe = Join-Path $OutDir 'Hustfy-Setup.exe'
+$setupExe = Join-Path $OutDir "Hustfy-v$appVersion-Setup.exe"
 if (-not (Test-Path $setupExe)) {
     throw "Expected installer not found at $setupExe"
 }

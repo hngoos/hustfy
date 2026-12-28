@@ -21,7 +21,7 @@ PrivilegesRequired=lowest
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 OutputDir={#OutputDir}
-OutputBaseFilename=Hustfy-Setup
+OutputBaseFilename=Hustfy-v{#AppVersion}-Setup
 SetupIconFile=assets\icon.ico
 UninstallDisplayIcon={app}\hustfy.exe
 UninstallDisplayName=Hustfy
@@ -57,6 +57,9 @@ Type: filesandordirs; Name: "{localappdata}\hustfy"
 Type: filesandordirs; Name: "{app}"
 
 [Code]
+procedure SHChangeNotify(wEventId: Longint; uFlags: Cardinal; dwItem1, dwItem2: Longint);
+external 'SHChangeNotify@shell32.dll stdcall';
+
 procedure StopHustfyProcesses(const TargetDir: string);
 var
   EscapedDir: string;
@@ -92,6 +95,8 @@ procedure CurStepChanged(CurStep: TSetupStep);
 begin
   if CurStep = ssInstall then
     StopHustfyProcesses(ExpandConstant('{app}'));
+  if CurStep = ssPostInstall then
+    SHChangeNotify($08000000, $0000, 0, 0);
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);

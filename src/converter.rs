@@ -345,8 +345,31 @@ pub fn detect_engines_sync() -> Vec<EngineStatus> {
     ]
 }
 
+static ENGINES_CACHE: OnceLock<Mutex<Option<(Instant, Vec<EngineStatus>)>>> = OnceLock::new();
+
+pub fn invalidate_engines_cache() {
+    if let Some(m) = ENGINES_CACHE.get() {
+        *m.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
+pub fn detect_engines_cached_sync() -> Vec<EngineStatus> {
+    let cell = ENGINES_CACHE.get_or_init(|| Mutex::new(None));
+    {
+        let guard = cell.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((at, ref cached)) = *guard {
+            if at.elapsed() < Duration::from_secs(60) {
+                return cached.clone();
+            }
+        }
+    }
+    let fresh = detect_engines_sync();
+    *cell.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), fresh.clone()));
+    fresh
+}
+
 pub async fn detect_engines() -> Result<Vec<EngineStatus>, String> {
-    tokio::task::spawn_blocking(detect_engines_sync)
+    tokio::task::spawn_blocking(detect_engines_cached_sync)
         .await
         .map_err(|e| e.to_string())
 }
@@ -641,6 +664,7 @@ pub async fn install_tool_local(core: Arc<AppCore>, name: String) -> Result<Stri
                         .into(),
                 );
             }
+            invalidate_engines_cache();
             Ok(format!("Installed LibreOffice {} in Hustfy folder", ver))
         }
         other => Err(format!("No local installer configured for {}", other)),
@@ -875,7 +899,7 @@ fn collect_supported_files(root: &Path, depth: u8, out: &mut Vec<PathBuf>, limit
 }
 
 pub async fn list_converter_jobs(core: Arc<AppCore>) -> Result<Vec<ConverterJob>, String> {
-    let statuses = tokio::task::spawn_blocking(detect_engines_sync)
+    let statuses = tokio::task::spawn_blocking(detect_engines_cached_sync)
         .await
         .map_err(|e| e.to_string())?;
     let mut guard = core.converter_jobs.lock().unwrap();
@@ -908,7 +932,7 @@ pub async fn add_converter_files(
     core: Arc<AppCore>,
     paths: Vec<String>,
 ) -> Result<Vec<ConverterJob>, String> {
-    let statuses = tokio::task::spawn_blocking(detect_engines_sync)
+    let statuses = tokio::task::spawn_blocking(detect_engines_cached_sync)
         .await
         .map_err(|e| e.to_string())?;
     let mut expanded = Vec::new();
@@ -935,7 +959,7 @@ pub async fn set_converter_target(
     id: String,
     target: String,
 ) -> Result<ConverterJob, String> {
-    let statuses = tokio::task::spawn_blocking(detect_engines_sync)
+    let statuses = tokio::task::spawn_blocking(detect_engines_cached_sync)
         .await
         .map_err(|e| e.to_string())?;
     let mut guard = core.converter_jobs.lock().unwrap();
@@ -1089,7 +1113,7 @@ fn spawn_job(
 }
 
 pub async fn start_convert_job(core: Arc<AppCore>, id: String) -> Result<(), String> {
-    let statuses = tokio::task::spawn_blocking(detect_engines_sync)
+    let statuses = tokio::task::spawn_blocking(detect_engines_cached_sync)
         .await
         .map_err(|e| e.to_string())?;
     let job = {
@@ -1121,7 +1145,7 @@ pub async fn start_convert_job(core: Arc<AppCore>, id: String) -> Result<(), Str
 }
 
 pub async fn convert_all_jobs(core: Arc<AppCore>) -> Result<usize, String> {
-    let statuses = tokio::task::spawn_blocking(detect_engines_sync)
+    let statuses = tokio::task::spawn_blocking(detect_engines_cached_sync)
         .await
         .map_err(|e| e.to_string())?;
     let ready_ids: Vec<String> = {
