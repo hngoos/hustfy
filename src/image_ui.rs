@@ -378,6 +378,44 @@ fn parse_pdf_mode(label: &str) -> PdfPageMode {
         .unwrap_or(PdfPageMode::Fit)
 }
 
+fn short_tile_title(id: ToolId) -> &'static str {
+    match id {
+        ToolId::Compress => "Compress",
+        ToolId::JpgSizeReducer => "JPG Reducer",
+        ToolId::GifCompress => "GIF Compress",
+        ToolId::SvgCompress => "SVG Compress",
+        ToolId::ExifMetadata => "EXIF Data",
+        ToolId::Resize => "Resize",
+        ToolId::Crop => "Crop",
+        ToolId::RotateFlip => "Rotate & Flip",
+        ToolId::Straighten => "Straighten",
+        ToolId::SplitGrid => "Image Split",
+        ToolId::Combine => "Combine",
+        ToolId::Watermark => "Watermark",
+        ToolId::AddText => "Add Text",
+        ToolId::DateStamp => "Date Stamp",
+        ToolId::ContrastDuotone => "Tone & Color",
+        ToolId::BlurRedact => "Blur / Redact",
+        ToolId::ScreenshotBeautifier => "Frame Shot",
+        ToolId::PixelArt => "Pixel Art",
+        ToolId::ImagesToPdf => "Images to PDF",
+        ToolId::PdfToImages => "PDF to Images",
+        ToolId::ExtractPdfImages => "PDF Images",
+        ToolId::GifMaker => "GIF Maker",
+        ToolId::GifFrameExtractor => "GIF Frames",
+        ToolId::QrCode => "QR Code",
+        ToolId::Base64 => "Base64",
+        ToolId::Favicon => "Favicon / ICO",
+        ToolId::ColorPicker => "Color Picker",
+        ToolId::Compare => "Compare",
+        ToolId::ImageToSvg => "Image to SVG",
+        ToolId::UrlToImage => "URL to Image",
+        ToolId::Ocr => "OCR Text",
+        ToolId::RemoveBg => "Remove BG",
+        ToolId::Upscale => "Upscale AI",
+    }
+}
+
 impl ImageWorkspace {
     pub fn new(core: Arc<AppCore>) -> Self {
         let rembg_ready = ai_ocr::is_rembg_ready(&core.app_data_dir);
@@ -1973,7 +2011,7 @@ impl ImageWorkspace {
             .copied()
             .collect();
 
-        let mut grid = Column::new().spacing(10).width(Length::Fill);
+        let mut grid = Column::new().spacing(12).width(Length::Fill);
         if filtered.is_empty() {
             grid = grid.push(
                 container(text("No matching tools.").size(13.0).color(p.muted))
@@ -1982,32 +2020,43 @@ impl ImageWorkspace {
                     .center_x(Length::Fill),
             );
         } else {
-            for chunk in filtered.chunks(3) {
-                let mut r = row![].spacing(10).width(Length::Fill);
+            for chunk in filtered.chunks(4) {
+                let mut r = row![].spacing(12).width(Length::Fill);
                 for meta in chunk {
-                    let mut header = row![text(meta.title).size(13.0).color(p.text)]
-                        .spacing(6)
-                        .align_y(Alignment::Center)
-                        .width(Length::Fill);
-                    if let Some(badge) = meta.badge {
-                        header = header.push(space::horizontal()).push(
-                            container(text(badge).size(10.0).color(p.muted))
-                                .padding(Padding::from([1, 6]))
-                                .style(theme::pill_style(p, false)),
-                        );
-                    }
-                    let card = button(
-                        column![header, text(meta.subtitle).size(11.0).color(p.muted)]
-                            .spacing(5)
-                            .width(Length::Fill),
+                    let tile_label = short_tile_title(meta.id);
+                    let icon_box = container(icons::tool_icon(meta.id, 26.0, p.text))
+                        .width(54)
+                        .height(54)
+                        .center_x(54)
+                        .center_y(54)
+                        .style(theme::tile_icon_box_style(p));
+                    let tile = button(
+                        column![
+                            icon_box,
+                            text(tile_label).size(12.5).color(p.text).center(),
+                        ]
+                        .spacing(12)
+                        .align_x(Alignment::Center)
+                        .width(Length::Fill)
+                        .height(Length::Fill),
                     )
                     .on_press(ImageMessage::OpenTool(meta.id))
-                    .padding(Padding::from([13, 14]))
-                    .width(Length::FillPortion(1))
-                    .style(theme::secondary_btn_style(p));
-                    r = r.push(card);
+                    .padding(Padding::from([20, 10]))
+                    .width(Length::Fill)
+                    .height(148)
+                    .style(theme::tile_btn_style(p));
+                    let tile_wrapped = tooltip(
+                        tile,
+                        text(meta.subtitle).size(11.5).color(p.text),
+                        tooltip::Position::Bottom,
+                    )
+                    .gap(6.0)
+                    .padding(6.0)
+                    .delay(Duration::from_millis(350))
+                    .style(theme::card_style(p));
+                    r = r.push(container(tile_wrapped).width(Length::FillPortion(1)));
                 }
-                for _ in chunk.len()..3 {
+                for _ in chunk.len()..4 {
                     r = r.push(space::horizontal().width(Length::FillPortion(1)));
                 }
                 grid = grid.push(r);
@@ -2019,6 +2068,7 @@ impl ImageWorkspace {
             pills,
             scrollable(grid)
                 .height(Length::Fill)
+                .direction(theme::hidden_scroll_dir())
                 .style(theme::scroll_style(p)),
         ]
         .spacing(12)
@@ -2151,6 +2201,7 @@ impl ImageWorkspace {
             container(
                 scrollable(right_controls)
                     .height(Length::Fill)
+                    .direction(theme::hidden_scroll_dir())
                     .style(theme::scroll_style(p))
             )
             .width(Length::FillPortion(2))
@@ -2211,7 +2262,10 @@ impl ImageWorkspace {
                 );
             }
             return container(
-                scrollable(list).height(Length::Fill).style(theme::scroll_style(p)),
+                scrollable(list)
+                    .height(Length::Fill)
+                    .direction(theme::hidden_scroll_dir())
+                    .style(theme::scroll_style(p)),
             )
             .padding(12)
             .width(Length::Fill)
@@ -2226,6 +2280,7 @@ impl ImageWorkspace {
                     text(self.text_output.as_str()).size(12.0).color(p.text),
                 )
                 .height(Length::Fill)
+                .direction(theme::hidden_scroll_dir())
                 .style(theme::scroll_style(p)),
             )
             .padding(12)
@@ -2264,7 +2319,12 @@ impl ImageWorkspace {
                     .style(theme::card_style(p)),
                 );
             }
-            return container(scrollable(list).height(Length::Fill).style(theme::scroll_style(p)))
+            return container(
+                scrollable(list)
+                    .height(Length::Fill)
+                    .direction(theme::hidden_scroll_dir())
+                    .style(theme::scroll_style(p)),
+            )
                 .padding(10)
                 .width(Length::Fill)
                 .height(Length::Fill)

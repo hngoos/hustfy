@@ -1375,6 +1375,7 @@ impl App {
             content = content.push(
                 scrollable(list)
                     .height(Length::Fill)
+                    .direction(theme::hidden_scroll_dir())
                     .style(theme::scroll_style(p)),
             );
         }
@@ -1759,6 +1760,7 @@ impl App {
             content = content.push(
                 scrollable(list)
                     .height(Length::Fill)
+                    .direction(theme::hidden_scroll_dir())
                     .style(theme::scroll_style(p)),
             );
         } else {

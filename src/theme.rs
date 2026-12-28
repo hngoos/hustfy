@@ -409,3 +409,35 @@ pub fn checkbox_style(p: Palette) -> impl Fn(&Theme, checkbox::Status) -> checkb
         }
     }
 }
+
+pub fn hidden_scroll_dir() -> scrollable::Direction {
+    scrollable::Direction::Vertical(scrollable::Scrollbar::hidden())
+}
+
+pub fn tile_btn_style(p: Palette) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_, status| {
+        let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+        button::Style {
+            background: Some(Background::Color(if hovered { p.hover } else { p.card })),
+            text_color: p.text,
+            border: Border {
+                color: if hovered { p.border_strong } else { p.border },
+                width: 1.0,
+                radius: 12.0.into(),
+            },
+            ..Default::default()
+        }
+    }
+}
+
+pub fn tile_icon_box_style(p: Palette) -> impl Fn(&Theme) -> container::Style {
+    move |_| container::Style {
+        background: Some(Background::Color(p.badge_bg)),
+        border: Border {
+            color: p.border,
+            width: 1.0,
+            radius: 14.0.into(),
+        },
+        ..Default::default()
+    }
+}
