@@ -5,7 +5,16 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$env:PATH = "$env:USERPROFILE\.cargo\bin;D:\Tools\MinGW\bin;$env:PATH"
+$cargoBinCandidates = @()
+if ($env:CARGO_HOME) { $cargoBinCandidates += (Join-Path $env:CARGO_HOME 'bin') }
+$cargoBinCandidates += 'D:\Tools\rust\.cargo\bin'
+$cargoBinCandidates += (Join-Path $env:USERPROFILE '.cargo\bin')
+$cargoBin = $cargoBinCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+if ($cargoBin) {
+    $env:PATH = "$cargoBin;D:\Tools\MinGW\bin;$env:PATH"
+} else {
+    $env:PATH = "D:\Tools\MinGW\bin;$env:PATH"
+}
 $manifest = Join-Path $PSScriptRoot 'Cargo.toml'
 $releaseExe = Join-Path $PSScriptRoot 'target\release\hustfy.exe'
 $cacheDir = Join-Path $PSScriptRoot 'target\tool-cache'
@@ -26,6 +35,7 @@ if (-not (Test-Path $releaseExe)) {
 }
 
 $innoCandidates = @(
+    'D:\Tools\Inno Setup 6\ISCC.exe',
     'C:\Program Files (x86)\Inno Setup 6\ISCC.exe',
     'C:\Program Files\Inno Setup 6\ISCC.exe',
     "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe"

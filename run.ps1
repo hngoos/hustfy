@@ -1,5 +1,14 @@
 $ErrorActionPreference = 'Stop'
-$env:PATH = "$env:USERPROFILE\.cargo\bin;D:\Tools\MinGW\bin;$env:PATH"
+$cargoBinCandidates = @()
+if ($env:CARGO_HOME) { $cargoBinCandidates += (Join-Path $env:CARGO_HOME 'bin') }
+$cargoBinCandidates += 'D:\Tools\rust\.cargo\bin'
+$cargoBinCandidates += (Join-Path $env:USERPROFILE '.cargo\bin')
+$cargoBin = $cargoBinCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+if ($cargoBin) {
+    $env:PATH = "$cargoBin;D:\Tools\MinGW\bin;$env:PATH"
+} else {
+    $env:PATH = "D:\Tools\MinGW\bin;$env:PATH"
+}
 $manifest = Join-Path $PSScriptRoot 'Cargo.toml'
 
 function Stop-LocalHustfy {
