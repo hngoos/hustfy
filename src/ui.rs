@@ -1020,10 +1020,11 @@ impl App {
             .height(Length::Fill)
             .style(theme::divider_style(p));
 
+        let content_w = (self.win_width - 232.0 - 1.0 - 52.0).max(320.0);
         let main_content = match self.route {
             Route::Downloads => self.view_downloads(p),
             Route::Converter => self.view_converter(p),
-            Route::Image => self.image_ws.view(p, self.dark).map(Message::Image),
+            Route::Image => self.image_ws.view(p, self.dark, content_w).map(Message::Image),
         };
 
         let body = container(main_content)

@@ -1966,14 +1966,14 @@ impl ImageWorkspace {
         )
     }
 
-    pub fn view(&self, p: theme::Palette, dark: bool) -> Element<'_, ImageMessage> {
+    pub fn view(&self, p: theme::Palette, dark: bool, content_width: f32) -> Element<'_, ImageMessage> {
         match self.active_tool {
-            None => self.view_hub(p),
+            None => self.view_hub(p, content_width),
             Some(id) => self.view_tool(id, p, dark),
         }
     }
 
-    fn view_hub(&self, p: theme::Palette) -> Element<'_, ImageMessage> {
+    fn view_hub(&self, p: theme::Palette, content_width: f32) -> Element<'_, ImageMessage> {
         let search_bar = container(
             row![
                 icons::search(14.0, p.muted),
@@ -2011,7 +2011,12 @@ impl ImageWorkspace {
             .copied()
             .collect();
 
-        let mut grid = Column::new().spacing(12).width(Length::Fill);
+        let gap = 12.0_f32;
+        let tile_side = ((content_width - 4.0 * gap) / 5.0).floor().max(110.0);
+        let icon_box_sz = (tile_side * 0.34).round().clamp(46.0, 68.0);
+        let icon_sz = (icon_box_sz * 0.48).round().clamp(22.0, 32.0);
+
+        let mut grid = Column::new().spacing(gap).width(Length::Fill);
         if filtered.is_empty() {
             grid = grid.push(
                 container(text("No matching tools.").size(13.0).color(p.muted))
@@ -2020,31 +2025,34 @@ impl ImageWorkspace {
                     .center_x(Length::Fill),
             );
         } else {
-            for chunk in filtered.chunks(4) {
-                let mut r = row![].spacing(12).width(Length::Fill);
+            for chunk in filtered.chunks(5) {
+                let mut r = row![].spacing(gap).width(Length::Fill);
                 for meta in chunk {
                     let tile_label = short_tile_title(meta.id);
-                    let icon_box = container(icons::tool_icon(meta.id, 26.0, p.text))
-                        .width(54)
-                        .height(54)
-                        .center_x(54)
-                        .center_y(54)
+                    let icon_box = container(icons::tool_icon(meta.id, icon_sz, p.text))
+                        .width(icon_box_sz)
+                        .height(icon_box_sz)
+                        .center_x(icon_box_sz)
+                        .center_y(icon_box_sz)
                         .style(theme::tile_icon_box_style(p));
-                    let tile = button(
+                    let inner = container(
                         column![
                             icon_box,
                             text(tile_label).size(12.5).color(p.text).center(),
                         ]
-                        .spacing(12)
-                        .align_x(Alignment::Center)
-                        .width(Length::Fill)
-                        .height(Length::Fill),
+                        .spacing(10)
+                        .align_x(Alignment::Center),
                     )
-                    .on_press(ImageMessage::OpenTool(meta.id))
-                    .padding(Padding::from([20, 10]))
                     .width(Length::Fill)
-                    .height(148)
-                    .style(theme::tile_btn_style(p));
+                    .height(Length::Fill)
+                    .center_x(Length::Fill)
+                    .center_y(Length::Fill);
+                    let tile = button(inner)
+                        .on_press(ImageMessage::OpenTool(meta.id))
+                        .padding(10)
+                        .width(Length::Fill)
+                        .height(tile_side)
+                        .style(theme::tile_btn_style(p));
                     let tile_wrapped = tooltip(
                         tile,
                         text(meta.subtitle).size(11.5).color(p.text),
@@ -2056,7 +2064,7 @@ impl ImageWorkspace {
                     .style(theme::card_style(p));
                     r = r.push(container(tile_wrapped).width(Length::FillPortion(1)));
                 }
-                for _ in chunk.len()..4 {
+                for _ in chunk.len()..5 {
                     r = r.push(space::horizontal().width(Length::FillPortion(1)));
                 }
                 grid = grid.push(r);
