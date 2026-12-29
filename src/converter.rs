@@ -822,9 +822,41 @@ pub async fn set_converter_target(
     Ok(job.clone())
 }
 
+pub const MAX_CONCURRENT_CONVERSIONS: usize = 2;
+
 pub fn cancel_convert_job(core: &Arc<AppCore>, id: &str) {
     if let Some(flag) = crate::state::lock_unpoison(&core.conv_cancels).get(id) {
         flag.store(true, Ordering::Release);
+    }
+    let updated = {
+        let mut guard = crate::state::lock_unpoison(&core.converter_jobs);
+        guard.iter_mut().find(|j| j.id == id).and_then(|job| {
+            if job.status == "queued" {
+                job.status = "ready".into();
+                job.error = None;
+                job.quality_note = None;
+                job.progress = None;
+                Some(job.clone())
+            } else {
+                None
+            }
+        })
+    };
+    if let Some(j) = updated {
+        emit_job(&core.events, &j);
+    }
+}
+
+pub fn cancel_all_conversions(core: &Arc<AppCore>) {
+    for flag in crate::state::lock_unpoison(&core.conv_cancels).values() {
+        flag.store(true, Ordering::Release);
+    }
+    let mut guard = crate::state::lock_unpoison(&core.converter_jobs);
+    for job in guard.iter_mut() {
+        if job.status == "queued" {
+            job.status = "ready".into();
+            job.progress = None;
+        }
     }
 }
 
@@ -842,27 +874,52 @@ fn emit_job(app: &EventTx, job: &ConverterJob) {
     let _ = app.send(CoreEvent::ConverterUpdated(job.clone()));
 }
 
-fn spawn_job(
+fn pump_converter_queue(
     app: EventTx,
     jobs: Arc<Mutex<Vec<ConverterJob>>>,
     cancels: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
     output_dir: Option<PathBuf>,
-    id: String,
 ) {
-    let snapshot = {
+    let mut to_spawn: Vec<ConverterJob> = Vec::new();
+    {
         let mut guard = crate::state::lock_unpoison(&jobs);
-        let Some(job) = guard.iter_mut().find(|j| j.id == id) else {
-            return;
-        };
-        if job.status == "converting" || job.status == "done" {
+        let mut active = guard.iter().filter(|j| j.status == "converting").count();
+        if active >= MAX_CONCURRENT_CONVERSIONS {
             return;
         }
-        job.status = "converting".into();
-        job.error = None;
-        job.quality_note = None;
-        job.progress = None;
-        job.clone()
-    };
+        // New jobs are inserted at index 0, so iterate in reverse for FIFO launch order.
+        for job in guard.iter_mut().rev() {
+            if active >= MAX_CONCURRENT_CONVERSIONS {
+                break;
+            }
+            if job.status == "queued" {
+                job.status = "converting".into();
+                job.error = None;
+                job.quality_note = None;
+                job.progress = None;
+                to_spawn.push(job.clone());
+                active += 1;
+            }
+        }
+    }
+    for snapshot in to_spawn {
+        spawn_job_inner(
+            app.clone(),
+            Arc::clone(&jobs),
+            Arc::clone(&cancels),
+            output_dir.clone(),
+            snapshot,
+        );
+    }
+}
+
+fn spawn_job_inner(
+    app: EventTx,
+    jobs: Arc<Mutex<Vec<ConverterJob>>>,
+    cancels: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
+    output_dir: Option<PathBuf>,
+    snapshot: ConverterJob,
+) {
     let cancel_flag = Arc::new(AtomicBool::new(false));
     crate::state::lock_unpoison(&cancels)
         .insert(snapshot.id.clone(), Arc::clone(&cancel_flag));
@@ -946,6 +1003,7 @@ fn spawn_job(
         if let Some(j) = updated {
             emit_job(&app, &j);
         }
+        pump_converter_queue(app, jobs, cancels, output_dir);
     });
 }
 
@@ -953,30 +1011,36 @@ pub async fn start_convert_job(core: Arc<AppCore>, id: String) -> Result<(), Str
     let statuses = tokio::task::spawn_blocking(detect_engines_cached_sync)
         .await
         .map_err(|e| e.to_string())?;
-    let job = {
-        let guard = crate::state::lock_unpoison(&core.converter_jobs);
-        guard
-            .iter()
-            .find(|j| j.id == id)
-            .cloned()
-            .ok_or_else(|| "Job not found".to_string())?
+    let queued_job = {
+        let mut guard = crate::state::lock_unpoison(&core.converter_jobs);
+        let Some(job) = guard.iter_mut().find(|j| j.id == id) else {
+            return Err("Job not found".to_string());
+        };
+        if !engine_is_ready(&job.engine, &statuses) {
+            return Err(if job.engine == "Office" {
+                "Microsoft Office or LibreOffice is required to preserve document layout.".into()
+            } else {
+                format!("{} is not installed locally", job.engine)
+            });
+        }
+        if matches!(job.status.as_str(), "converting" | "queued" | "done") {
+            return Ok(());
+        }
+        job.status = "queued".into();
+        job.error = None;
+        job.quality_note = None;
+        job.progress = None;
+        job.clone()
     };
-    if !engine_is_ready(&job.engine, &statuses) {
-        return Err(if job.engine == "Office" {
-            "Microsoft Office or LibreOffice is required to preserve document layout.".into()
-        } else {
-            format!("{} is not installed locally", job.engine)
-        });
-    }
+    emit_job(&core.events, &queued_job);
     let output_dir = Some(PathBuf::from(
         crate::state::lock_unpoison(&core.config).download_dir.clone(),
     ));
-    spawn_job(
+    pump_converter_queue(
         core.events.clone(),
         Arc::clone(&core.converter_jobs),
         Arc::clone(&core.conv_cancels),
         output_dir,
-        id,
     );
     Ok(())
 }
@@ -985,25 +1049,33 @@ pub async fn convert_all_jobs(core: Arc<AppCore>) -> Result<usize, String> {
     let statuses = tokio::task::spawn_blocking(detect_engines_cached_sync)
         .await
         .map_err(|e| e.to_string())?;
-    let ready_ids: Vec<String> = {
-        let guard = crate::state::lock_unpoison(&core.converter_jobs);
-        guard
-            .iter()
-            .filter(|j| j.status == "ready" && engine_is_ready(&j.engine, &statuses))
-            .map(|j| j.id.clone())
-            .collect()
+    let queued: Vec<ConverterJob> = {
+        let mut guard = crate::state::lock_unpoison(&core.converter_jobs);
+        let mut list = Vec::new();
+        for job in guard.iter_mut() {
+            if job.status == "ready" && engine_is_ready(&job.engine, &statuses) {
+                job.status = "queued".into();
+                job.error = None;
+                job.quality_note = None;
+                job.progress = None;
+                list.push(job.clone());
+            }
+        }
+        list
     };
-    let output_dir = Some(PathBuf::from(
-        crate::state::lock_unpoison(&core.config).download_dir.clone(),
-    ));
-    let count = ready_ids.len();
-    for id in ready_ids {
-        spawn_job(
+    for j in &queued {
+        emit_job(&core.events, j);
+    }
+    let count = queued.len();
+    if count > 0 {
+        let output_dir = Some(PathBuf::from(
+            crate::state::lock_unpoison(&core.config).download_dir.clone(),
+        ));
+        pump_converter_queue(
             core.events.clone(),
             Arc::clone(&core.converter_jobs),
             Arc::clone(&core.conv_cancels),
-            output_dir.clone(),
-            id,
+            output_dir,
         );
     }
     Ok(count)
@@ -2621,9 +2693,7 @@ try {
 fn run_cmd_checked(mut cmd: std::process::Command, label: &str) -> Result<(), String> {
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
-    let out = cmd
-        .output()
-        .map_err(|e| format!("Failed to start {}: {}", label, e))?;
+    let out = crate::state::run_command_with_timeout(&mut cmd, Duration::from_secs(180), label)?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         let msg = stderr
@@ -3410,5 +3480,32 @@ mod tests {
             }
             (r1, r2) => panic!("inconsistent pdf results: {:?} vs {:?}", r1, r2),
         }
+    }
+
+    #[test]
+    fn cancels_queued_convert_job_back_to_ready() {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let core = Arc::new(AppCore::load(tx));
+        let job = ConverterJob {
+            id: "q-test-1".into(),
+            name: "sample.png".into(),
+            input_path: "sample.png".into(),
+            size_bytes: 100,
+            from_ext: "png".into(),
+            to_ext: "webp".into(),
+            category: "Image".into(),
+            targets: vec!["webp".into()],
+            engine: "Rust Native".into(),
+            engine_ready: true,
+            status: "queued".into(),
+            output_path: String::new(),
+            error: None,
+            quality_note: None,
+            progress: None,
+        };
+        crate::state::lock_unpoison(&core.converter_jobs).push(job);
+        cancel_convert_job(&core, "q-test-1");
+        let after = crate::state::lock_unpoison(&core.converter_jobs)[0].status.clone();
+        assert_eq!(after, "ready");
     }
 }

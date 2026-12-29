@@ -39,46 +39,64 @@ pub fn resize_image(
         },
     };
 
-    // Preserve animated GIF frames when input & output are both GIF.
+    // Stream animated GIF frames when input & output are both GIF.
     if src_ext == "gif" && final_ext == "gif" {
         if let Ok(file) = File::open(input) {
             if let Ok(dec) = GifDecoder::new(BufReader::new(file)) {
-                if let Ok(frames) = dec.into_frames().collect_frames() {
-                    if frames.len() > 1 {
-                        let ow = frames[0].buffer().width();
-                        let oh = frames[0].buffer().height();
-                        let (nw, nh) =
-                            compute_resized_dims(ow, oh, target_w, target_h, keep_aspect, pct);
-                        let nw_u16 = nw.clamp(1, u16::MAX as u32) as u16;
-                        let nh_u16 = nh.clamp(1, u16::MAX as u32) as u16;
-                        let out_path = image_output_path(
-                            out_dir,
-                            &source_stem(input),
-                            &format!("{}x{}", nw_u16, nh_u16),
-                            "gif",
-                        );
-                        fs::create_dir_all(out_dir).map_err(|e| e.to_string())?;
-                        let mut f = File::create(&out_path).map_err(|e| e.to_string())?;
-                        let mut enc = gif::Encoder::new(&mut f, nw_u16, nh_u16, &[])
-                            .map_err(|e| e.to_string())?;
-                        enc.set_repeat(gif::Repeat::Infinite)
-                            .map_err(|e| e.to_string())?;
-                        for fr in frames {
-                            let (num, den) = fr.delay().numer_denom_ms();
-                            let delay_cs = ((if den == 0 { 100 } else { num / den }) as f32 / 10.0)
-                                .round()
-                                .max(2.0) as u16;
-                            let mut px = DynamicImage::ImageRgba8(fr.into_buffer())
-                                .resize_exact(nw_u16 as u32, nh_u16 as u32, FilterType::Triangle)
-                                .to_rgba8()
-                                .into_raw();
-                            let mut gf = gif::Frame::from_rgba_speed(nw_u16, nh_u16, &mut px, 12);
-                            gf.delay = delay_cs;
-                            gf.dispose = gif::DisposalMethod::Background;
-                            enc.write_frame(&gf).map_err(|e| e.to_string())?;
-                        }
-                        return Ok(out_path);
+                let mut iter = dec.into_frames();
+                if let (Some(Ok(f1)), Some(Ok(f2))) = (iter.next(), iter.next()) {
+                    let ow = f1.buffer().width();
+                    let oh = f1.buffer().height();
+                    let (nw, nh) =
+                        compute_resized_dims(ow, oh, target_w, target_h, keep_aspect, pct);
+                    let nw_u16 = nw.clamp(1, u16::MAX as u32) as u16;
+                    let nh_u16 = nh.clamp(1, u16::MAX as u32) as u16;
+                    let out_path = image_output_path(
+                        out_dir,
+                        &source_stem(input),
+                        &format!("{}x{}", nw_u16, nh_u16),
+                        "gif",
+                    );
+                    fs::create_dir_all(out_dir).map_err(|e| e.to_string())?;
+                    let mut f = File::create(&out_path).map_err(|e| e.to_string())?;
+                    let mut enc = gif::Encoder::new(&mut f, nw_u16, nh_u16, &[])
+                        .map_err(|e| e.to_string())?;
+                    if let Err(e) = enc.set_repeat(gif::Repeat::Infinite) {
+                        drop(enc);
+                        let _ = fs::remove_file(&out_path);
+                        return Err(e.to_string());
                     }
+                    let mut write_res = Ok(());
+                    for fr_res in [Ok(f1), Ok(f2)].into_iter().chain(iter) {
+                        let fr = match fr_res {
+                            Ok(frame) => frame,
+                            Err(e) => {
+                                write_res = Err(e.to_string());
+                                break;
+                            }
+                        };
+                        let (num, den) = fr.delay().numer_denom_ms();
+                        let delay_cs = ((if den == 0 { 100 } else { num / den }) as f32 / 10.0)
+                            .round()
+                            .max(2.0) as u16;
+                        let mut px = DynamicImage::ImageRgba8(fr.into_buffer())
+                            .resize_exact(nw_u16 as u32, nh_u16 as u32, FilterType::Triangle)
+                            .to_rgba8()
+                            .into_raw();
+                        let mut gf = gif::Frame::from_rgba_speed(nw_u16, nh_u16, &mut px, 12);
+                        gf.delay = delay_cs;
+                        gf.dispose = gif::DisposalMethod::Background;
+                        if let Err(e) = enc.write_frame(&gf) {
+                            write_res = Err(e.to_string());
+                            break;
+                        }
+                    }
+                    drop(enc);
+                    if let Err(e) = write_res {
+                        let _ = fs::remove_file(&out_path);
+                        return Err(e);
+                    }
+                    return Ok(out_path);
                 }
             }
         }

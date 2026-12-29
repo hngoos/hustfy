@@ -386,13 +386,22 @@ $dst = $env:HUSTFY_DST_DIR
 New-Item -ItemType Directory -Path $dst -Force | Out-Null
 foreach ($f in @('hustfy.exe', 'hustfy.portable')) {
     $sf = Join-Path $src $f
-    if (Test-Path $sf) { Copy-Item -Path $sf -Destination (Join-Path $dst $f) -Force }
+    if (Test-Path $sf) {
+        $df = Join-Path $dst $f
+        for ($try = 0; $try -lt 3; $try++) {
+            try { Copy-Item -Path $sf -Destination $df -Force -ErrorAction Stop; break }
+            catch { Start-Sleep -Milliseconds 400 }
+        }
+    }
 }
 $srcTools = Join-Path $src 'tools'
 $dstTools = Join-Path $dst 'tools'
 if (Test-Path $srcTools) {
     New-Item -ItemType Directory -Path $dstTools -Force | Out-Null
-    Copy-Item -Path (Join-Path $srcTools '*') -Destination $dstTools -Recurse -Force
+    for ($try = 0; $try -lt 3; $try++) {
+        try { Copy-Item -Path (Join-Path $srcTools '*') -Destination $dstTools -Recurse -Force -ErrorAction Stop; break }
+        catch { Start-Sleep -Milliseconds 400 }
+    }
 }
 $exe = Join-Path $dst 'hustfy.exe'
 if (Test-Path $exe) { Start-Process -FilePath $exe -WorkingDirectory $dst }
@@ -647,6 +656,9 @@ pub fn cleanup_stale_temp_dir(temp_root: &Path, now: std::time::SystemTime) {
             || name.starts_with("hustfy-up-")
             || name.starts_with("hustfy-shot-")
             || name.starts_with("hustfy-qr-")
+            || name.starts_with("hustfy-img-")
+            || name.starts_with("hustfy-webp-")
+            || name.starts_with("hustfy-heic-")
         {
             fs::symlink_metadata(&p)
                 .ok()
@@ -806,11 +818,17 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let upd = dir.path().join("hustfy-update-v1.0.3");
         let ocr = dir.path().join("hustfy-ocr-abc.png");
+        let img_tmp = dir.path().join("hustfy-img-abc.png");
+        let webp_tmp = dir.path().join("hustfy-webp-abc.png");
+        let heic_tmp = dir.path().join("hustfy-heic-abc.png");
         let shot = dir.path().join("hustfy-shot-prof-1");
         let keep = dir.path().join("other-app-temp");
         fs::create_dir_all(&upd).unwrap();
         fs::write(upd.join("Hustfy-Setup.exe"), b"MZ").unwrap();
         fs::write(&ocr, b"png").unwrap();
+        fs::write(&img_tmp, b"png").unwrap();
+        fs::write(&webp_tmp, b"png").unwrap();
+        fs::write(&heic_tmp, b"png").unwrap();
         fs::create_dir_all(&shot).unwrap();
         fs::create_dir_all(&keep).unwrap();
         fs::write(keep.join("keep.txt"), b"ok").unwrap();
@@ -819,6 +837,9 @@ mod tests {
         cleanup_stale_temp_dir(dir.path(), future);
         assert!(!upd.exists());
         assert!(!ocr.exists());
+        assert!(!img_tmp.exists());
+        assert!(!webp_tmp.exists());
+        assert!(!heic_tmp.exists());
         assert!(!shot.exists());
         assert!(keep.join("keep.txt").is_file());
     }

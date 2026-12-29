@@ -150,15 +150,8 @@ fn persist_downloads_state(
     let Ok(json) = serde_json::to_string_pretty(&persisted) else {
         return;
     };
-    let _ = fs::create_dir_all(app_data_dir);
     let path = app_data_dir.join("downloads.json");
-    let tmp = path.with_extension("json.tmp");
-    if fs::write(&tmp, json).is_ok() {
-        if path.exists() {
-            let _ = fs::remove_file(&path);
-        }
-        let _ = fs::rename(&tmp, &path);
-    }
+    let _ = crate::state::write_file_atomic(&path, json.as_bytes());
 }
 
 fn persist_downloads(core: &AppCore) {

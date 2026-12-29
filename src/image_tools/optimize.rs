@@ -186,18 +186,16 @@ pub fn compress_gif(
     let file = File::open(input).map_err(|e| format!("Failed to open GIF: {}", e))?;
     let decoder = GifDecoder::new(BufReader::new(file))
         .map_err(|e| format!("Invalid GIF file: {}", e))?;
-    let frames = decoder
-        .into_frames()
-        .collect_frames()
-        .map_err(|e| format!("Failed to decode GIF frames: {}", e))?;
-    if frames.is_empty() {
-        return Err("GIF contains no frames".into());
-    }
+    let mut frames_iter = decoder.into_frames();
+    let first_frame = frames_iter
+        .next()
+        .ok_or_else(|| "GIF contains no frames".to_string())?
+        .map_err(|e| format!("Failed to decode GIF frame: {}", e))?;
 
     let scale = (scale_pct.clamp(20, 100) as f32) / 100.0;
-    let first = frames[0].buffer();
-    let out_w = ((first.width() as f32 * scale).round().max(1.0) as u32).min(u16::MAX as u32) as u16;
-    let out_h = ((first.height() as f32 * scale).round().max(1.0) as u32).min(u16::MAX as u32) as u16;
+    let first_buf = first_frame.buffer();
+    let out_w = ((first_buf.width() as f32 * scale).round().max(1.0) as u32).min(u16::MAX as u32) as u16;
+    let out_h = ((first_buf.height() as f32 * scale).round().max(1.0) as u32).min(u16::MAX as u32) as u16;
 
     // Speed 1..=30: fewer colors uses faster quantization for smaller palette.
     let speed = if max_colors <= 64 {
@@ -213,37 +211,49 @@ pub fn compress_gif(
     let mut out_file = File::create(&out_path).map_err(|e| e.to_string())?;
     let mut encoder = gif::Encoder::new(&mut out_file, out_w, out_h, &[])
         .map_err(|e| format!("Failed to init GIF encoder: {}", e))?;
-    encoder
-        .set_repeat(gif::Repeat::Infinite)
-        .map_err(|e| e.to_string())?;
-
-    let frame_count = frames.len();
-    for frame in frames {
-        let (num, den) = frame.delay().numer_denom_ms();
-        let delay_ms = if den == 0 { 100 } else { num / den };
-        let delay_cs = ((delay_ms as f32) / 10.0).round().max(2.0) as u16;
-        let rgba: RgbaImage = if scale < 0.999 {
-            DynamicImage::ImageRgba8(frame.into_buffer())
-                .resize_exact(out_w as u32, out_h as u32, FilterType::Triangle)
-                .to_rgba8()
-        } else {
-            frame.into_buffer()
-        };
-        let mut pixels = rgba.into_raw();
-        if max_colors < 256 {
-            let nq = NeuQuant::new(speed, (max_colors as usize).clamp(8, 256), &pixels);
-            for px in pixels.chunks_exact_mut(4) {
-                nq.map_pixel(px);
-            }
-        }
-        let mut gf = gif::Frame::from_rgba_speed(out_w, out_h, &mut pixels, speed);
-        gf.delay = delay_cs;
-        gf.dispose = gif::DisposalMethod::Background;
-        encoder
-            .write_frame(&gf)
-            .map_err(|e| format!("Failed to write GIF frame: {}", e))?;
+    if let Err(e) = encoder.set_repeat(gif::Repeat::Infinite) {
+        drop(encoder);
+        let _ = fs::remove_file(&out_path);
+        return Err(e.to_string());
     }
+
+    let mut frame_count = 0usize;
+    let stream_res = (|| -> Result<(), String> {
+        for frame_res in std::iter::once(Ok(first_frame)).chain(frames_iter) {
+            let frame = frame_res.map_err(|e| format!("Failed to decode GIF frame: {}", e))?;
+            let (num, den) = frame.delay().numer_denom_ms();
+            let delay_ms = if den == 0 { 100 } else { num / den };
+            let delay_cs = ((delay_ms as f32) / 10.0).round().max(2.0) as u16;
+            let rgba: RgbaImage = if scale < 0.999 {
+                DynamicImage::ImageRgba8(frame.into_buffer())
+                    .resize_exact(out_w as u32, out_h as u32, FilterType::Triangle)
+                    .to_rgba8()
+            } else {
+                frame.into_buffer()
+            };
+            let mut pixels = rgba.into_raw();
+            if max_colors < 256 {
+                let nq = NeuQuant::new(speed, (max_colors as usize).clamp(8, 256), &pixels);
+                for px in pixels.chunks_exact_mut(4) {
+                    nq.map_pixel(px);
+                }
+            }
+            let mut gf = gif::Frame::from_rgba_speed(out_w, out_h, &mut pixels, speed);
+            gf.delay = delay_cs;
+            gf.dispose = gif::DisposalMethod::Background;
+            encoder
+                .write_frame(&gf)
+                .map_err(|e| format!("Failed to write GIF frame: {}", e))?;
+            frame_count += 1;
+        }
+        Ok(())
+    })();
+
     drop(encoder);
+    if let Err(e) = stream_res {
+        let _ = fs::remove_file(&out_path);
+        return Err(e);
+    }
     let out_bytes = fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0);
     Ok(OptimizeResult {
         output_path: out_path,
@@ -337,19 +347,60 @@ fn minify_svg_markup(raw: &str) -> String {
         i += ch.len_utf8();
     }
 
-    // Collapse inter-tag whitespace and redundant spaces/newlines.
+    // Collapse inter-tag whitespace while preserving meaningful spaces inside <text> elements.
     let mut out = String::with_capacity(cleaned.len());
     let mut prev_ws = false;
+    let mut in_text_depth = 0usize;
+    let mut tag_buf = String::new();
+    let mut in_tag = false;
     for ch in cleaned.chars() {
+        if ch == '<' {
+            if in_text_depth == 0 && out.ends_with(' ') {
+                out.pop();
+            }
+            in_tag = true;
+            tag_buf.clear();
+            tag_buf.push('<');
+            out.push('<');
+            prev_ws = false;
+            continue;
+        }
+        if in_tag {
+            if ch.is_whitespace() {
+                if !prev_ws {
+                    tag_buf.push(' ');
+                    out.push(' ');
+                }
+                prev_ws = true;
+            } else {
+                tag_buf.push(ch);
+                out.push(ch);
+                prev_ws = false;
+                if ch == '>' {
+                    in_tag = false;
+                    let low = tag_buf.to_ascii_lowercase();
+                    if low.starts_with("<text")
+                        && low
+                            .as_bytes()
+                            .get(5)
+                            .map(|b| matches!(b, b' ' | b'>' | b'/'))
+                            .unwrap_or(false)
+                        && !low.ends_with("/>")
+                    {
+                        in_text_depth += 1;
+                    } else if low == "</text>" || low.starts_with("</text ") {
+                        in_text_depth = in_text_depth.saturating_sub(1);
+                    }
+                }
+            }
+            continue;
+        }
         if ch.is_whitespace() {
-            if !prev_ws && !out.ends_with('>') {
+            if !prev_ws && (in_text_depth > 0 || !out.ends_with('>')) {
                 out.push(' ');
             }
             prev_ws = true;
         } else {
-            if ch == '<' && out.ends_with(' ') {
-                out.pop();
-            }
             out.push(ch);
             prev_ws = false;
         }

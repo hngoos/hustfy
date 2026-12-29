@@ -130,6 +130,8 @@ pub enum Message {
 
     // Downloads (2-step: inspect -> confirm)
     DownloadUrlChanged(String),
+    PasteDownloadUrl,
+    DownloadUrlPasted(Option<String>),
     InspectDownloadUrl,
     LinkInspected(Result<LinkPreview, String>),
     PreviewFormatChanged(String),
@@ -161,6 +163,7 @@ pub enum Message {
     SetConverterTarget { id: String, target: String },
     ConverterTargetUpdated(Result<ConverterJob, String>),
     StartConvertJob(String),
+    CancelConvertJob(String),
     ConvertJobStarted(Result<(), String>),
     ConvertAllJobs,
     ConvertAllStarted(Result<usize, String>),
@@ -597,6 +600,7 @@ impl App {
                 CoreEvent::TrayQuit => {
                     self.save_config();
                     downloader::cancel_all_downloads(&self.core);
+                    converter::cancel_all_conversions(&self.core);
                     iced::exit()
                 }
             },
@@ -636,6 +640,16 @@ impl App {
             // Downloads (2-step)
             Message::DownloadUrlChanged(val) => {
                 self.dl_url = val;
+                Task::none()
+            }
+            Message::PasteDownloadUrl => clipboard::read().map(Message::DownloadUrlPasted),
+            Message::DownloadUrlPasted(opt) => {
+                if let Some(txt) = opt.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+                    self.dl_url = txt;
+                    if !self.dl_inspecting {
+                        return self.update(Message::InspectDownloadUrl);
+                    }
+                }
                 Task::none()
             }
             Message::InspectDownloadUrl => {
@@ -1025,10 +1039,15 @@ impl App {
                     Message::UpdateLaunched,
                 )
             }
+            Message::CancelConvertJob(id) => {
+                converter::cancel_convert_job(&self.core, &id);
+                Task::none()
+            }
             Message::UpdateLaunched(res) => match res {
                 Ok(_) => {
                     self.save_config();
                     downloader::cancel_all_downloads(&self.core);
+                    converter::cancel_all_conversions(&self.core);
                     iced::exit()
                 }
                 Err(e) => {
@@ -1299,6 +1318,10 @@ impl App {
             .size(13.0)
             .width(Length::Fill)
             .style(theme::input_style(p)),
+            button(text("Paste").size(12.5))
+                .on_press_maybe((!self.dl_inspecting).then_some(Message::PasteDownloadUrl))
+                .padding(Padding::from([11, 14]))
+                .style(theme::secondary_btn_style(p)),
             button(
                 text(if self.dl_inspecting {
                     "Checking..."
@@ -1873,8 +1896,27 @@ impl App {
                     Some(pct) => format!("Converting... {:.0}%", pct.clamp(0.0, 99.9)),
                     None => "Converting...".into(),
                 };
-                text(label).size(12.0).color(p.muted).into()
+                row![
+                    text(label).size(12.0).color(p.muted),
+                    button(text("Cancel").size(11.5))
+                        .on_press(Message::CancelConvertJob(job.id.clone()))
+                        .padding(Padding::from([5, 10]))
+                        .style(theme::secondary_btn_style(p)),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center)
+                .into()
             }
+            "queued" => row![
+                text("Queued").size(12.0).color(p.muted),
+                button(text("Cancel").size(11.5))
+                    .on_press(Message::CancelConvertJob(job.id.clone()))
+                    .padding(Padding::from([5, 10]))
+                    .style(theme::secondary_btn_style(p)),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .into(),
             "done" if !job.output_path.is_empty() => row![
                 text("Done").size(12.0).color(p.text),
                 icon_tooltip(

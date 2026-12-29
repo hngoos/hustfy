@@ -102,7 +102,12 @@ pub fn raster_to_svg(
     color_mode: bool,
     detail: u8,
 ) -> Result<PathBuf, String> {
-    let img = load_image_oriented(input)?;
+    let raw_img = load_image_oriented(input)?;
+    let img = if raw_img.width().max(raw_img.height()) > 2048 {
+        raw_img.resize(2048, 2048, FilterType::Lanczos3)
+    } else {
+        raw_img
+    };
     let rgba = img.to_rgba8();
     let (w, h) = rgba.dimensions();
     let mut cfg = if color_mode {

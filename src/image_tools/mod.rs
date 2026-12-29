@@ -413,13 +413,12 @@ pub fn load_image_oriented(path: &Path) -> Result<DynamicImage, String> {
         cmd.args(["-y", "-i"])
             .arg(path)
             .args(["-frames:v", "1"])
-            .arg(&tmp_png)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::piped());
-        let output = cmd
-            .output()
-            .map_err(|e| format!("Failed to run FFmpeg: {}", e))?;
+            .arg(&tmp_png);
+        let output = crate::state::run_command_with_timeout(
+            &mut cmd,
+            std::time::Duration::from_secs(60),
+            "FFmpeg image decode",
+        )?;
         if !output.status.success() || !tmp_png.is_file() {
             let _ = fs::remove_file(&tmp_png);
             let stderr = String::from_utf8_lossy(&output.stderr);
@@ -559,11 +558,15 @@ pub fn save_image_format(
             cmd.args(["-y", "-i"])
                 .arg(&tmp_png)
                 .args(["-c:v", "libwebp", "-quality", &q])
-                .arg(out_path)
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null());
-            let ok = cmd.status().map(|s| s.success()).unwrap_or(false) && out_path.is_file();
+                .arg(out_path);
+            let ok = crate::state::run_command_with_timeout(
+                &mut cmd,
+                std::time::Duration::from_secs(60),
+                "FFmpeg WebP",
+            )
+            .map(|out| out.status.success())
+            .unwrap_or(false)
+                && out_path.is_file();
             let _ = fs::remove_file(&tmp_png);
             if ok {
                 return Ok(());
@@ -720,6 +723,16 @@ mod tests {
         let min_txt = fs::read_to_string(&c_svg.output_path).unwrap();
         assert!(c_svg.output_bytes < c_svg.original_bytes);
         assert!(!min_txt.contains("comment") && !min_txt.contains("inkscape:"));
+
+        let svg_text = dir.path().join("text.svg");
+        fs::write(
+            &svg_text,
+            "<svg xmlns=\"http://www.w3.org/2000/svg\"><text>Hello <tspan>World</tspan></text></svg>",
+        )
+        .unwrap();
+        let c_text = optimize::compress_svg(&svg_text, &out).unwrap();
+        let min_text = fs::read_to_string(&c_text.output_path).unwrap();
+        assert!(min_text.contains("Hello <tspan>"), "lost text space: {}", min_text);
 
         let meta_rows = optimize::read_exif_metadata(&src_png).unwrap();
         assert!(meta_rows.iter().any(|(k, _)| k == "Dimensions"));
@@ -978,6 +991,11 @@ mod tests {
         assert!(String::from_utf8_lossy(&svg_bytes).contains("<svg"));
         let raster_back = utilities::rasterize_svg_to_image(&svg_bytes, 256).unwrap();
         assert!(raster_back.width() >= 128);
+
+        let wide = make_sample_png(dir.path(), "wide.png", 2400, 600);
+        let wide_svg = utilities::raster_to_svg(&wide, &out, false, 4).unwrap();
+        let wide_txt = fs::read_to_string(&wide_svg).unwrap();
+        assert!(wide_txt.contains("width=\"2048\""), "expected capped width 2048: {}", &wide_txt[..wide_txt.len().min(200)]);
     }
 
     #[test]

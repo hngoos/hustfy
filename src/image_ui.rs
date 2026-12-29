@@ -193,12 +193,16 @@ pub enum ImageMessage {
     Base64ModeChanged(String),
     Base64FormatChanged(String),
     Base64InputChanged(String),
+    PasteBase64,
+    Base64Pasted(Option<String>),
     FaviconPackToggled(bool),
     CompareViewChanged(String),
     ColorSampled(Result<(SampledColor, Vec<[u8; 3]>), String>),
     SvgColorModeToggled(bool),
     SvgDetailChanged(u8),
     UrlInputChanged(String),
+    PasteUrl,
+    UrlPasted(Option<String>),
     UrlWChanged(String),
     UrlHChanged(String),
     UrlFullPageToggled(bool),
@@ -405,7 +409,8 @@ fn parse_pdf_mode(label: &str) -> PdfPageMode {
 
 fn allowed_formats_for_tool(id: ToolId) -> &'static [&'static str] {
     match id {
-        ToolId::Compress | ToolId::Resize => &["original", "png", "jpg", "webp"],
+        ToolId::Compress => &["original", "png", "jpg", "webp"],
+        ToolId::Resize => &["original", "png", "jpg", "webp", "gif"],
         ToolId::RotateFlip => &["original", "png", "jpg", "webp"],
         ToolId::Crop
         | ToolId::Straighten
@@ -416,11 +421,13 @@ fn allowed_formats_for_tool(id: ToolId) -> &'static [&'static str] {
         | ToolId::DateStamp
         | ToolId::ContrastDuotone
         | ToolId::BlurRedact
+        | ToolId::ScreenshotBeautifier
         | ToolId::RemoveBg
         | ToolId::Upscale => &["png", "jpg", "webp"],
         ToolId::PdfToImages => &["png", "jpg", "webp", "bmp", "tiff"],
         ToolId::GifFrameExtractor => &["png", "jpg", "webp"],
-        ToolId::QrCode | ToolId::UrlToImage => &["png", "jpg", "svg", "pdf"],
+        ToolId::QrCode => &["png", "jpg", "svg", "pdf"],
+        ToolId::UrlToImage => &["png", "jpg", "webp", "pdf"],
         _ => &["png"],
     }
 }
@@ -716,6 +723,24 @@ impl ImageWorkspace {
         )
     }
 
+    fn load_second_preview(&mut self, p: PathBuf) -> Task<ImageMessage> {
+        self.second_file = Some(p.clone());
+        self.second_preview_seq = self.second_preview_seq.wrapping_add(1);
+        let seq = self.second_preview_seq;
+        Task::perform(
+            async move {
+                let res = tokio::task::spawn_blocking(move || {
+                    let img = image_tools::load_image_oriented(&p)?;
+                    Ok(make_preview(&img, 760))
+                })
+                .await
+                .unwrap_or_else(|e| Err(e.to_string()));
+                (seq, res)
+            },
+            |(seq, res)| ImageMessage::SecondPreviewLoaded { seq, res },
+        )
+    }
+
     fn ingest_files(&mut self, incoming: Vec<PathBuf>) -> Task<ImageMessage> {
         if incoming.is_empty() {
             return Task::none();
@@ -730,6 +755,28 @@ impl ImageWorkspace {
         if filtered.is_empty() {
             self.error = Some("Selected file type is not supported by this tool".into());
             return Task::none();
+        }
+        if tool == ToolId::Compare {
+            self.error = None;
+            self.results.clear();
+            if filtered.len() >= 2 {
+                self.files = vec![filtered[0].clone()];
+                let b_path = filtered[1].clone();
+                self.preview_in_flight = false;
+                self.preview_dirty = false;
+                let load_b = self.load_second_preview(b_path);
+                let load_a = self.run_tool_loaders(tool);
+                return Task::batch([load_a, load_b]);
+            }
+            if self.files.len() == 1 && self.second_file.is_none() && filtered[0] != self.files[0] {
+                let b_path = filtered[0].clone();
+                let load_b = self.load_second_preview(b_path);
+                return Task::batch([load_b, self.refresh_compare_diff()]);
+            }
+            self.files = vec![filtered[0].clone()];
+            self.preview_in_flight = false;
+            self.preview_dirty = false;
+            return self.run_tool_loaders(tool);
         }
         if Self::tool_accepts_multiple(tool) {
             for p in filtered {
@@ -1219,21 +1266,7 @@ impl ImageWorkspace {
             ),
             ImageMessage::FilesPicked(paths) => self.ingest_files(paths),
             ImageMessage::SecondFilePicked(Some(p)) => {
-                self.second_file = Some(p.clone());
-                self.second_preview_seq = self.second_preview_seq.wrapping_add(1);
-                let seq = self.second_preview_seq;
-                let load_b = Task::perform(
-                    async move {
-                        let res = tokio::task::spawn_blocking(move || {
-                            let img = image_tools::load_image_oriented(&p)?;
-                            Ok(make_preview(&img, 760))
-                        })
-                        .await
-                        .unwrap_or_else(|e| Err(e.to_string()));
-                        (seq, res)
-                    },
-                    |(seq, res)| ImageMessage::SecondPreviewLoaded { seq, res },
-                );
+                let load_b = self.load_second_preview(p);
                 if self.files.is_empty() {
                     load_b
                 } else {
@@ -1921,6 +1954,20 @@ impl ImageWorkspace {
                 self.url_input = s;
                 Task::none()
             }
+            ImageMessage::PasteUrl => clipboard::read().map(ImageMessage::UrlPasted),
+            ImageMessage::UrlPasted(opt) => {
+                if let Some(txt) = opt.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+                    self.url_input = txt;
+                }
+                Task::none()
+            }
+            ImageMessage::PasteBase64 => clipboard::read().map(ImageMessage::Base64Pasted),
+            ImageMessage::Base64Pasted(opt) => {
+                if let Some(txt) = opt.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+                    self.b64_input = txt;
+                }
+                Task::none()
+            }
             ImageMessage::UrlWChanged(s) => {
                 self.url_w = s;
                 Task::none()
@@ -2352,6 +2399,9 @@ impl ImageWorkspace {
                             let mode = if wm_kind == "Logo" {
                                 WatermarkMode::Logo(wm_logo.ok_or_else(|| "Choose a logo image first".to_string())?)
                             } else {
+                                if wm_text.trim().is_empty() {
+                                    return Err("Enter watermark text first".into());
+                                }
                                 WatermarkMode::Text(wm_text)
                             };
                             for f in &files {
@@ -2360,6 +2410,9 @@ impl ImageWorkspace {
                             }
                         }
                         ToolId::AddText => {
+                            if add_text_val.trim().is_empty() {
+                                return Err("Enter caption text first".into());
+                            }
                             let p = edit::add_text_to_image(&files[0], &out_dir, &add_text_val, add_text_size, wm_color, add_text_x, add_text_y, add_text_backdrop, &single_ext)?;
                             push_path(&mut out, p, "Text added".into());
                         }
@@ -2375,11 +2428,14 @@ impl ImageWorkspace {
                             push_path(&mut out, p, "Adjusted color/tone".into());
                         }
                         ToolId::BlurRedact => {
+                            if redact_boxes.is_empty() {
+                                return Err("Drag on the image to draw at least one region first".into());
+                            }
                             let p = edit::apply_redactions(&files[0], &out_dir, &redact_boxes, &single_ext)?;
                             push_path(&mut out, p, format!("{} region(s) redacted", redact_boxes.len()));
                         }
                         ToolId::ScreenshotBeautifier => {
-                            let p = edit::beautify_screenshot(&files[0], &out_dir, beautify_pad, beautify_rad, beautify_shadow, beautify_dots, beautify_bg, "png")?;
+                            let p = edit::beautify_screenshot(&files[0], &out_dir, beautify_pad, beautify_rad, beautify_shadow, beautify_dots, beautify_bg, &single_ext)?;
                             push_path(&mut out, p, "Framed screenshot".into());
                         }
                         ToolId::PixelArt => {
@@ -3135,7 +3191,9 @@ impl ImageWorkspace {
                     .push(slider(0.1..=1.0, self.wm_opacity, ImageMessage::WatermarkOpacityChanged).step(0.05_f32).style(theme::slider_style(p)))
                     .push(text(format!("Scale: {:.0}%", self.wm_scale)).size(11.5).color(p.text))
                     .push(slider(2.0..=30.0, self.wm_scale, ImageMessage::WatermarkScaleChanged).step(1.0_f32).style(theme::slider_style(p)))
-                    .push(pick_list(positions, Some(self.wm_pos.clone()), ImageMessage::WatermarkPosChanged).text_size(12.0).padding(Padding::from([6, 10])).width(Length::Fill).style(theme::pick_style(p)).menu_style(theme::menu_style(p)));
+                    .push(pick_list(positions, Some(self.wm_pos.clone()), ImageMessage::WatermarkPosChanged).text_size(12.0).padding(Padding::from([6, 10])).width(Length::Fill).style(theme::pick_style(p)).menu_style(theme::menu_style(p)))
+                    .push(text("Output format").size(11.0).color(p.muted))
+                    .push(fmt_picker(vec!["png", "jpg", "webp"], &self.opt_format));
             }
             ToolId::AddText => {
                 c = c
@@ -3147,7 +3205,9 @@ impl ImageWorkspace {
                     .push(text(format!("Y position: {:.0}%", self.add_text_y * 100.0)).size(11.5).color(p.text))
                     .push(slider(0.0..=1.0, self.add_text_y, ImageMessage::AddTextYChanged).step(0.02_f32).style(theme::slider_style(p)))
                     .push(text_input("#FFFFFF", &self.wm_color).on_input(ImageMessage::WatermarkColorChanged).size(12.0).padding(Padding::from([6, 8])).style(theme::input_style(p)))
-                    .push(checkbox(self.add_text_backdrop).label("Dark pill backdrop").on_toggle(ImageMessage::AddTextBackdropToggled).style(theme::checkbox_style(p)).text_size(12.0));
+                    .push(checkbox(self.add_text_backdrop).label("Dark pill backdrop").on_toggle(ImageMessage::AddTextBackdropToggled).style(theme::checkbox_style(p)).text_size(12.0))
+                    .push(text("Output format").size(11.0).color(p.muted))
+                    .push(fmt_picker(vec!["png", "jpg", "webp"], &self.opt_format));
             }
             ToolId::DateStamp => {
                 let styles: Vec<String> = ["90s Film", "Clean Minimal"].iter().map(|s| s.to_string()).collect();
@@ -3156,7 +3216,9 @@ impl ImageWorkspace {
                     .push(text("Custom date (blank = EXIF / file date)").size(11.0).color(p.muted))
                     .push(text_input("e.g. '26 12 28", &self.date_custom).on_input(ImageMessage::DateCustomChanged).size(12.0).padding(Padding::from([6, 8])).style(theme::input_style(p)))
                     .push(pick_list(styles, Some(self.date_style.clone()), ImageMessage::DateStyleChanged).text_size(12.0).padding(Padding::from([6, 10])).width(Length::Fill).style(theme::pick_style(p)).menu_style(theme::menu_style(p)))
-                    .push(pick_list(positions, Some(self.wm_pos.clone()), ImageMessage::WatermarkPosChanged).text_size(12.0).padding(Padding::from([6, 10])).width(Length::Fill).style(theme::pick_style(p)).menu_style(theme::menu_style(p)));
+                    .push(pick_list(positions, Some(self.wm_pos.clone()), ImageMessage::WatermarkPosChanged).text_size(12.0).padding(Padding::from([6, 10])).width(Length::Fill).style(theme::pick_style(p)).menu_style(theme::menu_style(p)))
+                    .push(text("Output format").size(11.0).color(p.muted))
+                    .push(fmt_picker(vec!["png", "jpg", "webp"], &self.opt_format));
             }
             ToolId::ContrastDuotone => {
                 let tones: Vec<String> = ["None", "Mono B&W", "Sepia", "Cyan / Navy", "Sunset", "Emerald"].iter().map(|s| s.to_string()).collect();
@@ -3169,6 +3231,8 @@ impl ImageWorkspace {
                     .push(slider(-1.0..=1.0, self.tone_saturation, ImageMessage::SaturationChanged).step(0.05_f32).style(theme::slider_style(p)))
                     .push(text("Duotone preset").size(11.0).color(p.muted))
                     .push(pick_list(tones, Some(self.tone_duotone.clone()), ImageMessage::DuotoneChanged).text_size(12.0).padding(Padding::from([6, 10])).width(Length::Fill).style(theme::pick_style(p)).menu_style(theme::menu_style(p)))
+                    .push(text("Output format").size(11.0).color(p.muted))
+                    .push(fmt_picker(vec!["png", "jpg", "webp"], &self.opt_format))
                     .push(button(text("Reset").size(11.5)).on_press(ImageMessage::ResetTone).padding(Padding::from([5, 10])).style(theme::secondary_btn_style(p)));
             }
             ToolId::BlurRedact => {
@@ -3178,6 +3242,8 @@ impl ImageWorkspace {
                     .push(pick_list(kinds, Some(self.redact_kind.clone()), ImageMessage::RedactKindChanged).text_size(12.0).padding(Padding::from([6, 10])).width(Length::Fill).style(theme::pick_style(p)).menu_style(theme::menu_style(p)))
                     .push(text(format!("Strength: {}", self.redact_strength)).size(11.5).color(p.text))
                     .push(slider(4..=36, self.redact_strength, ImageMessage::RedactStrengthChanged).style(theme::slider_style(p)))
+                    .push(text("Output format").size(11.0).color(p.muted))
+                    .push(fmt_picker(vec!["png", "jpg", "webp"], &self.opt_format))
                     .push(row![
                         button(text("Undo").size(11.5)).on_press_maybe((!self.redact_boxes.is_empty()).then_some(ImageMessage::UndoRedact)).padding(Padding::from([6, 10])).style(theme::secondary_btn_style(p)),
                         button(text("Clear boxes").size(11.5)).on_press_maybe((!self.redact_boxes.is_empty()).then_some(ImageMessage::ClearRedact)).padding(Padding::from([6, 10])).style(theme::ghost_btn_style(p)),
@@ -3192,7 +3258,9 @@ impl ImageWorkspace {
                     .push(text(format!("Corner radius: {}px", self.beautify_radius)).size(11.5).color(p.text))
                     .push(slider(0..=40, self.beautify_radius, ImageMessage::BeautifyRadiusChanged).style(theme::slider_style(p)))
                     .push(checkbox(self.beautify_shadow).label("Drop shadow").on_toggle(ImageMessage::BeautifyShadowToggled).style(theme::checkbox_style(p)).text_size(12.0))
-                    .push(checkbox(self.beautify_dots).label("Window header dots").on_toggle(ImageMessage::BeautifyDotsToggled).style(theme::checkbox_style(p)).text_size(12.0));
+                    .push(checkbox(self.beautify_dots).label("Window header dots").on_toggle(ImageMessage::BeautifyDotsToggled).style(theme::checkbox_style(p)).text_size(12.0))
+                    .push(text("Output format").size(11.0).color(p.muted))
+                    .push(fmt_picker(vec!["png", "jpg", "webp"], &self.opt_format));
             }
             ToolId::PixelArt => {
                 c = c
@@ -3253,7 +3321,10 @@ impl ImageWorkspace {
                         c = c.push(button(text(if self.copied_flash { "Copied!" } else { "Copy Output" }).size(12.0)).on_press(ImageMessage::CopyText(self.text_output.clone())).padding(Padding::from([7, 12])).width(Length::Fill).style(theme::secondary_btn_style(p)));
                     }
                 } else {
-                    c = c.push(text_input("Paste Base64 or data:image/...", &self.b64_input).on_input(ImageMessage::Base64InputChanged).size(12.0).padding(Padding::from([7, 10])).style(theme::input_style(p)));
+                    c = c.push(row![
+                        text_input("Paste Base64 or data:image/...", &self.b64_input).on_input(ImageMessage::Base64InputChanged).size(12.0).padding(Padding::from([7, 10])).width(Length::Fill).style(theme::input_style(p)),
+                        button(text("Paste").size(11.5)).on_press(ImageMessage::PasteBase64).padding(Padding::from([7, 10])).style(theme::secondary_btn_style(p)),
+                    ].spacing(6).align_y(Alignment::Center));
                 }
             }
             ToolId::Favicon => {
@@ -3340,7 +3411,10 @@ impl ImageWorkspace {
             }
             ToolId::UrlToImage => {
                 c = c
-                    .push(text_input("https://example.com", &self.url_input).on_input(ImageMessage::UrlInputChanged).on_submit(ImageMessage::Run).size(12.0).padding(Padding::from([7, 10])).style(theme::input_style(p)))
+                    .push(row![
+                        text_input("https://example.com", &self.url_input).on_input(ImageMessage::UrlInputChanged).on_submit(ImageMessage::Run).size(12.0).padding(Padding::from([7, 10])).width(Length::Fill).style(theme::input_style(p)),
+                        button(text("Paste").size(11.5)).on_press(ImageMessage::PasteUrl).padding(Padding::from([7, 10])).style(theme::secondary_btn_style(p)),
+                    ].spacing(6).align_y(Alignment::Center))
                     .push(row![
                         column![text("Width").size(11.0).color(p.muted), text_input("1280", &self.url_w).on_input(ImageMessage::UrlWChanged).size(12.0).padding(Padding::from([6, 8])).style(theme::input_style(p))].spacing(4).width(Length::Fill),
                         column![text("Height").size(11.0).color(p.muted), text_input("800", &self.url_h).on_input(ImageMessage::UrlHChanged).size(12.0).padding(Padding::from([6, 8])).style(theme::input_style(p))].spacing(4).width(Length::Fill),

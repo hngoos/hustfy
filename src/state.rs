@@ -479,6 +479,47 @@ pub struct AppCore {
     pub events: EventTx,
 }
 
+pub fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let tmp = PathBuf::from(format!("{}.tmp", path.display()));
+    {
+        let mut f = File::create(&tmp).map_err(|e| e.to_string())?;
+        f.write_all(bytes).map_err(|e| e.to_string())?;
+        f.sync_all().map_err(|e| e.to_string())?;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn MoveFileExW(src: *const u16, dst: *const u16, flags: u32) -> i32;
+        }
+        const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+        const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+        let src_w: Vec<u16> = tmp.as_os_str().encode_wide().chain(Some(0)).collect();
+        let dst_w: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        let ok = unsafe {
+            MoveFileExW(
+                src_w.as_ptr(),
+                dst_w.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if ok == 0 {
+            let err = io::Error::last_os_error();
+            let _ = fs::remove_file(&tmp);
+            return Err(format!("Atomic write failed: {}", err));
+        }
+        return Ok(());
+    }
+    #[cfg(not(windows))]
+    {
+        fs::rename(&tmp, path).map_err(|e| e.to_string())
+    }
+}
+
 impl AppCore {
     pub fn load(events: EventTx) -> Self {
         let app_data_dir = resolve_data_dir();
@@ -519,44 +560,9 @@ impl AppCore {
     }
 
     pub fn save_config(&self, cfg: &AppConfig) -> Result<(), String> {
-        fs::create_dir_all(&self.app_data_dir).map_err(|e| e.to_string())?;
         let path = self.app_data_dir.join("config.json");
-        let tmp = path.with_extension("json.tmp");
         let json = serde_json::to_string_pretty(cfg).map_err(|e| e.to_string())?;
-        {
-            let mut f = File::create(&tmp).map_err(|e| e.to_string())?;
-            f.write_all(json.as_bytes()).map_err(|e| e.to_string())?;
-            f.sync_all().map_err(|e| e.to_string())?;
-        }
-        #[cfg(windows)]
-        {
-            use std::os::windows::ffi::OsStrExt;
-            #[link(name = "kernel32")]
-            extern "system" {
-                fn MoveFileExW(src: *const u16, dst: *const u16, flags: u32) -> i32;
-            }
-            const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
-            const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
-            let src_w: Vec<u16> = tmp.as_os_str().encode_wide().chain(Some(0)).collect();
-            let dst_w: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-            let ok = unsafe {
-                MoveFileExW(
-                    src_w.as_ptr(),
-                    dst_w.as_ptr(),
-                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-                )
-            };
-            if ok == 0 {
-                let err = io::Error::last_os_error();
-                let _ = fs::remove_file(&tmp);
-                return Err(format!("Atomic config save failed: {}", err));
-            }
-            return Ok(());
-        }
-        #[cfg(not(windows))]
-        {
-            fs::rename(&tmp, &path).map_err(|e| e.to_string())
-        }
+        write_file_atomic(&path, json.as_bytes())
     }
 }
 
@@ -652,5 +658,12 @@ mod tests {
             let err = run_command_with_timeout(&mut slow_cmd, Duration::from_millis(500), "sleep").unwrap_err();
             assert!(err.contains("timed out"), "unexpected err: {}", err);
         }
+
+        let target = dir.path().join("atomic.json");
+        write_file_atomic(&target, b"{\"v\":1}").unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), "{\"v\":1}");
+        write_file_atomic(&target, b"{\"v\":2}").unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), "{\"v\":2}");
+        assert!(!PathBuf::from(format!("{}.tmp", target.display())).exists());
     }
 }
