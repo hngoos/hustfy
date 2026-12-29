@@ -57,7 +57,8 @@ Type: filesandordirs; Name: "{app}\tools"
 Type: filesandordirs; Name: "{app}\data"
 Type: filesandordirs; Name: "{userappdata}\hustfy"
 Type: filesandordirs; Name: "{localappdata}\hustfy"
-Type: filesandordirs; Name: "{app}"
+Type: files; Name: "{app}\hustfy.exe.bak"
+Type: dirifempty; Name: "{app}"
 
 [Code]
 procedure SHChangeNotify(wEventId: Longint; uFlags: Cardinal; dwItem1, dwItem2: Longint);

@@ -120,10 +120,12 @@ fn icon_tooltip<'a>(
 #[derive(Debug, Clone)]
 pub enum Message {
     WindowOpened(window::Id),
+    WindowOpenedSize(Size),
     WindowRawHandle(u64),
     WindowResized(Size),
     WindowMaximizedChecked(bool, Size),
     FlushWindowSize(u64),
+    PortableUpdateFailure(Option<String>),
     WindowCloseRequested(window::Id),
     FinishExit,
     FileHovered,
@@ -162,7 +164,7 @@ pub enum Message {
     OpenPath(String),
 
     // Shared tool detection & local install
-    EnginesDetected(Result<Vec<EngineStatus>, String>),
+    EnginesDetected(Result<(Vec<EngineStatus>, Vec<ConverterJob>), String>),
     InstallEngine(String),
     ToolInstalled(Result<String, String>),
 
@@ -414,12 +416,24 @@ impl App {
             app.main_window = Some(id);
             tasks.push(open_task);
             if route == Route::Converter {
+                let core = Arc::clone(&app.core);
                 tasks.push(Task::perform(
-                    converter::detect_engines(),
+                    converter::detect_engines_and_sync(core),
                     Message::EnginesDetected,
                 ));
             }
         }
+        tasks.push(Task::perform(
+            async move {
+                tokio::task::spawn_blocking(|| {
+                    updater::take_recent_portable_update_failure(&std::env::temp_dir())
+                })
+                .await
+                .ok()
+                .flatten()
+            },
+            Message::PortableUpdateFailure,
+        ));
         let delay_secs = if start_hidden { 3 } else { 2 };
         tasks.push(Task::perform(
             async move {
@@ -442,6 +456,7 @@ impl App {
         let close_sub = window::close_requests().map(Message::WindowCloseRequested);
         let resize_sub = window::resize_events().map(|(_id, size)| Message::WindowResized(size));
         let win_events = window::events().filter_map(|(_id, event)| match event {
+            window::Event::Opened { size, .. } => Some(Message::WindowOpenedSize(size)),
             window::Event::FileHovered(_) => Some(Message::FileHovered),
             window::Event::FilesHoveredLeft => Some(Message::FileHoverLeft),
             window::Event::FileDropped(path) => Some(Message::FileDropped(path)),
@@ -543,11 +558,13 @@ impl App {
                 self.main_window = Some(id);
                 let mut tasks = vec![
                     window::raw_id::<Message>(id).map(Message::WindowRawHandle),
+                    window::size(id).map(Message::WindowOpenedSize),
                     window::gain_focus(id),
                 ];
                 if self.route == Route::Converter && self.engines.is_empty() {
+                    let core = Arc::clone(&self.core);
                     tasks.push(Task::perform(
-                        converter::detect_engines(),
+                        converter::detect_engines_and_sync(core),
                         Message::EnginesDetected,
                     ));
                 }
@@ -556,17 +573,31 @@ impl App {
                 }
                 Task::batch(tasks)
             }
+            Message::WindowOpenedSize(size) => {
+                if size.width >= 320.0 {
+                    self.viewport_width = size.width;
+                }
+                Task::none()
+            }
             Message::WindowRawHandle(raw) => {
                 tray::apply_window_taskbar_icon(raw);
                 Task::none()
             }
             Message::WindowResized(size) => {
-                if size.width >= 320.0 {
-                    self.viewport_width = size.width;
+                if size.width < 320.0 || size.height < 200.0 {
+                    // Ignore SIZE_MINIMIZED (0, 0) so minimizing never clears window_maximized.
+                    return Task::none();
                 }
+                self.viewport_width = size.width;
                 if let Some(id) = self.main_window {
                     return window::is_maximized(id)
                         .map(move |is_max| Message::WindowMaximizedChecked(is_max, size));
+                }
+                Task::none()
+            }
+            Message::PortableUpdateFailure(msg) => {
+                if let Some(err) = msg {
+                    self.update_error = Some(format!("Previous portable update failed: {}", err));
                 }
                 Task::none()
             }
@@ -638,9 +669,13 @@ impl App {
                     Message::ConverterFilesAdded,
                 );
                 if self.engines.is_empty() {
+                    let core = Arc::clone(&self.core);
                     Task::batch([
                         add_task,
-                        Task::perform(converter::detect_engines(), Message::EnginesDetected),
+                        Task::perform(
+                            converter::detect_engines_and_sync(core),
+                            Message::EnginesDetected,
+                        ),
                     ])
                 } else {
                     add_task
@@ -740,7 +775,11 @@ impl App {
                 self.route = route;
                 self.save_config();
                 if route == Route::Converter && self.engines.is_empty() {
-                    return Task::perform(converter::detect_engines(), Message::EnginesDetected);
+                    let core = Arc::clone(&self.core);
+                    return Task::perform(
+                        converter::detect_engines_and_sync(core),
+                        Message::EnginesDetected,
+                    );
                 }
                 Task::none()
             }
@@ -754,7 +793,10 @@ impl App {
                     self.update_confirm_active = false;
                     return Task::none();
                 }
-                if self.route == Route::Image && self.image_ws.has_active_tool() {
+                if self.route == Route::Image
+                    && self.image_ws.has_active_tool()
+                    && !self.image_ws.is_busy()
+                {
                     return self.image_ws.update(ImageMessage::BackToHub).map(Message::Image);
                 }
                 if self.route == Route::Downloads && self.dl_preview.is_some() {
@@ -966,21 +1008,12 @@ impl App {
 
             // Shared tools
             Message::EnginesDetected(res) => match res {
-                Ok(list) => {
+                Ok((list, synced_jobs)) => {
                     self.engines = list;
-                    let office = converter::detect_ms_office();
-                    let has_lo = hustfy_lib::state::find_binary("soffice").is_some();
-                    let has_ff = self
-                        .engines
-                        .iter()
-                        .any(|e| e.name == "FFmpeg" && e.ready);
-                    for job in &mut self.jobs {
-                        job.engine_ready = match job.engine.as_str() {
-                            "Rust Native" => true,
-                            "FFmpeg" => has_ff,
-                            "Office" => has_lo || converter::office_ready_for_ext(&office, &job.from_ext),
-                            _ => false,
-                        };
+                    for sj in synced_jobs {
+                        if let Some(local) = self.jobs.iter_mut().find(|j| j.id == sj.id) {
+                            local.engine_ready = sj.engine_ready;
+                        }
                     }
                     Task::none()
                 }
@@ -993,13 +1026,18 @@ impl App {
                 if self.installing_tool.is_some() {
                     return Task::none();
                 }
-                self.installing_tool = Some(name.clone());
+                let canonical = if name == "Office" {
+                    "LibreOffice".to_string()
+                } else {
+                    name
+                };
+                self.installing_tool = Some(canonical.clone());
                 self.tool_install_progress = 0.0;
-                self.tool_install_stage = format!("Preparing {}...", name);
+                self.tool_install_stage = format!("Preparing {}...", canonical);
                 self.conv_error = None;
                 let core = Arc::clone(&self.core);
                 Task::perform(
-                    converter::install_tool_local(core, name),
+                    converter::install_tool_local(core, canonical),
                     Message::ToolInstalled,
                 )
             }
@@ -1010,7 +1048,11 @@ impl App {
                 if let Err(e) = res {
                     self.conv_error = Some(e);
                 }
-                Task::perform(converter::detect_engines(), Message::EnginesDetected)
+                let core = Arc::clone(&self.core);
+                Task::perform(
+                    converter::detect_engines_and_sync(core),
+                    Message::EnginesDetected,
+                )
             }
 
             // Converter

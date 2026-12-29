@@ -490,10 +490,20 @@ pub fn wcag_contrast(a: [u8; 3], b: [u8; 3]) -> f32 {
 }
 
 pub fn sample_color_at(img: &DynamicImage, norm_x: f32, norm_y: f32) -> SampledColor {
-    let rgba = img.to_rgba8();
-    let x = ((norm_x.clamp(0.0, 0.9999)) * rgba.width() as f32) as u32;
-    let y = ((norm_y.clamp(0.0, 0.9999)) * rgba.height() as f32) as u32;
-    let px = rgba.get_pixel(x.min(rgba.width().saturating_sub(1)), y.min(rgba.height().saturating_sub(1)));
+    use image::GenericImageView;
+    let (w, h) = img.dimensions();
+    if w == 0 || h == 0 {
+        return SampledColor {
+            rgb: [0, 0, 0],
+            hex: "#000000".into(),
+            hsl: (0, 0, 0),
+            contrast_white: 21.0,
+            contrast_black: 1.0,
+        };
+    }
+    let x = ((norm_x.clamp(0.0, 0.9999)) * w as f32) as u32;
+    let y = ((norm_y.clamp(0.0, 0.9999)) * h as f32) as u32;
+    let px = img.get_pixel(x.min(w.saturating_sub(1)), y.min(h.saturating_sub(1)));
     let rgb = [px[0], px[1], px[2]];
     SampledColor {
         rgb,
@@ -507,8 +517,10 @@ pub fn sample_color_at(img: &DynamicImage, norm_x: f32, norm_y: f32) -> SampledC
 pub fn extract_dominant_palette(img: &DynamicImage, count: usize) -> Vec<[u8; 3]> {
     let thumb = img.resize(128, 128, FilterType::Triangle).to_rgba8();
     let n = count.clamp(2, 12);
-    let px_count = ((thumb.width() as usize) * (thumb.height() as usize)) as i32;
-    let nq = NeuQuant::new(10.min(px_count).max(1), n, thumb.as_raw());
+    let px_count = (thumb.width() as usize) * (thumb.height() as usize);
+    // NeuQuant samplefac is a stride divisor; use 1 on small images so every pixel is sampled.
+    let sample_fac = (px_count / 256).clamp(1, 10) as i32;
+    let nq = NeuQuant::new(sample_fac, n, thumb.as_raw());
     let map = nq.color_map_rgba();
     let mut out = Vec::new();
     for c in map.as_chunks::<4>().0 {
@@ -619,6 +631,8 @@ impl Drop for BrowserGuard {
             let _ = self.child.kill();
             let _ = self.child.wait();
         }
+        // Drop Job Object before profile cleanup so child renderer/GPU processes release locks.
+        self._job.take();
         for _ in 0..4 {
             if fs::remove_dir_all(&self.profile).is_ok() || !self.profile.exists() {
                 break;
@@ -1080,59 +1094,61 @@ pub fn capture_url_to_image(
     cdp.wait_for_load(load_deadline);
     std::thread::sleep(Duration::from_millis(350));
 
-    let capture_res: Result<(), String> = if ext == "pdf" {
-        let res = cdp.call(
-            "Page.printToPDF",
-            json!({ "printBackground": true, "preferCSSPageSize": true }),
-            deadline,
-        )?;
-        let data_b64 = res
-            .get("data")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| "Browser did not return PDF data".to_string())?;
-        let pdf_bytes = B64_STD
-            .decode(data_b64.as_bytes())
-            .map_err(|e| format!("Failed to decode PDF bytes: {}", e))?;
-        fs::write(&out_path, &pdf_bytes).map_err(|e| e.to_string())
-    } else {
-        let shot_params = if full_page {
-            let metrics = cdp.call("Page.getLayoutMetrics", json!({}), deadline)?;
-            let height_val = metrics
-                .pointer("/cssContentSize/height")
-                .or_else(|| metrics.pointer("/contentSize/height"))
-                .and_then(|v| v.as_f64())
-                .unwrap_or(h as f64);
-            let full_h = (height_val.ceil() as u32).clamp(h, 16384);
-            json!({
-                "format": "png",
-                "captureBeyondViewport": true,
-                "clip": {
-                    "x": 0,
-                    "y": 0,
-                    "width": w,
-                    "height": full_h,
-                    "scale": 1
-                }
-            })
+    let capture_res: Result<(), String> = (|| {
+        if ext == "pdf" {
+            let res = cdp.call(
+                "Page.printToPDF",
+                json!({ "printBackground": true, "preferCSSPageSize": true }),
+                deadline,
+            )?;
+            let data_b64 = res
+                .get("data")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "Browser did not return PDF data".to_string())?;
+            let pdf_bytes = B64_STD
+                .decode(data_b64.as_bytes())
+                .map_err(|e| format!("Failed to decode PDF bytes: {}", e))?;
+            fs::write(&out_path, &pdf_bytes).map_err(|e| e.to_string())
         } else {
-            json!({ "format": "png" })
-        };
-        let res = cdp.call("Page.captureScreenshot", shot_params, deadline)?;
-        let data_b64 = res
-            .get("data")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| "Browser did not return screenshot data".to_string())?;
-        let png_bytes = B64_STD
-            .decode(data_b64.as_bytes())
-            .map_err(|e| format!("Failed to decode screenshot bytes: {}", e))?;
-        if ext == "png" {
-            fs::write(&out_path, &png_bytes).map_err(|e| e.to_string())
-        } else {
-            let img = image::load_from_memory(&png_bytes)
-                .map_err(|e| format!("Failed to decode screenshot image: {}", e))?;
-            save_image_hq(&img, &out_path, &ext, 95)
+            let shot_params = if full_page {
+                let metrics = cdp.call("Page.getLayoutMetrics", json!({}), deadline)?;
+                let height_val = metrics
+                    .pointer("/cssContentSize/height")
+                    .or_else(|| metrics.pointer("/contentSize/height"))
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(h as f64);
+                let full_h = (height_val.ceil() as u32).clamp(h, 16384);
+                json!({
+                    "format": "png",
+                    "captureBeyondViewport": true,
+                    "clip": {
+                        "x": 0,
+                        "y": 0,
+                        "width": w,
+                        "height": full_h,
+                        "scale": 1
+                    }
+                })
+            } else {
+                json!({ "format": "png" })
+            };
+            let res = cdp.call("Page.captureScreenshot", shot_params, deadline)?;
+            let data_b64 = res
+                .get("data")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "Browser did not return screenshot data".to_string())?;
+            let png_bytes = B64_STD
+                .decode(data_b64.as_bytes())
+                .map_err(|e| format!("Failed to decode screenshot bytes: {}", e))?;
+            if ext == "png" {
+                fs::write(&out_path, &png_bytes).map_err(|e| e.to_string())
+            } else {
+                let img = image::load_from_memory(&png_bytes)
+                    .map_err(|e| format!("Failed to decode screenshot image: {}", e))?;
+                save_image_hq(&img, &out_path, &ext, 95)
+            }
         }
-    };
+    })();
 
     let _ = cdp.call(
         "Browser.close",

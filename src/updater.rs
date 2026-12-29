@@ -580,15 +580,17 @@ if (Test-Path -LiteralPath $exeDst) {
 foreach ($item in (Get-ChildItem -LiteralPath $src -File -ErrorAction SilentlyContinue)) {
     $df = Join-Path $dst $item.Name
     $ok = $false
+    $lastErr = ''
     for ($try = 0; $try -lt 10; $try++) {
         try { Copy-Item -LiteralPath $item.FullName -Destination $df -Force -ErrorAction Stop; $ok = $true; break }
-        catch { Start-Sleep -Milliseconds 500 }
+        catch { $lastErr = "$_"; Start-Sleep -Milliseconds 500 }
     }
     if (-not $ok) {
         $failed = $true
-        $errs += "copy $($item.Name) failed"
+        $errs += "copy $($item.Name) failed: $lastErr"
         if ($item.Name -ieq 'hustfy.exe' -and $backedUp -and (Test-Path -LiteralPath $exeBak)) {
-            Copy-Item -LiteralPath $exeBak -Destination $exeDst -Force -ErrorAction SilentlyContinue
+            try { Copy-Item -LiteralPath $exeBak -Destination $exeDst -Force -ErrorAction Stop }
+            catch { $errs += "rollback hustfy.exe failed: $_" }
         }
     }
 }
@@ -597,6 +599,7 @@ $dstTools = Join-Path $dst 'tools'
 if (Test-Path -LiteralPath $srcTools) {
     New-Item -ItemType Directory -Path $dstTools -Force | Out-Null
     $ok = $false
+    $lastErr = ''
     for ($try = 0; $try -lt 10; $try++) {
         try {
             Get-ChildItem -LiteralPath $srcTools -Force -ErrorAction Stop | ForEach-Object {
@@ -604,11 +607,11 @@ if (Test-Path -LiteralPath $srcTools) {
             }
             $ok = $true
             break
-        } catch { Start-Sleep -Milliseconds 500 }
+        } catch { $lastErr = "$_"; Start-Sleep -Milliseconds 500 }
     }
-    if (-not $ok) { $failed = $true; $errs += 'copy tools failed' }
+    if (-not $ok) { $failed = $true; $errs += "copy tools failed: $lastErr" }
 }
-if (-not $failed -and $backedUp -and (Test-Path -LiteralPath $exeBak)) {
+if ($backedUp -and (Test-Path -LiteralPath $exeBak) -and (Test-Path -LiteralPath $exeDst)) {
     Remove-Item -LiteralPath $exeBak -Force -ErrorAction SilentlyContinue
 }
 if ($failed -and $env:HUSTFY_TMP_ROOT) {
@@ -726,6 +729,7 @@ pub async fn check_and_update_ytdlp_cached(
     let _ = fs::create_dir_all(&ytdlp_dir);
     let ytdlp_path = ytdlp_dir.join("yt-dlp.exe");
 
+    let ver_job = crate::state::ScopedJob::new();
     let mut ver_cmd = tokio::process::Command::new(&current_ytdlp);
     #[cfg(windows)]
     ver_cmd.creation_flags(0x0800_0000);
@@ -735,10 +739,15 @@ pub async fn check_and_update_ytdlp_cached(
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null());
-    let ver_out = tokio::time::timeout(Duration::from_secs(5), ver_cmd.output())
+    let ver_child = ver_cmd
+        .spawn()
+        .map_err(|e| format!("Failed to run yt-dlp: {}", e))?;
+    crate::state::attach_tokio_child_jobs(&ver_child, ver_job.as_ref());
+    let ver_out = tokio::time::timeout(Duration::from_secs(15), ver_child.wait_with_output())
         .await
         .map_err(|_| "Timed out reading yt-dlp version".to_string())?
         .map_err(|e| format!("Failed to run yt-dlp: {}", e))?;
+    drop(ver_job);
     if !ver_out.status.success() {
         return Ok(YtDlpUpdateResult {
             updated_tag: None,
@@ -947,7 +956,7 @@ pub fn cleanup_stale_temp_dir(temp_root: &Path, now: std::time::SystemTime) {
         }
         let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
         let remove = if name.starts_with("hustfy-update-") {
-            if p.join("FAILED.log").is_file() {
+            if p.join("FAILED.log").is_file() || p.join("FAILED.shown.log").is_file() {
                 fs::symlink_metadata(&p)
                     .ok()
                     .and_then(|m| m.modified().ok())
@@ -966,6 +975,7 @@ pub fn cleanup_stale_temp_dir(temp_root: &Path, now: std::time::SystemTime) {
             || name.starts_with("hustfy-img-")
             || name.starts_with("hustfy-webp-")
             || name.starts_with("hustfy-heic-")
+            || name.starts_with("hustfy-svg-")
         {
             fs::symlink_metadata(&p)
                 .ok()
@@ -986,11 +996,59 @@ pub fn cleanup_stale_temp_dir(temp_root: &Path, now: std::time::SystemTime) {
     }
 }
 
+/// Reads and marks-shown the newest unread portable-update `FAILED.log` under `temp_root`.
+pub fn take_recent_portable_update_failure(temp_root: &Path) -> Option<String> {
+    let entries = fs::read_dir(temp_root).ok()?;
+    let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if fs::symlink_metadata(&p)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(true)
+        {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        if !name.starts_with("hustfy-update-") {
+            continue;
+        }
+        let log = p.join("FAILED.log");
+        if !log.is_file() {
+            continue;
+        }
+        let mtime = fs::metadata(&log)
+            .and_then(|m| m.modified())
+            .unwrap_or(std::time::UNIX_EPOCH);
+        if best.as_ref().map(|(t, _)| mtime > *t).unwrap_or(true) {
+            best = Some((mtime, log));
+        }
+    }
+    let (_, log_path) = best?;
+    let raw = fs::read_to_string(&log_path).ok()?;
+    let shown = log_path.with_file_name("FAILED.shown.log");
+    let _ = fs::remove_file(&shown);
+    let _ = fs::rename(&log_path, &shown);
+    let summary: String = raw
+        .trim_start_matches('\u{feff}')
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join(" | ");
+    (!summary.is_empty()).then_some(summary)
+}
+
 pub fn spawn_startup_temp_cleanup() {
     std::thread::spawn(|| {
         // Let any self-updating installer process exit before deleting its temp dir.
         std::thread::sleep(Duration::from_secs(4));
         cleanup_stale_temp_dir(&std::env::temp_dir(), std::time::SystemTime::now());
+        if let Some(dir) = crate::state::exe_dir() {
+            let bak = dir.join("hustfy.exe.bak");
+            if bak.is_file() && dir.join("hustfy.exe").is_file() {
+                let _ = fs::remove_file(&bak);
+            }
+        }
     });
 }
 
@@ -1169,5 +1227,31 @@ mod tests {
         assert!(!upd_clean.exists(), "clean update dir should be removed immediately");
         cleanup_stale_temp_dir(dir.path(), future);
         assert!(!upd_failed.exists(), "FAILED.log dir should be removed after 12h");
+
+        // hustfy-svg-* temp dirs are cleaned after 12h.
+        let svg_tmp = dir.path().join("hustfy-svg-test1");
+        fs::create_dir_all(&svg_tmp).unwrap();
+        cleanup_stale_temp_dir(dir.path(), future);
+        assert!(!svg_tmp.exists(), "hustfy-svg-* dir should be removed after 12h");
+    }
+
+    #[test]
+    fn reads_portable_update_failure_once() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(take_recent_portable_update_failure(dir.path()).is_none());
+        let upd = dir.path().join("hustfy-update-v1.3.1");
+        fs::create_dir_all(&upd).unwrap();
+        fs::write(upd.join("FAILED.log"), "\u{feff}copy hustfy.exe failed: locked\n").unwrap();
+        assert_eq!(
+            take_recent_portable_update_failure(dir.path()).as_deref(),
+            Some("copy hustfy.exe failed: locked")
+        );
+        assert!(take_recent_portable_update_failure(dir.path()).is_none());
+        assert!(upd.join("FAILED.shown.log").is_file());
+        cleanup_stale_temp_dir(dir.path(), std::time::SystemTime::now());
+        assert!(upd.exists(), "FAILED.shown.log dir should be retained under 12h");
+        let future = std::time::SystemTime::now() + Duration::from_secs(13 * 3600);
+        cleanup_stale_temp_dir(dir.path(), future);
+        assert!(!upd.exists(), "FAILED.shown.log dir should be removed after 12h");
     }
 }

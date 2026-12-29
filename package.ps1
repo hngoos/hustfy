@@ -1,7 +1,8 @@
 param(
     [string]$OutDir = (Join-Path $PSScriptRoot 'dist'),
     [switch]$SkipBuild,
-    [switch]$SkipDownloads
+    [switch]$SkipDownloads,
+    [switch]$RefreshTools
 )
 
 $ErrorActionPreference = 'Stop'
@@ -68,25 +69,62 @@ foreach ($doc in @('LICENSE', 'THIRD_PARTY_LICENSES.md')) {
 if (-not $SkipDownloads) {
     New-Item -ItemType Directory -Path $cacheDir -Force | Out-Null
 
+    function Get-Utf8ResponseText {
+        param([Parameter(Mandatory = $true)]$Response)
+        if ($Response.Content -is [byte[]]) {
+            return [System.Text.Encoding]::UTF8.GetString($Response.Content)
+        }
+        return [string]$Response.Content
+    }
+
+    function Test-Sha256File {
+        param(
+            [Parameter(Mandatory = $true)][string]$FilePath,
+            [Parameter(Mandatory = $true)][string]$ExpectedHex,
+            [Parameter(Mandatory = $true)][string]$Label
+        )
+        $expected = $ExpectedHex.ToLowerInvariant()
+        $actual = (Get-FileHash -LiteralPath $FilePath -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($actual -ne $expected) {
+            Remove-Item -LiteralPath $FilePath -Force -ErrorAction SilentlyContinue
+            throw "$Label SHA-256 mismatch (expected $expected, got $actual)"
+        }
+        Write-Host "Verified $Label SHA-256"
+    }
+
     $cachedYtdlp = Join-Path $cacheDir 'yt-dlp.exe'
-    if (-not (Test-Path $cachedYtdlp) -or (Get-Item $cachedYtdlp).Length -lt 1000000) {
+    if ($RefreshTools -or -not (Test-Path $cachedYtdlp) -or (Get-Item $cachedYtdlp).Length -lt 1000000) {
         Write-Host 'Downloading yt-dlp.exe...'
-        Invoke-WebRequest -Uri 'https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe' `
-            -OutFile $cachedYtdlp -UseBasicParsing
+        $ytTmp = "$cachedYtdlp.tmp"
         try {
-            $sumsTxt = (Invoke-WebRequest -Uri 'https://github.com/yt-dlp/yt-dlp/releases/latest/download/SHA2-256SUMS' -UseBasicParsing).Content
-            if ($sumsTxt -match '(?im)^([0-9a-f]{64})\s+\*?yt-dlp\.exe\s*$') {
-                $expected = $Matches[1].ToLowerInvariant()
-                $actual = (Get-FileHash -LiteralPath $cachedYtdlp -Algorithm SHA256).Hash.ToLowerInvariant()
-                if ($actual -ne $expected) {
-                    Remove-Item -LiteralPath $cachedYtdlp -Force -ErrorAction SilentlyContinue
-                    throw "yt-dlp.exe SHA-256 mismatch (expected $expected, got $actual)"
-                }
-                Write-Host 'Verified yt-dlp.exe SHA-256'
+            $rel = Invoke-RestMethod -Uri 'https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest' `
+                -Headers @{ 'User-Agent' = 'Hustfy-Packager'; 'Accept' = 'application/vnd.github+json' }
+            $asset = $rel.assets | Where-Object { $_.name -eq 'yt-dlp.exe' } | Select-Object -First 1
+            if (-not $asset -or -not $asset.browser_download_url) {
+                throw 'yt-dlp.exe asset missing from latest GitHub release'
             }
+            $expected = $null
+            if ($asset.digest -match '^sha256:([0-9a-fA-F]{64})$') {
+                $expected = $Matches[1]
+            } else {
+                $sumsAsset = $rel.assets | Where-Object { $_.name -eq 'SHA2-256SUMS' } | Select-Object -First 1
+                if (-not $sumsAsset -or -not $sumsAsset.browser_download_url) {
+                    throw 'yt-dlp SHA2-256SUMS asset missing from latest GitHub release'
+                }
+                $sumsResp = Invoke-WebRequest -Uri $sumsAsset.browser_download_url -UseBasicParsing
+                $sumsTxt = Get-Utf8ResponseText -Response $sumsResp
+                if ($sumsTxt -match '(?im)^([0-9a-f]{64})\s+\*?yt-dlp\.exe\s*$') {
+                    $expected = $Matches[1]
+                } else {
+                    throw 'yt-dlp.exe entry missing from SHA2-256SUMS'
+                }
+            }
+            Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $ytTmp -UseBasicParsing
+            Test-Sha256File -FilePath $ytTmp -ExpectedHex $expected -Label 'yt-dlp.exe'
+            Move-Item -LiteralPath $ytTmp -Destination $cachedYtdlp -Force
         } catch {
-            Write-Warning "yt-dlp checksum check failed: $_"
-            if (-not (Test-Path -LiteralPath $cachedYtdlp)) { throw }
+            Remove-Item -LiteralPath $ytTmp -Force -ErrorAction SilentlyContinue
+            throw "Failed to fetch/verify yt-dlp.exe: $_"
         }
     } else {
         Write-Host 'Using cached yt-dlp.exe'
@@ -97,26 +135,24 @@ if (-not $SkipDownloads) {
 
     $cachedFfmpeg = Join-Path $cacheDir 'ffmpeg.exe'
     $cachedFfprobe = Join-Path $cacheDir 'ffprobe.exe'
-    if (-not (Test-Path $cachedFfmpeg) -or (Get-Item $cachedFfmpeg).Length -lt 10000000 -or
+    if ($RefreshTools -or -not (Test-Path $cachedFfmpeg) -or (Get-Item $cachedFfmpeg).Length -lt 10000000 -or
         -not (Test-Path $cachedFfprobe) -or (Get-Item $cachedFfprobe).Length -lt 10000000) {
         $zipPath = Join-Path $cacheDir 'ffmpeg-essentials.zip'
         Write-Host 'Downloading FFmpeg Essentials archive (ffmpeg + ffprobe)...'
-        Invoke-WebRequest -Uri 'https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip' `
-            -OutFile $zipPath -UseBasicParsing
         try {
-            $ffSha = (Invoke-WebRequest -Uri 'https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip.sha256' -UseBasicParsing).Content.Trim()
-            if ($ffSha -match '^([0-9a-fA-F]{64})') {
-                $expected = $Matches[1].ToLowerInvariant()
-                $actual = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
-                if ($actual -ne $expected) {
-                    Remove-Item -LiteralPath $zipPath -Force -ErrorAction SilentlyContinue
-                    throw "FFmpeg archive SHA-256 mismatch (expected $expected, got $actual)"
-                }
-                Write-Host 'Verified FFmpeg archive SHA-256'
+            $ffShaResp = Invoke-WebRequest -Uri 'https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip.sha256' -UseBasicParsing
+            $ffShaTxt = (Get-Utf8ResponseText -Response $ffShaResp).Trim()
+            if ($ffShaTxt -match '^([0-9a-fA-F]{64})') {
+                $expected = $Matches[1]
+            } else {
+                throw "Invalid FFmpeg checksum payload: '$ffShaTxt'"
             }
+            Invoke-WebRequest -Uri 'https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip' `
+                -OutFile $zipPath -UseBasicParsing
+            Test-Sha256File -FilePath $zipPath -ExpectedHex $expected -Label 'FFmpeg archive'
         } catch {
-            Write-Warning "FFmpeg checksum check failed: $_"
-            if (-not (Test-Path -LiteralPath $zipPath)) { throw }
+            Remove-Item -LiteralPath $zipPath -Force -ErrorAction SilentlyContinue
+            throw "Failed to fetch/verify FFmpeg archive: $_"
         }
 
         Add-Type -AssemblyName System.IO.Compression.FileSystem
@@ -152,27 +188,27 @@ if (-not $SkipDownloads) {
     Copy-Item -Path $cachedFfprobe -Destination (Join-Path $ffmpegDir 'ffprobe.exe') -Force
 
     $cachedPdfium = Join-Path $cacheDir 'pdfium.dll'
-    if (-not (Test-Path $cachedPdfium) -or (Get-Item $cachedPdfium).Length -lt 1000000) {
+    if ($RefreshTools -or -not (Test-Path $cachedPdfium) -or (Get-Item $cachedPdfium).Length -lt 1000000) {
         $tgzPath = Join-Path $cacheDir 'pdfium-win-x64.tgz'
         $extractDir = Join-Path $cacheDir 'pdfium-extract'
         Write-Host 'Downloading PDFium win-x64 binary...'
-        Invoke-WebRequest -Uri 'https://github.com/bblanchon/pdfium-binaries/releases/latest/download/pdfium-win-x64.tgz' `
-            -OutFile $tgzPath -UseBasicParsing
         try {
-            $rel = Invoke-RestMethod -Uri 'https://api.github.com/repos/bblanchon/pdfium-binaries/releases/latest' -Headers @{ 'User-Agent' = 'Hustfy-Packager' }
+            $rel = Invoke-RestMethod -Uri 'https://api.github.com/repos/bblanchon/pdfium-binaries/releases/latest' `
+                -Headers @{ 'User-Agent' = 'Hustfy-Packager'; 'Accept' = 'application/vnd.github+json' }
             $asset = $rel.assets | Where-Object { $_.name -eq 'pdfium-win-x64.tgz' } | Select-Object -First 1
-            if ($asset -and $asset.digest -match '^sha256:([0-9a-fA-F]{64})$') {
-                $expected = $Matches[1].ToLowerInvariant()
-                $actual = (Get-FileHash -LiteralPath $tgzPath -Algorithm SHA256).Hash.ToLowerInvariant()
-                if ($actual -ne $expected) {
-                    Remove-Item -LiteralPath $tgzPath -Force -ErrorAction SilentlyContinue
-                    throw "PDFium archive SHA-256 mismatch (expected $expected, got $actual)"
-                }
-                Write-Host 'Verified PDFium archive SHA-256'
+            if (-not $asset -or -not $asset.browser_download_url) {
+                throw 'pdfium-win-x64.tgz asset missing from latest GitHub release'
             }
+            if ($asset.digest -match '^sha256:([0-9a-fA-F]{64})$') {
+                $expected = $Matches[1]
+            } else {
+                throw 'PDFium release asset missing sha256 digest'
+            }
+            Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $tgzPath -UseBasicParsing
+            Test-Sha256File -FilePath $tgzPath -ExpectedHex $expected -Label 'PDFium archive'
         } catch {
-            Write-Warning "PDFium checksum check skipped/failed: $_"
-            if (-not (Test-Path -LiteralPath $tgzPath)) { throw }
+            Remove-Item -LiteralPath $tgzPath -Force -ErrorAction SilentlyContinue
+            throw "Failed to fetch/verify PDFium archive: $_"
         }
         if (Test-Path $extractDir) { Remove-Item -Path $extractDir -Recurse -Force }
         New-Item -ItemType Directory -Path $extractDir -Force | Out-Null

@@ -338,12 +338,20 @@ pub async fn install_ai_rembg(core: Arc<AppCore>) -> Result<String, String> {
                     out.flush().map_err(|e| e.to_string())?;
                 }
                 if let Some(si) = idx_shared {
-                    let mut sentry = archive.by_index(si).map_err(|e| e.to_string())?;
-                    let mut sout = File::create(&shared_tmp).map_err(|e| e.to_string())?;
-                    crate::state::copy_bounded(&mut sentry, &mut sout, &mut remaining, "512 MB")?;
-                    sout.flush().map_err(|e| e.to_string())?;
-                    fs::rename(&shared_tmp, ai_dir_c.join("onnxruntime_providers_shared.dll"))
-                        .map_err(|e| e.to_string())?;
+                    {
+                        let mut sentry = archive.by_index(si).map_err(|e| e.to_string())?;
+                        let mut sout = File::create(&shared_tmp).map_err(|e| e.to_string())?;
+                        crate::state::copy_bounded(&mut sentry, &mut sout, &mut remaining, "512 MB")?;
+                        sout.flush().map_err(|e| e.to_string())?;
+                    }
+                    let shared_dst = ai_dir_c.join("onnxruntime_providers_shared.dll");
+                    if shared_dst.exists() {
+                        let _ = fs::remove_file(&shared_dst);
+                    }
+                    fs::rename(&shared_tmp, &shared_dst).map_err(|e| e.to_string())?;
+                }
+                if dll_c.exists() {
+                    let _ = fs::remove_file(&dll_c);
                 }
                 fs::rename(&dll_tmp, &dll_c).map_err(|e| e.to_string())?;
                 Ok(())

@@ -1140,7 +1140,7 @@ pub fn apply_pixel_art_img(img: &DynamicImage, block_size: u32, palette_colors: 
                 }
             }
         } else {
-            let sample_fac = 10.min(opaque_count as i32).max(1);
+            let sample_fac = (opaque_count / 256).clamp(1, 10) as i32;
             let nq = NeuQuant::new(sample_fac, colors, &opaque_samples);
             for px in small.pixels_mut() {
                 if px[3] < 128 {

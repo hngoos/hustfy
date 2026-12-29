@@ -108,7 +108,9 @@ fn normalize_box(a: [f32; 2], b: [f32; 2], aspect: Option<f32>, img_w: u32, img_
 
     let iw = img_w.max(1) as f32;
     let ih = img_h.max(1) as f32;
-    let mut w = safe_clamp((b[0] - a[0]).abs(), min_s.min(avail_w), avail_w);
+    let dx = (b[0] - a[0]).abs();
+    let dy_as_w = ((b[1] - a[1]).abs() * ih * target_ratio) / iw;
+    let mut w = safe_clamp(dx.max(dy_as_w), min_s.min(avail_w), avail_w);
     let mut h = (w * iw) / (target_ratio * ih);
     if h > avail_h {
         h = avail_h;
@@ -495,7 +497,8 @@ impl canvas::Program<CanvasEvent> for OverlayProgram {
                     state.drag_curr = Some(n);
                     if let (Some(h), Some(s)) = (state.crop_handle, state.drag_start) {
                         if h == CropHandle::NewBox
-                            && ((n[0] - s[0]).abs() < 0.015 || (n[1] - s[1]).abs() < 0.015)
+                            && (n[0] - s[0]).abs() < 0.015
+                            && (n[1] - s[1]).abs() < 0.015
                         {
                             return Some(canvas::Action::capture());
                         }
@@ -512,7 +515,8 @@ impl canvas::Program<CanvasEvent> for OverlayProgram {
                         .zip(state.drag_curr)
                         .and_then(|((h, s), c)| {
                             if h == CropHandle::NewBox
-                                && ((c[0] - s[0]).abs() < 0.015 || (c[1] - s[1]).abs() < 0.015)
+                                && (c[0] - s[0]).abs() < 0.015
+                                && (c[1] - s[1]).abs() < 0.015
                             {
                                 return None;
                             }
@@ -555,7 +559,7 @@ impl canvas::Program<CanvasEvent> for OverlayProgram {
                 Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) if state.dragging => {
                     state.dragging = false;
                     let out = state.drag_start.zip(state.drag_curr).and_then(|(s, c)| {
-                        if (c[0] - s[0]).abs() < 0.015 || (c[1] - s[1]).abs() < 0.015 {
+                        if (c[0] - s[0]).abs() < 0.015 && (c[1] - s[1]).abs() < 0.015 {
                             return None;
                         }
                         let b = normalize_box(s, c, None, self.img_w, self.img_h);
@@ -888,7 +892,13 @@ pub fn interactive_canvas<'a>(
 
 #[cfg(test)]
 mod tests {
-    use super::snap_crop_to_aspect;
+    use super::{normalize_box, snap_crop_to_aspect};
+
+    #[test]
+    fn normalizes_aspect_locked_vertical_drag() {
+        let r = normalize_box([0.1, 0.1], [0.1, 0.6], Some(1.0), 1000, 1000);
+        assert!(r[2] >= 0.49 && r[3] >= 0.49, "got {:?}", r);
+    }
 
     #[test]
     fn snaps_crop_rect_to_aspect_within_bounds() {

@@ -37,7 +37,8 @@ fn encode_quantized_png(img: &DynamicImage, colors: usize) -> Result<Vec<u8>, St
     let rgba = img.to_rgba8();
     let (w, h) = rgba.dimensions();
     let mut raw = rgba.into_raw();
-    let sample_fac = 10.min(((w as usize) * (h as usize)) as i32).max(1);
+    let px_count = (w as usize).saturating_mul(h as usize);
+    let sample_fac = (px_count / 256).clamp(1, 10) as i32;
     let nq = NeuQuant::new(sample_fac, colors.clamp(16, 256), &raw);
     let palette = nq.color_map_rgba();
     let mut indices = Vec::with_capacity((w as usize) * (h as usize));
@@ -421,8 +422,9 @@ pub fn compress_gif(
                 let indices = vec![0u8; (out_w as usize) * (out_h as usize)];
                 gif::Frame::from_palette_pixels(out_w, out_h, indices, vec![0, 0, 0], Some(0))
             } else {
-                let opaque_count = (opaque_rgba.len() / 4) as i32;
-                let nq = NeuQuant::new(speed.min(opaque_count).max(1), max_opaque, &opaque_rgba);
+                let opaque_count = opaque_rgba.len() / 4;
+                let sample_fac = (opaque_count / 256).clamp(1, speed.max(1) as usize) as i32;
+                let nq = NeuQuant::new(sample_fac, max_opaque, &opaque_rgba);
                 let pal_rgba = nq.color_map_rgba();
                 let mut pal_rgb = Vec::with_capacity(pal_rgba.len() / 4 * 3 + 3);
                 for c in pal_rgba.as_chunks::<4>().0 {

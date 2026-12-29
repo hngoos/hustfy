@@ -576,21 +576,25 @@ pub fn extract_images_from_pdf(input: &Path, out_dir: &Path) -> Result<PathBuf, 
         if !is_image {
             continue;
         }
-        let width = stream
+        let width_i = stream
             .dict
             .get(b"Width")
             .ok()
+            .and_then(|o| resolve_obj(&doc, o))
             .and_then(|o| o.as_i64().ok())
-            .unwrap_or(0) as u32;
-        let height = stream
+            .unwrap_or(0);
+        let height_i = stream
             .dict
             .get(b"Height")
             .ok()
+            .and_then(|o| resolve_obj(&doc, o))
             .and_then(|o| o.as_i64().ok())
-            .unwrap_or(0) as u32;
-        if width == 0 || height == 0 {
+            .unwrap_or(0);
+        if width_i <= 0 || height_i <= 0 || width_i > 32_768 || height_i > 32_768 {
             continue;
         }
+        let Ok(width) = u32::try_from(width_i) else { continue };
+        let Ok(height) = u32::try_from(height_i) else { continue };
 
         let filter_names: Vec<&[u8]> = stream
             .dict
@@ -706,6 +710,7 @@ pub fn extract_images_from_pdf(input: &Path, out_dir: &Path) -> Result<PathBuf, 
             .dict
             .get(b"BitsPerComponent")
             .ok()
+            .and_then(|o| resolve_obj(&doc, o))
             .and_then(|o| o.as_i64().ok())
             .unwrap_or(8);
         if bpc != 8 {
@@ -714,38 +719,99 @@ pub fn extract_images_from_pdf(input: &Path, out_dir: &Path) -> Result<PathBuf, 
 
         let decode_pdf_stream = |st: &lopdf::Stream, w_px: u32, ch_count: usize| -> Result<Vec<u8>, ()> {
             let mut st_owned = st.clone();
-            if let Ok(dp_ref) = st.dict.get(b"DecodeParms") {
-                if let Some(resolved_dp) = resolve_obj(&doc, dp_ref) {
-                    let dp_dict = match resolved_dp {
-                        Object::Dictionary(d) => Some(d.clone()),
-                        Object::Array(a) => a
-                            .iter()
-                            .find_map(|item| resolve_obj(&doc, item).and_then(|o| o.as_dict().ok()).cloned()),
-                        _ => None,
-                    };
-                    if let Some(d) = dp_dict {
-                        let pred = d.get(b"Predictor").ok().and_then(|o| o.as_i64().ok()).unwrap_or(1);
-                        if pred == 2 {
-                            use std::io::Read;
-                            let mut z = flate2::read::ZlibDecoder::new(st.content.as_slice());
-                            let mut raw = Vec::new();
-                            if z.read_to_end(&mut raw).is_ok() {
-                                let stride = (w_px as usize) * ch_count;
-                                if stride > 0 {
-                                    for row in raw.chunks_mut(stride) {
-                                        for x in ch_count..row.len() {
-                                            row[x] = row[x].wrapping_add(row[x - ch_count]);
-                                        }
-                                    }
-                                }
-                                return Ok(raw);
-                            }
+            if let Ok(f_obj) = st.dict.get(b"Filter") {
+                if let Some(resolved_f) = resolve_obj(&doc, f_obj) {
+                    match resolved_f {
+                        Object::Name(n) => {
+                            st_owned.dict.set("Filter", Object::Name(n.clone()));
                         }
-                        st_owned.dict.set("DecodeParms", Object::Dictionary(d));
+                        Object::Array(arr) => {
+                            let resolved_arr: Vec<Object> = arr
+                                .iter()
+                                .filter_map(|x| resolve_obj(&doc, x).cloned())
+                                .collect();
+                            st_owned.dict.set("Filter", Object::Array(resolved_arr));
+                        }
+                        _ => {}
                     }
                 }
             }
-            st_owned.decompressed_content().map_err(|_| ())
+            let inline_dp_dict = |d: &lopdf::Dictionary| -> lopdf::Dictionary {
+                let mut out = d.clone();
+                for (k, v) in d.iter() {
+                    if let Some(rv) = resolve_obj(&doc, v) {
+                        out.set(k.clone(), rv.clone());
+                    }
+                }
+                out
+            };
+            let mut predictor_dp: Option<lopdf::Dictionary> = None;
+            if let Ok(dp_ref) = st.dict.get(b"DecodeParms") {
+                if let Some(resolved_dp) = resolve_obj(&doc, dp_ref) {
+                    match resolved_dp {
+                        Object::Dictionary(d) => {
+                            let inlined = inline_dp_dict(d);
+                            predictor_dp = Some(inlined);
+                        }
+                        Object::Array(a) => {
+                            for item in a {
+                                if let Some(d) = resolve_obj(&doc, item).and_then(|o| o.as_dict().ok()) {
+                                    let inlined = inline_dp_dict(d);
+                                    if predictor_dp.is_none()
+                                        || predictor_dp
+                                            .as_ref()
+                                            .is_some_and(|p| p.get(b"Predictor").is_err() && inlined.get(b"Predictor").is_ok())
+                                    {
+                                        predictor_dp = Some(inlined);
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                    // lopdf::Stream::decompressed_content reads DecodeParms only as a Dictionary.
+                    if let Some(ref d) = predictor_dp {
+                        st_owned.dict.set("DecodeParms", Object::Dictionary(d.clone()));
+                    }
+                }
+            }
+            let predictor = predictor_dp
+                .as_ref()
+                .and_then(|d| d.get(b"Predictor").ok())
+                .and_then(|o| o.as_i64().ok())
+                .unwrap_or(1);
+            // Decompress via lopdf first so ASCII85/LZW/Flate chains work before Predictor 2 undo.
+            let mut raw = st_owned.decompressed_content().map_err(|_| ())?;
+            if predictor == 2 {
+                let dp_cols = predictor_dp
+                    .as_ref()
+                    .and_then(|d| d.get(b"Columns").ok())
+                    .and_then(|o| o.as_i64().ok())
+                    .unwrap_or(w_px as i64);
+                let dp_colors = predictor_dp
+                    .as_ref()
+                    .and_then(|d| d.get(b"Colors").ok())
+                    .and_then(|o| o.as_i64().ok())
+                    .unwrap_or(ch_count as i64);
+                let dp_bpc = predictor_dp
+                    .as_ref()
+                    .and_then(|d| d.get(b"BitsPerComponent").ok())
+                    .and_then(|o| o.as_i64().ok())
+                    .unwrap_or(8);
+                if dp_bpc != 8 || !(1..=32_768).contains(&dp_cols) || !(1..=4).contains(&dp_colors) {
+                    return Err(());
+                }
+                let colors = dp_colors as usize;
+                let stride = (dp_cols as usize).checked_mul(colors).ok_or(())?;
+                if stride > 0 {
+                    for row in raw.chunks_mut(stride) {
+                        for x in colors..row.len() {
+                            row[x] = row[x].wrapping_add(row[x - colors]);
+                        }
+                    }
+                }
+            }
+            Ok(raw)
         };
 
         let ch_count = match pdf_cs {
@@ -754,8 +820,10 @@ pub fn extract_images_from_pdf(input: &Path, out_dir: &Path) -> Result<PathBuf, 
             PdfColorSpace::Cmyk => 4,
         };
 
+        let Some(expected_px) = (width as usize).checked_mul(height as usize) else {
+            continue;
+        };
         if let Ok(decoded) = decode_pdf_stream(stream, width, ch_count) {
-            let expected_px = (width as usize) * (height as usize);
             let rgb_bytes_opt: Option<Vec<u8>> = match pdf_cs {
                 PdfColorSpace::Gray if decoded.len() >= expected_px => {
                     let mut rgb = Vec::with_capacity(expected_px * 3);
@@ -821,10 +889,25 @@ pub fn extract_images_from_pdf(input: &Path, out_dir: &Path) -> Result<PathBuf, 
                     .and_then(|o| resolve_obj(&doc, o))
                     .and_then(|o| o.as_stream().ok())
                     .and_then(|sm| {
-                        let sw = sm.dict.get(b"Width").ok()?.as_i64().ok()? as u32;
-                        let sh = sm.dict.get(b"Height").ok()?.as_i64().ok()? as u32;
+                        let sw_i = resolve_obj(&doc, sm.dict.get(b"Width").ok()?)?.as_i64().ok()?;
+                        let sh_i = resolve_obj(&doc, sm.dict.get(b"Height").ok()?)?.as_i64().ok()?;
+                        if sw_i <= 0 || sh_i <= 0 || sw_i > 32_768 || sh_i > 32_768 {
+                            return None;
+                        }
+                        let bpc = sm
+                            .dict
+                            .get(b"BitsPerComponent")
+                            .ok()
+                            .and_then(|o| resolve_obj(&doc, o))
+                            .and_then(|o| o.as_i64().ok())
+                            .unwrap_or(8);
+                        if bpc != 8 {
+                            return None;
+                        }
+                        let sw = u32::try_from(sw_i).ok()?;
+                        let sh = u32::try_from(sh_i).ok()?;
+                        let need = (sw as usize).checked_mul(sh as usize)?;
                         let alpha_raw = decode_pdf_stream(sm, sw, 1).ok()?;
-                        let need = (sw as usize) * (sh as usize);
                         if alpha_raw.len() < need {
                             return None;
                         }

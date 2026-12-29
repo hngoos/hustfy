@@ -234,6 +234,31 @@ pub async fn detect_engines() -> Result<Vec<EngineStatus>, String> {
         .map_err(|e| e.to_string())
 }
 
+pub async fn detect_engines_and_sync(
+    core: Arc<AppCore>,
+) -> Result<(Vec<EngineStatus>, Vec<ConverterJob>), String> {
+    tokio::task::spawn_blocking(move || {
+        let statuses = detect_engines_cached_sync();
+        let office = detect_ms_office();
+        let office_global = engine_is_ready("Office", &statuses);
+        let ff_ready = engine_is_ready("FFmpeg", &statuses);
+        let mut guard = crate::state::lock_unpoison(&core.converter_jobs);
+        let mut synced = Vec::with_capacity(guard.len());
+        for job in guard.iter_mut() {
+            job.engine_ready = match job.engine.as_str() {
+                "Rust Native" => true,
+                "FFmpeg" => ff_ready,
+                "Office" => office_global || office_ready_for_ext(&office, &job.from_ext),
+                _ => false,
+            };
+            synced.push(job.clone());
+        }
+        (statuses, synced)
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
 async fn download_to_file_stream(
     client: &reqwest::Client,
     url: &str,
@@ -430,12 +455,18 @@ pub async fn install_tool_local(core: Arc<AppCore>, name: String) -> Result<Stri
             if final_path.exists() {
                 let _ = fs::remove_file(&final_path);
             }
-            fs::rename(&exe_tmp, &final_path).map_err(|e| e.to_string())?;
+            if let Err(e) = fs::rename(&exe_tmp, &final_path) {
+                let _ = fs::remove_file(&exe_tmp);
+                let _ = fs::remove_file(&probe_tmp);
+                return Err(e.to_string());
+            }
             if got_probe {
                 if probe_final.exists() {
                     let _ = fs::remove_file(&probe_final);
                 }
-                let _ = fs::rename(&probe_tmp, &probe_final);
+                if fs::rename(&probe_tmp, &probe_final).is_err() {
+                    let _ = fs::remove_file(&probe_tmp);
+                }
             }
             invalidate_engines_cache();
             Ok(format!("Installed FFmpeg in {}", dir.display()))
@@ -1132,6 +1163,7 @@ pub async fn start_convert_job(core: Arc<AppCore>, id: String) -> Result<(), Str
                 format!("{} is not installed locally", job.engine)
             });
         }
+        job.engine_ready = true;
         if matches!(job.status.as_str(), "converting" | "queued" | "done") {
             return Ok(());
         }
@@ -1163,6 +1195,7 @@ pub async fn convert_all_jobs(core: Arc<AppCore>) -> Result<usize, String> {
         let mut list = Vec::new();
         for job in guard.iter_mut() {
             if job.status == "ready" && job_engine_ready(&job.engine, &job.from_ext, &statuses) {
+                job.engine_ready = true;
                 job.status = "queued".into();
                 job.error = None;
                 job.quality_note = None;
@@ -1533,11 +1566,22 @@ fn strip_bom(s: &str) -> &str {
 }
 
 fn xml_escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&apos;")
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        // XML 1.0 forbids C0 control chars except \t, \n, \r (PDFs frequently emit \x0C).
+        if (c as u32) < 0x20 && !matches!(c, '\t' | '\n' | '\r') {
+            continue;
+        }
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 fn decode_entities(s: &str) -> String {
@@ -1610,7 +1654,8 @@ fn extract_xml_paragraphs(xml: &str, para_end_tag: &str, text_tag_prefix: &str) 
     let close_t = format!("</{}>", text_tag_prefix);
     let ns_prefix = text_tag_prefix.split(':').next().unwrap_or("w");
     let br_tag = format!("<{}:br", ns_prefix);
-    let tab_tag = format!("<{}:tab", ns_prefix);
+    // Only WordprocessingML has run-level `<w:tab/>`; DrawingML `<a:tab .../>` defines tab stops.
+    let tab_tag = (ns_prefix == "w").then(|| format!("<{}:tab", ns_prefix));
     let mut idx = 0;
     while let Some(end_rel) = xml[idx..].find(para_end_tag) {
         let chunk = &xml[idx..idx + end_rel];
@@ -1620,7 +1665,9 @@ fn extract_xml_paragraphs(xml: &str, para_end_tag: &str, text_tag_prefix: &str) 
         while ti < chunk.len() {
             let next_t = chunk[ti..].find(&open_t).map(|p| ti + p);
             let next_br = chunk[ti..].find(&br_tag).map(|p| ti + p);
-            let next_tab = chunk[ti..].find(&tab_tag).map(|p| ti + p);
+            let next_tab = tab_tag
+                .as_deref()
+                .and_then(|tt| chunk[ti..].find(tt).map(|p| ti + p));
             let earliest = [next_t, next_br, next_tab].into_iter().flatten().min();
             let Some(pos) = earliest else { break };
             if next_br == Some(pos) {
@@ -1636,13 +1683,22 @@ fn extract_xml_paragraphs(xml: &str, para_end_tag: &str, text_tag_prefix: &str) 
                 continue;
             }
             if next_tab == Some(pos) {
-                let after = pos + tab_tag.len();
-                let ok = matches!(
+                let tlen = tab_tag.as_deref().map(str::len).unwrap_or(0);
+                let after = pos + tlen;
+                let ok_boundary = matches!(
                     chunk.as_bytes().get(after).copied(),
                     Some(b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n')
                 );
-                if ok {
-                    line.push('\t');
+                if ok_boundary {
+                    if let Some(gt_rel) = chunk[after..].find('>') {
+                        let inner = chunk[after..after + gt_rel].trim();
+                        if inner.is_empty() || inner == "/" {
+                            line.push('\t');
+                        }
+                        ti = after + gt_rel + 1;
+                        continue;
+                    }
+                    break;
                 }
                 ti = after;
                 continue;
@@ -2157,25 +2213,31 @@ fn normalize_epub_href(base_dir: &str, href: &str) -> String {
 }
 
 fn resolve_epub_spine(archive: &mut ZipArchive<File>) -> Vec<String> {
-    let mut container_xml = String::new();
+    let mut meta_budget = 8u64 * 1024 * 1024;
+    let mut container_buf = Vec::new();
     let opf_path = archive
         .by_name("META-INF/container.xml")
-        .and_then(|mut f| f.read_to_string(&mut container_xml).map_err(Into::into))
         .ok()
-        .and_then(|_| {
-            xml_attr(&container_xml, "full-path").map(|s| s.to_string())
+        .and_then(|mut f| {
+            crate::state::copy_bounded(&mut f, &mut container_buf, &mut meta_budget, "8 MB").ok()?;
+            let xml = String::from_utf8_lossy(&container_buf);
+            xml_attr(&xml, "full-path").map(|s| s.to_string())
         });
     if let Some(opf) = opf_path {
         let opf_dir = opf
             .rfind('/')
             .map(|idx| &opf[..=idx])
             .unwrap_or("");
-        let mut opf_xml = String::new();
-        if archive
+        let mut opf_buf = Vec::new();
+        let got_opf = archive
             .by_name(&opf)
-            .and_then(|mut f| f.read_to_string(&mut opf_xml).map_err(Into::into))
-            .is_ok()
-        {
+            .ok()
+            .and_then(|mut f| {
+                crate::state::copy_bounded(&mut f, &mut opf_buf, &mut meta_budget, "8 MB").ok()
+            })
+            .is_some();
+        if got_opf {
+            let opf_xml = String::from_utf8_lossy(&opf_buf);
             let mut manifest: HashMap<String, String> = HashMap::new();
             for chunk in opf_xml.split("<item").skip(1) {
                 if chunk.starts_with("ref") {
@@ -2249,11 +2311,12 @@ fn wrap_text_lines(text: &str, max_chars: usize) -> Vec<String> {
         }
         let indent_len = trimmed.len() - trimmed.trim_start().len();
         let indent = &trimmed[..indent_len];
+        let indent_chars = indent.chars().count();
         let mut cur = indent.to_string();
         for word in trimmed.split_whitespace() {
             let wlen = word.chars().count();
             let clen = cur.chars().count();
-            if clen == indent.len() {
+            if clen == indent_chars {
                 if wlen <= max_c {
                     cur.push_str(word);
                 } else {
@@ -2279,7 +2342,7 @@ fn wrap_text_lines(text: &str, max_chars: usize) -> Vec<String> {
                 }
             }
         }
-        if cur.len() > indent.len() {
+        if cur.chars().count() > indent_chars {
             lines.push(cur);
         }
     }
@@ -3016,27 +3079,86 @@ fn canonical_win_path(p: &Path) -> String {
     strip_verbatim_prefix(p)
 }
 
-fn snapshot_process_pids(proc_name: &str) -> HashSet<u32> {
-    let mut cmd = std::process::Command::new("powershell.exe");
-    #[cfg(windows)]
-    cmd.creation_flags(CREATE_NO_WINDOW);
-    cmd.args([
-        "-NoProfile",
-        "-NonInteractive",
-        "-Command",
-        &format!("(Get-Process -Name '{}' -ErrorAction SilentlyContinue).Id", proc_name),
-    ]);
-    let Ok(out) = crate::state::run_command_with_timeout(&mut cmd, Duration::from_secs(5), "PID snapshot") else {
-        return HashSet::new();
+#[cfg(windows)]
+fn snapshot_process_pids(proc_name: &str) -> Option<HashSet<u32>> {
+    use std::ffi::c_void;
+
+    const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
+    #[repr(C)]
+    struct ProcessEntry32W {
+        dw_size: u32,
+        cnt_usage: u32,
+        th32_process_id: u32,
+        th32_default_heap_id: usize,
+        th32_module_id: u32,
+        cnt_threads: u32,
+        th32_parent_process_id: u32,
+        pc_pri_class_base: i32,
+        dw_flags: u32,
+        sz_exe_file: [u16; 260],
+    }
+    extern "system" {
+        fn CreateToolhelp32Snapshot(dw_flags: u32, th32_process_id: u32) -> *mut c_void;
+        fn Process32FirstW(h_snapshot: *mut c_void, lppe: *mut ProcessEntry32W) -> i32;
+        fn Process32NextW(h_snapshot: *mut c_void, lppe: *mut ProcessEntry32W) -> i32;
+        fn CloseHandle(h_object: *mut c_void) -> i32;
+    }
+
+    let target_exe = if proc_name.to_ascii_lowercase().ends_with(".exe") {
+        proc_name.to_ascii_lowercase()
+    } else {
+        format!("{}.exe", proc_name.to_ascii_lowercase())
     };
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .filter_map(|l| l.trim().parse::<u32>().ok())
-        .collect()
+    let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snap.is_null() || snap as isize == -1 {
+        return None;
+    }
+    let mut entry = ProcessEntry32W {
+        dw_size: std::mem::size_of::<ProcessEntry32W>() as u32,
+        cnt_usage: 0,
+        th32_process_id: 0,
+        th32_default_heap_id: 0,
+        th32_module_id: 0,
+        cnt_threads: 0,
+        th32_parent_process_id: 0,
+        pc_pri_class_base: 0,
+        dw_flags: 0,
+        sz_exe_file: [0u16; 260],
+    };
+    let mut pids = HashSet::new();
+    let mut ok = unsafe { Process32FirstW(snap, &mut entry) };
+    while ok != 0 {
+        let len = entry
+            .sz_exe_file
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(entry.sz_exe_file.len());
+        let name = String::from_utf16_lossy(&entry.sz_exe_file[..len]).to_ascii_lowercase();
+        if name == target_exe {
+            pids.insert(entry.th32_process_id);
+        }
+        entry.dw_size = std::mem::size_of::<ProcessEntry32W>() as u32;
+        ok = unsafe { Process32NextW(snap, &mut entry) };
+    }
+    unsafe {
+        CloseHandle(snap);
+    }
+    Some(pids)
 }
 
-fn kill_new_office_pids(proc_name: &str, before: &HashSet<u32>) {
-    let after = snapshot_process_pids(proc_name);
+#[cfg(not(windows))]
+fn snapshot_process_pids(_proc_name: &str) -> Option<HashSet<u32>> {
+    None
+}
+
+fn kill_new_office_pids(proc_name: &str, before: Option<&HashSet<u32>>) {
+    let Some(before) = before else {
+        // Never kill Office processes when the pre-launch snapshot failed.
+        return;
+    };
+    let Some(after) = snapshot_process_pids(proc_name) else {
+        return;
+    };
     for pid in after {
         if !before.contains(&pid) {
             let mut cmd = std::process::Command::new("taskkill.exe");
@@ -3076,7 +3198,7 @@ fn run_ps_com_script(
     let out = match res {
         Ok(o) => o,
         Err(e) => {
-            kill_new_office_pids(proc_name, &before_pids);
+            kill_new_office_pids(proc_name, before_pids.as_ref());
             return Err(e);
         }
     };
@@ -3144,7 +3266,7 @@ try {
     $word.AutomationSecurity = 3
     $prevConfirm = $word.Options.ConfirmConversions
     $word.Options.ConfirmConversions = $false
-    $doc = $word.Documents.Open($src, $false, $true, $false, '', '', $false, '', '', 0, 0, $false, $false, 0, $true)
+    $doc = $word.Documents.Open($src, $false, $true, $false, '__hustfy_no_pw__', '__hustfy_no_pw__', $false, '__hustfy_no_pw__', '__hustfy_no_pw__', 0, 0, $false, $false, 0, $true)
     if ($fmt -eq 17) {
         $doc.ExportAsFixedFormat($dst, 17)
     } else {
@@ -3234,7 +3356,7 @@ try {
     $xl.Visible = $false
     $xl.DisplayAlerts = $false
     $xl.AutomationSecurity = 3
-    $wb = $xl.Workbooks.Open($src, 0, $true, [Type]::Missing, '', '', $true, [Type]::Missing, [Type]::Missing, $false, $false, [Type]::Missing, $false, $false, 0)
+    $wb = $xl.Workbooks.Open($src, 0, $true, [Type]::Missing, '__hustfy_no_pw__')
     if ($fmt -eq 0) {
         $wb.ExportAsFixedFormat(0, $dst)
     } else {
@@ -3560,9 +3682,9 @@ pub fn convert_ffmpeg(
                     let mut copy_audio = std::process::Command::new(bin);
                     copy_audio.arg("-y").arg("-i").arg(src);
                     if target_ext == "mkv" {
-                        copy_audio.args(["-map", "0:v?", "-map", "0:a?", "-map", "0:s?"]);
+                        copy_audio.args(["-map", "0:V?", "-map", "0:a?", "-map", "0:s?"]);
                     } else {
-                        copy_audio.args(["-map", "0:v?", "-map", "0:a?"]);
+                        copy_audio.args(["-map", "0:V?", "-map", "0:a?"]);
                     }
                     copy_audio.args([
                         "-map_metadata",
@@ -3752,7 +3874,7 @@ pub fn convert_ffmpeg(
                 // libaom-av1 drops yuva420p; encode color + alpha as dual AV1 streams.
                 cmd.args([
                     "-filter_complex",
-                    "[0:v]split[rgb][a];[rgb]format=yuv420p[c];[a]alphaextract,format=gray[alpha]",
+                    "[0:v]format=rgba,split[rgb][a];[rgb]format=yuv420p[c];[a]alphaextract,format=gray,setparams=colorspace=unknown:range=full[alpha]",
                     "-map",
                     "[c]",
                     "-map",
@@ -3877,15 +3999,41 @@ fn probe_image_has_alpha(ffmpeg_bin: &Path, src: &Path) -> bool {
     cmd.args(["-hide_banner", "-i"]).arg(src);
     if let Ok(out) = crate::state::run_command_with_timeout(&mut cmd, Duration::from_secs(10), "Probe alpha") {
         let info = String::from_utf8_lossy(&out.stderr).to_ascii_lowercase();
-        if info.contains("rgba")
-            || info.contains("bgra")
-            || info.contains("argb")
-            || info.contains("abgr")
-            || info.contains("yuva")
-            || info.contains("ya8")
-            || info.contains("ya16")
-        {
-            return true;
+        for line in info.lines() {
+            let trimmed = line.trim();
+            if !(trimmed.starts_with("stream #") && trimmed.contains("video:")) {
+                continue;
+            }
+            for tok in trimmed.split(|c: char| !c.is_ascii_alphanumeric()) {
+                if matches!(
+                    tok,
+                    "rgba"
+                        | "rgba64"
+                        | "rgba64le"
+                        | "rgba64be"
+                        | "bgra"
+                        | "bgra64"
+                        | "argb"
+                        | "abgr"
+                        | "yuva420p"
+                        | "yuva422p"
+                        | "yuva444p"
+                        | "yuva420p10le"
+                        | "yuva422p10le"
+                        | "yuva444p10le"
+                        | "ya8"
+                        | "ya16"
+                        | "ya16le"
+                        | "ya16be"
+                        | "gbrap"
+                        | "gbrap10le"
+                        | "gbrap12le"
+                        | "gbrap16le"
+                        | "pal8"
+                ) {
+                    return true;
+                }
+            }
         }
     }
     false
@@ -4175,6 +4323,53 @@ mod tests {
     }
 
     #[test]
+    fn ms_office_com_xlsx_xls_roundtrip() {
+        let office = detect_ms_office();
+        if office.excel.is_none() {
+            return;
+        }
+        let dir = tempdir().unwrap();
+        let src_xlsx = dir.path().join("sample.xlsx");
+        let dst_xls = dir.path().join("sample.xls");
+        {
+            let file = File::create(&src_xlsx).unwrap();
+            let mut z = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default();
+            let entries = [
+                (
+                    "[Content_Types].xml",
+                    r#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>"#,
+                ),
+                (
+                    "_rels/.rels",
+                    r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#,
+                ),
+                (
+                    "xl/workbook.xml",
+                    r#"<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets></workbook>"#,
+                ),
+                (
+                    "xl/_rels/workbook.xml.rels",
+                    r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#,
+                ),
+                (
+                    "xl/worksheets/sheet1.xml",
+                    r#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Hustfy</t></is></c></row></sheetData></worksheet>"#,
+                ),
+            ];
+            for (name, body) in entries {
+                z.start_file(name, opts).unwrap();
+                z.write_all(body.as_bytes()).unwrap();
+            }
+            z.finish().unwrap();
+        }
+        let note = convert_ms_office(&office, &src_xlsx, &dst_xls, "xlsx", "xls").unwrap();
+        assert!(note.contains("MS Office"));
+        let bytes = fs::read(&dst_xls).unwrap();
+        assert!(bytes.starts_with(b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1"));
+    }
+
+    #[test]
     fn converts_utf8_vietnamese_md_to_pdf_and_pdf_back_to_docs() {
         let dir = tempdir().unwrap();
         let md = dir.path().join("onthi.md");
@@ -4426,5 +4621,66 @@ mod tests {
         );
         #[cfg(not(windows))]
         let _ = (p1, p2);
+    }
+
+    #[test]
+    fn v131_xml_tab_control_chars_wrap_snapshot_and_live_avif() {
+        // 1) extract_xml_paragraphs ignores tab-stop definitions and DrawingML <a:tab>, keeps <w:tab/>, <w:tab />, and <w:tab></w:tab>.
+        let docx_xml = r#"<w:p><w:pPr><w:tabs><w:tab w:val="left" w:pos="720"/></w:tabs></w:pPr><w:r><w:t>A</w:t><w:tab/><w:t>B</w:t><w:tab /><w:t>C</w:t><w:tab></w:tab><w:t>D</w:t></w:r></w:p>"#;
+        assert_eq!(extract_xml_paragraphs(docx_xml, "</w:p>", "w:t"), "A\tB\tC\tD");
+        let pptx_xml = r#"<a:p><a:pPr><a:tabLst><a:tab pos="100" algn="l"/></a:tabLst></a:pPr><a:r><a:t>Title</a:t></a:r></a:p>"#;
+        assert_eq!(extract_xml_paragraphs(pptx_xml, "</a:p>", "a:t"), "Title");
+
+        // 2) xml_escape strips illegal XML 1.0 C0 chars while keeping \t, \n, \r.
+        assert_eq!(xml_escape("a\x0Cb\x00c\x07\td\ne\rf<&>"), "abc\td\ne\rf&lt;&amp;&gt;");
+
+        // 3) wrap_text_lines handles non-ASCII leading whitespace without mis-indenting.
+        let wrapped = wrap_text_lines("\u{3000}hello world", 20);
+        assert_eq!(wrapped, vec!["\u{3000}hello world"]);
+
+        // 4) Win32 CreateToolhelp32Snapshot finds current process PID cleanly.
+        #[cfg(windows)]
+        {
+            let exe_name = std::env::current_exe()
+                .unwrap()
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .to_string();
+            let pids = snapshot_process_pids(&exe_name).expect("snapshot should succeed");
+            assert!(pids.contains(&std::process::id()), "pids={:?}", pids);
+        }
+
+        // 5) Live FFmpeg RGBA PNG (odd dims + semi-alpha) -> AVIF, and opaque my_rgba_photo.jpg -> AVIF.
+        let Some(ff) = find_binary("ffmpeg") else {
+            return;
+        };
+        let dir = tempdir().unwrap();
+        let rgba_png = dir.path().join("alpha_odd.png");
+        let img = ImageBuffer::from_fn(65, 65, |x, y| {
+            let a = if (x + y) % 2 == 0 { 255 } else { 128 };
+            Rgba([(x * 3) as u8, (y * 3) as u8, 200, a])
+        });
+        img.save(&rgba_png).unwrap();
+        assert!(probe_image_has_alpha(&ff, &rgba_png), "expected RGBA PNG alpha detected");
+        let avif_out = dir.path().join("alpha_odd.avif");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut noop = |_p: f32| {};
+        let note = convert_ffmpeg(&ff, &rgba_png, &avif_out, "avif", &cancel, &mut noop).unwrap();
+        assert!(note.contains("alpha"), "note={}", note);
+        assert!(file_non_empty(&avif_out));
+
+        let fake_rgba_jpg = dir.path().join("my_rgba_photo.jpg");
+        image::DynamicImage::ImageRgba8(img)
+            .to_rgb8()
+            .save(&fake_rgba_jpg)
+            .unwrap();
+        assert!(
+            !probe_image_has_alpha(&ff, &fake_rgba_jpg),
+            "filename containing 'rgba' must not trigger alpha path"
+        );
+        let avif_jpg_out = dir.path().join("my_rgba_photo.avif");
+        convert_ffmpeg(&ff, &fake_rgba_jpg, &avif_jpg_out, "avif", &cancel, &mut noop).unwrap();
+        assert!(file_non_empty(&avif_jpg_out));
     }
 }

@@ -1481,4 +1481,158 @@ mod tests {
         // 6) normalize_vietnamese_nfc decomposes precomposed toned vowel + combining mark.
         assert_eq!(edit::normalize_vietnamese_nfc("á\u{0302}"), "ấ");
     }
+
+    #[test]
+    fn v131_neuquant_small_vivid_sample_color_and_pdf_predictor_smask() {
+        // 1) NeuQuant samplefac = 1 preserves vivid colors on small (<512px) images.
+        let vivid_4 = ImageBuffer::from_fn(4, 4, |x, y| {
+            match (x + y) % 4 {
+                0 => Rgba([255, 0, 0, 255]),
+                1 => Rgba([0, 255, 0, 255]),
+                2 => Rgba([0, 0, 255, 255]),
+                _ => Rgba([255, 255, 0, 255]),
+            }
+        });
+        let vivid_dyn = DynamicImage::ImageRgba8(vivid_4);
+        let dom = utilities::extract_dominant_palette(&vivid_dyn, 4);
+        assert!(dom.len() >= 3, "expected vivid multi-color palette, got {:?}", dom);
+        assert!(
+            dom.iter().any(|c| c[1] > c[0] && c[1] > c[2]),
+            "missing green-dominant color in {:?}",
+            dom
+        );
+        assert!(
+            dom.iter().any(|c| c[2] > c[0] && c[2] > c[1]),
+            "missing blue-dominant color in {:?}",
+            dom
+        );
+        assert!(
+            dom.iter().all(|c| {
+                let mx = c[0].max(c[1]).max(c[2]);
+                let mn = c[0].min(c[1]).min(c[2]);
+                mx - mn > 80
+            }),
+            "expected vivid non-gray colors, got {:?}",
+            dom
+        );
+
+        let dir = tempdir().unwrap();
+        let vivid_16: RgbaImage = ImageBuffer::from_fn(16, 16, |x, y| match (x >= 8, y >= 8) {
+            (false, false) => Rgba([255u8, 0, 0, 255]),
+            (true, false) => Rgba([0, 255, 0, 255]),
+            (false, true) => Rgba([0, 0, 255, 255]),
+            (true, true) => Rgba([255, 255, 0, 255]),
+        });
+        let vivid_path = dir.path().join("vivid.png");
+        vivid_16.save(&vivid_path).unwrap();
+        let comp = optimize::compress_image(&vivid_path, dir.path(), Some("png"), 60).unwrap();
+        let comp_img = image::open(&comp.output_path).unwrap().to_rgba8();
+        assert!(comp_img.pixels().any(|p| p[1] > 180 && p[0] < 80));
+        assert!(comp_img.pixels().any(|p| p[2] > 180 && p[0] < 80));
+
+        // 2) sample_color_at via GenericImageView::get_pixel matches exact RGB on RGB8 & RGBA8.
+        let sc_rgba = utilities::sample_color_at(&vivid_dyn, 0.0, 0.0);
+        assert_eq!(sc_rgba.rgb, [255, 0, 0]);
+        let rgb_dyn = DynamicImage::ImageRgb8(vivid_dyn.to_rgb8());
+        let sc_rgb = utilities::sample_color_at(&rgb_dyn, 0.25, 0.0);
+        assert_eq!(sc_rgb.rgb, [0, 255, 0]);
+
+        // 3) extract_images_from_pdf handles FlateDecode + TIFF Predictor 2 and rejects bad dims/SMask.
+        use flate2::write::ZlibEncoder;
+        use std::io::Write;
+        let mut diff_rgb = Vec::new();
+        // 2x1 RGB pixels: [10, 20, 30] and [15, 25, 40] -> Predictor 2 diff row [10,20,30, 5,5,10]
+        let raw_row = [10u8, 20, 30, 5, 5, 10];
+        let mut z = ZlibEncoder::new(&mut diff_rgb, flate2::Compression::default());
+        z.write_all(&raw_row).unwrap();
+        z.finish().unwrap();
+
+        let mut doc = lopdf::Document::with_version("1.4");
+        let mut dp = lopdf::Dictionary::new();
+        dp.set("Predictor", 2);
+        let mut bad_smask_dict = lopdf::Dictionary::new();
+        bad_smask_dict.set("Type", "XObject");
+        bad_smask_dict.set("Subtype", "Image");
+        bad_smask_dict.set("Width", 2);
+        bad_smask_dict.set("Height", 1);
+        bad_smask_dict.set("ColorSpace", "DeviceGray");
+        bad_smask_dict.set("BitsPerComponent", 4); // non-8-bit must be skipped cleanly
+        let bad_smask_id = doc.add_object(lopdf::Stream::new(bad_smask_dict, vec![0xFFu8]));
+
+        let mut img_dict = lopdf::Dictionary::new();
+        img_dict.set("Type", "XObject");
+        img_dict.set("Subtype", "Image");
+        img_dict.set("Width", 2);
+        img_dict.set("Height", 1);
+        img_dict.set("ColorSpace", "DeviceRGB");
+        img_dict.set("BitsPerComponent", 8);
+        img_dict.set("Filter", "FlateDecode");
+        img_dict.set("DecodeParms", lopdf::Object::Dictionary(dp));
+        img_dict.set("SMask", lopdf::Object::Reference(bad_smask_id));
+        doc.add_object(lopdf::Stream::new(img_dict, diff_rgb));
+
+        let mut neg_dict = lopdf::Dictionary::new();
+        neg_dict.set("Type", "XObject");
+        neg_dict.set("Subtype", "Image");
+        neg_dict.set("Width", -10);
+        neg_dict.set("Height", 10);
+        neg_dict.set("ColorSpace", "DeviceRGB");
+        neg_dict.set("BitsPerComponent", 8);
+        doc.add_object(lopdf::Stream::new(neg_dict, vec![0u8; 4]));
+
+        let pdf_path = dir.path().join("pred2.pdf");
+        doc.save(&pdf_path).unwrap();
+        let zip_path = pdf_gif::extract_images_from_pdf(&pdf_path, dir.path()).unwrap();
+        let mut za = ZipArchive::new(File::open(&zip_path).unwrap()).unwrap();
+        assert_eq!(za.len(), 1);
+        let mut extracted_png = Vec::new();
+        za.by_index(0).unwrap().read_to_end(&mut extracted_png).unwrap();
+        let decoded = image::load_from_memory(&extracted_png).unwrap().to_rgb8();
+        assert_eq!(decoded.get_pixel(0, 0).0, [10, 20, 30]);
+        assert_eq!(decoded.get_pixel(1, 0).0, [15, 25, 40]);
+
+        // 4) sample_color_at on 0x0 image returns #000000 without panicking.
+        let empty = DynamicImage::new_rgba8(0, 0);
+        assert_eq!(utilities::sample_color_at(&empty, 0.5, 0.5).hex, "#000000");
+
+        // 5) extract_images_from_pdf resolves indirect /Filter ref and explicit /DecodeParms (/Columns, /Colors).
+        let mut ind_raw = Vec::new();
+        // 4x1 RGB pixels: [10,20,30], [12,25,33], [15,20,40], [20,30,50]
+        let row4 = [10u8, 20, 30, 2, 5, 3, 3, 251, 7, 5, 10, 10];
+        let mut z2 = ZlibEncoder::new(&mut ind_raw, flate2::Compression::default());
+        z2.write_all(&row4).unwrap();
+        z2.finish().unwrap();
+
+        let mut doc2 = lopdf::Document::with_version("1.4");
+        let filter_id = doc2.add_object(lopdf::Object::Name(b"FlateDecode".to_vec()));
+        let cols_id = doc2.add_object(lopdf::Object::Integer(4));
+        let mut dp2 = lopdf::Dictionary::new();
+        dp2.set("Predictor", 2);
+        dp2.set("Columns", lopdf::Object::Reference(cols_id));
+        dp2.set("Colors", 3);
+        let dp2_id = doc2.add_object(lopdf::Object::Dictionary(dp2));
+        let mut ind_dict = lopdf::Dictionary::new();
+        ind_dict.set("Type", "XObject");
+        ind_dict.set("Subtype", "Image");
+        ind_dict.set("Width", 4);
+        ind_dict.set("Height", 1);
+        ind_dict.set("ColorSpace", "DeviceRGB");
+        ind_dict.set("BitsPerComponent", 8);
+        ind_dict.set("Filter", lopdf::Object::Reference(filter_id));
+        ind_dict.set("DecodeParms", lopdf::Object::Reference(dp2_id));
+        doc2.add_object(lopdf::Stream::new(ind_dict, ind_raw));
+
+        let pdf_ind = dir.path().join("ind_pred2.pdf");
+        doc2.save(&pdf_ind).unwrap();
+        let zip_ind = pdf_gif::extract_images_from_pdf(&pdf_ind, dir.path()).unwrap();
+        let mut za2 = ZipArchive::new(File::open(&zip_ind).unwrap()).unwrap();
+        assert_eq!(za2.len(), 1);
+        let mut ext_png2 = Vec::new();
+        za2.by_index(0).unwrap().read_to_end(&mut ext_png2).unwrap();
+        let dec2 = image::load_from_memory(&ext_png2).unwrap().to_rgb8();
+        assert_eq!(dec2.get_pixel(0, 0).0, [10, 20, 30]);
+        assert_eq!(dec2.get_pixel(1, 0).0, [12, 25, 33]);
+        assert_eq!(dec2.get_pixel(2, 0).0, [15, 20, 40]);
+        assert_eq!(dec2.get_pixel(3, 0).0, [20, 30, 50]);
+    }
 }
