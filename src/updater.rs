@@ -49,8 +49,11 @@ pub fn parse_checksums_txt(body: &str, asset_name: &str) -> Option<String> {
             continue;
         }
         let mut parts = trimmed.splitn(2, char::is_whitespace);
-        let hash = parts.next()?.trim();
-        let rest = parts.next()?.trim().trim_start_matches('*').trim();
+        let (Some(raw_hash), Some(raw_rest)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        let hash = raw_hash.trim();
+        let rest = raw_rest.trim().trim_start_matches('*').trim();
         let file_part = rest.rsplit(['/', '\\']).next().unwrap_or(rest);
         if file_part.to_ascii_lowercase() == want
             && hash.len() == 64
@@ -88,14 +91,15 @@ async fn resolve_asset_sha256(
         if !is_trusted_download_url(resp.url().as_str()) {
             return Err("Untrusted checksum redirect URL rejected".into());
         }
-        if resp.status().is_success() {
-            let txt = resp
-                .text()
-                .await
-                .map_err(|e| format!("Failed to read SHA-256 checksums: {}", e))?;
-            if let Some(found) = parse_checksums_txt(&txt, asset_name) {
-                return Ok(found);
-            }
+        if !resp.status().is_success() {
+            return Err(format!("Failed to fetch SHA-256 checksums (HTTP {})", resp.status()));
+        }
+        let txt = resp
+            .text()
+            .await
+            .map_err(|e| format!("Failed to read SHA-256 checksums: {}", e))?;
+        if let Some(found) = parse_checksums_txt(&txt, asset_name) {
+            return Ok(found);
         }
     }
     #[cfg(test)]
@@ -422,6 +426,21 @@ pub async fn download_and_launch_update(
     let tmp_path = dir.join(format!("{}.tmp", final_name));
     let final_path = dir.join(final_name);
 
+    let portable_target_dir = if is_zip {
+        let target_dir = crate::state::exe_dir()
+            .filter(|d| !crate::state::is_dev_target_dir(d))
+            .ok_or_else(|| "Cannot determine portable install directory".to_string())?;
+        if !crate::state::dir_is_writable(&target_dir) {
+            return Err(format!(
+                "Portable folder is read-only ({}); move Hustfy to a writable folder to update.",
+                target_dir.display()
+            ));
+        }
+        Some(target_dir)
+    } else {
+        None
+    };
+
     let expected_sha256 = resolve_asset_sha256(
         &core.http_client,
         info.sha256.as_deref(),
@@ -519,8 +538,7 @@ pub async fn download_and_launch_update(
     let _ = core.events.send(CoreEvent::UpdateProgress(100.0));
 
     if is_zip {
-        let target_dir = crate::state::exe_dir()
-            .filter(|d| !crate::state::is_dev_target_dir(d))
+        let target_dir = portable_target_dir
             .ok_or_else(|| "Cannot determine portable install directory".to_string())?;
         let extract_root = dir.join("extracted");
         if extract_root.exists() {
@@ -540,7 +558,7 @@ for ($i = 0; $i -lt 30; $i++) {
 $src = $env:HUSTFY_SRC_DIR
 $dst = $env:HUSTFY_DST_DIR
 $dstPrefix = ($dst.TrimEnd('\', '/')) + '\'
-foreach ($n in @('hustfy','ffmpeg','yt-dlp','soffice.exe','soffice.bin','realesrgan-ncnn-vulkan')) {
+foreach ($n in @('hustfy','ffmpeg','ffprobe','yt-dlp','soffice','soffice.bin','realesrgan-ncnn-vulkan')) {
     $procs = Get-Process -Name $n -ErrorAction SilentlyContinue | Where-Object {
         $_.Path -and $_.Path.StartsWith($dstPrefix, [System.StringComparison]::OrdinalIgnoreCase)
     }
@@ -551,6 +569,14 @@ foreach ($n in @('hustfy','ffmpeg','yt-dlp','soffice.exe','soffice.bin','realesr
 }
 New-Item -ItemType Directory -Path $dst -Force | Out-Null
 $failed = $false
+$errs = @()
+$exeDst = Join-Path $dst 'hustfy.exe'
+$exeBak = Join-Path $dst 'hustfy.exe.bak'
+$backedUp = $false
+if (Test-Path -LiteralPath $exeDst) {
+    try { Copy-Item -LiteralPath $exeDst -Destination $exeBak -Force -ErrorAction Stop; $backedUp = $true }
+    catch { $errs += "backup hustfy.exe: $_" }
+}
 foreach ($item in (Get-ChildItem -LiteralPath $src -File -ErrorAction SilentlyContinue)) {
     $df = Join-Path $dst $item.Name
     $ok = $false
@@ -558,7 +584,13 @@ foreach ($item in (Get-ChildItem -LiteralPath $src -File -ErrorAction SilentlyCo
         try { Copy-Item -LiteralPath $item.FullName -Destination $df -Force -ErrorAction Stop; $ok = $true; break }
         catch { Start-Sleep -Milliseconds 500 }
     }
-    if (-not $ok) { $failed = $true }
+    if (-not $ok) {
+        $failed = $true
+        $errs += "copy $($item.Name) failed"
+        if ($item.Name -ieq 'hustfy.exe' -and $backedUp -and (Test-Path -LiteralPath $exeBak)) {
+            Copy-Item -LiteralPath $exeBak -Destination $exeDst -Force -ErrorAction SilentlyContinue
+        }
+    }
 }
 $srcTools = Join-Path $src 'tools'
 $dstTools = Join-Path $dst 'tools'
@@ -574,13 +606,18 @@ if (Test-Path -LiteralPath $srcTools) {
             break
         } catch { Start-Sleep -Milliseconds 500 }
     }
-    if (-not $ok) { $failed = $true }
+    if (-not $ok) { $failed = $true; $errs += 'copy tools failed' }
 }
-$exe = Join-Path $dst 'hustfy.exe'
-if (Test-Path -LiteralPath $exe) { Start-Process -FilePath $exe -WorkingDirectory $dst }
-if (-not $failed -and $env:HUSTFY_TMP_ROOT -and (Test-Path -LiteralPath $env:HUSTFY_TMP_ROOT)) {
+if (-not $failed -and $backedUp -and (Test-Path -LiteralPath $exeBak)) {
+    Remove-Item -LiteralPath $exeBak -Force -ErrorAction SilentlyContinue
+}
+if ($failed -and $env:HUSTFY_TMP_ROOT) {
+    $log = Join-Path $env:HUSTFY_TMP_ROOT 'FAILED.log'
+    ($errs -join "`n") | Set-Content -LiteralPath $log -Encoding UTF8 -ErrorAction SilentlyContinue
+} elseif (-not $failed -and $env:HUSTFY_TMP_ROOT -and (Test-Path -LiteralPath $env:HUSTFY_TMP_ROOT)) {
     Remove-Item -LiteralPath $env:HUSTFY_TMP_ROOT -Recurse -Force -ErrorAction SilentlyContinue
 }
+if (Test-Path -LiteralPath $exeDst) { Start-Process -FilePath $exeDst -WorkingDirectory $dst }
 "#;
         let mut cmd = std::process::Command::new("powershell.exe");
         #[cfg(windows)]
@@ -671,18 +708,25 @@ pub async fn check_and_update_ytdlp_cached(
     core: Arc<AppCore>,
     etag: Option<String>,
 ) -> Result<YtDlpUpdateResult, String> {
-    let ytdlp_path = crate::state::resolve_tools_dir(&core.app_data_dir)
-        .join("yt-dlp")
-        .join("yt-dlp.exe");
-    if !ytdlp_path.is_file() || is_ytdlp_busy(&core) {
+    let Some(current_ytdlp) = crate::state::find_binary("yt-dlp") else {
+        return Ok(YtDlpUpdateResult {
+            updated_tag: None,
+            etag,
+            not_modified: false,
+        });
+    };
+    if is_ytdlp_busy(&core) {
         return Ok(YtDlpUpdateResult {
             updated_tag: None,
             etag,
             not_modified: false,
         });
     }
+    let ytdlp_dir = crate::state::resolve_tools_dir(&core.app_data_dir).join("yt-dlp");
+    let _ = fs::create_dir_all(&ytdlp_dir);
+    let ytdlp_path = ytdlp_dir.join("yt-dlp.exe");
 
-    let mut ver_cmd = tokio::process::Command::new(&ytdlp_path);
+    let mut ver_cmd = tokio::process::Command::new(&current_ytdlp);
     #[cfg(windows)]
     ver_cmd.creation_flags(0x0800_0000);
     ver_cmd
@@ -761,6 +805,7 @@ pub async fn check_and_update_ytdlp_cached(
         return Err("Untrusted yt-dlp download URL rejected".into());
     }
     let checksums_url = find_checksums_url(&release.assets);
+
     let expected_sha256 = resolve_asset_sha256(
         &core.http_client,
         asset.digest.as_deref(),
@@ -849,24 +894,32 @@ pub async fn check_and_update_ytdlp_cached(
 
     if is_ytdlp_busy(&core) {
         let _ = fs::remove_file(&new_path);
+        // Preserve previous ETag so the next check retries the skipped yt-dlp update.
         return Ok(YtDlpUpdateResult {
             updated_tag: None,
-            etag: new_etag,
+            etag,
             not_modified: false,
         });
     }
 
+    let had_existing = ytdlp_path.is_file();
     let _ = fs::remove_file(&bak_path);
-    if let Err(e) = fs::rename(&ytdlp_path, &bak_path) {
-        let _ = fs::remove_file(&new_path);
-        return Err(format!("Failed to replace yt-dlp.exe: {}", e));
+    if had_existing {
+        if let Err(e) = fs::rename(&ytdlp_path, &bak_path) {
+            let _ = fs::remove_file(&new_path);
+            return Err(format!("Failed to replace yt-dlp.exe: {}", e));
+        }
     }
     if let Err(e) = fs::rename(&new_path, &ytdlp_path) {
-        let _ = fs::rename(&bak_path, &ytdlp_path);
+        if had_existing {
+            let _ = fs::rename(&bak_path, &ytdlp_path);
+        }
         let _ = fs::remove_file(&new_path);
         return Err(format!("Failed to activate new yt-dlp.exe: {}", e));
     }
-    let _ = fs::remove_file(&bak_path);
+    if had_existing {
+        let _ = fs::remove_file(&bak_path);
+    }
     Ok(YtDlpUpdateResult {
         updated_tag: Some(release.tag_name),
         etag: new_etag,
@@ -894,7 +947,16 @@ pub fn cleanup_stale_temp_dir(temp_root: &Path, now: std::time::SystemTime) {
         }
         let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
         let remove = if name.starts_with("hustfy-update-") {
-            true
+            if p.join("FAILED.log").is_file() {
+                fs::symlink_metadata(&p)
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|mtime| now.duration_since(mtime).ok())
+                    .map(|age| age >= stale_age)
+                    .unwrap_or(false)
+            } else {
+                true
+            }
         } else if name.starts_with("hustfy-arch-")
             || name.starts_with("hustfy-lo-")
             || name.starts_with("hustfy-ocr-")
@@ -1046,6 +1108,11 @@ mod tests {
             Some("sha256:2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824")
         );
         assert!(parse_checksums_txt("invalid line", "Hustfy-Setup.exe").is_none());
+        let sums_with_header = "header_no_space\n2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824  Hustfy-Setup.exe\n";
+        assert_eq!(
+            parse_checksums_txt(sums_with_header, "Hustfy-Setup.exe").as_deref(),
+            Some("sha256:2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824")
+        );
 
         let same_body = r#"{"tag_name": "v1.0.0", "assets": []}"#.to_string();
         let url_same = spawn_mock_api("200 OK", same_body).await;
@@ -1090,5 +1157,17 @@ mod tests {
         assert!(!heic_tmp.exists());
         assert!(!shot.exists());
         assert!(keep.join("keep.txt").is_file());
+
+        // Keep hustfy-update-* containing FAILED.log for 12h, delete after 12h, delete immediately without it.
+        let upd_failed = dir.path().join("hustfy-update-failed");
+        let upd_clean = dir.path().join("hustfy-update-clean");
+        fs::create_dir_all(&upd_failed).unwrap();
+        fs::write(upd_failed.join("FAILED.log"), b"copy failed").unwrap();
+        fs::create_dir_all(&upd_clean).unwrap();
+        cleanup_stale_temp_dir(dir.path(), std::time::SystemTime::now());
+        assert!(upd_failed.exists(), "FAILED.log dir should be retained under 12h");
+        assert!(!upd_clean.exists(), "clean update dir should be removed immediately");
+        cleanup_stale_temp_dir(dir.path(), future);
+        assert!(!upd_failed.exists(), "FAILED.log dir should be removed after 12h");
     }
 }

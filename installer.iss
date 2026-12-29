@@ -49,6 +49,9 @@ Name: "{autodesktop}\Hustfy"; Filename: "{app}\hustfy.exe"; WorkingDir: "{app}";
 Filename: "{app}\hustfy.exe"; Description: "Launch Hustfy"; Flags: nowait postinstall skipifsilent
 Filename: "{app}\hustfy.exe"; Flags: nowait postinstall; Check: ShouldAutoRelaunch
 
+[InstallDelete]
+Type: files; Name: "{app}\hustfy.portable"
+
 [UninstallDelete]
 Type: filesandordirs; Name: "{app}\tools"
 Type: filesandordirs; Name: "{app}\data"
@@ -70,7 +73,7 @@ begin
   StringChangeEx(EscapedDir, '''', '''''', True);
   Params := '-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "' +
     '$dir = ''' + EscapedDir + '''.TrimEnd(''\'', ''/'') + ''\''; ' +
-    'foreach ($n in @(''hustfy'',''ffmpeg'',''yt-dlp'',''soffice.exe'',''soffice.bin'',''realesrgan-ncnn-vulkan'')) { ' +
+    'foreach ($n in @(''hustfy'',''ffmpeg'',''ffprobe'',''yt-dlp'',''soffice'',''soffice.bin'',''realesrgan-ncnn-vulkan'')) { ' +
     '$procs = Get-Process -Name $n -ErrorAction SilentlyContinue | ' +
     'Where-Object { $_.Path -and $_.Path.StartsWith($dir, [System.StringComparison]::OrdinalIgnoreCase) }; ' +
     'if ($procs) { $procs | Stop-Process -Force -ErrorAction SilentlyContinue; $procs | Wait-Process -Timeout 5 -ErrorAction SilentlyContinue } }"';
@@ -82,7 +85,7 @@ var
   ResultCode: Integer;
 begin
   Exec('powershell.exe',
-    '-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "Get-ChildItem -Path $env:TEMP -Filter ''hustfy-*'' -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue"',
+    '-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "Get-ChildItem -Path $env:TEMP -Filter ''hustfy-*'' -ErrorAction SilentlyContinue | Where-Object { -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) } | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue"',
     '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
 end;
 

@@ -649,6 +649,9 @@ pub fn create_zip_from_entries(out_zip: &Path, entries: Vec<(String, Vec<u8>)>) 
 
 pub fn parse_hex_color(hex: &str, fallback: [u8; 3]) -> [u8; 3] {
     let s = hex.trim().trim_start_matches('#');
+    if !s.is_ascii() {
+        return fallback;
+    }
     if s.len() == 6 {
         if let (Ok(r), Ok(g), Ok(b)) = (
             u8::from_str_radix(&s[0..2], 16),
@@ -1409,5 +1412,73 @@ mod tests {
         let frames: Vec<_> = dec.into_frames().collect::<Result<Vec<_>, _>>().unwrap();
         assert_eq!(frames.len(), 2);
         assert_eq!(frames[0].buffer().dimensions(), (4, 8));
+    }
+
+    #[test]
+    fn v130_image_edge_cases_utf8_app14_resize_cap_tiny_nq_png_svg_and_nfc() {
+        use base64::Engine;
+
+        // 1) parse_hex_color on multi-byte Vietnamese UTF-8 never panics and falls back.
+        assert_eq!(parse_hex_color("#Tiếng", [10, 20, 30]), [10, 20, 30]);
+        assert_eq!(parse_hex_color("đỏ", [11, 22, 33]), [11, 22, 33]);
+
+        // 2) strip_jpeg_metadata_lossless preserves APP14 (0xEE) while dropping APP1 + COM.
+        let mut fake_jpg = Vec::new();
+        fake_jpg.extend_from_slice(&[0xFF, 0xD8]); // SOI
+        fake_jpg.extend_from_slice(&[0xFF, 0xE1, 0x00, 0x06, b'E', b'x', b'i', b'f']); // APP1
+        fake_jpg.extend_from_slice(&[0xFF, 0xEE, 0x00, 0x07, b'A', b'd', b'o', b'b', b'e']); // APP14
+        fake_jpg.extend_from_slice(&[0xFF, 0xFE, 0x00, 0x04, b'H', b'i']); // COM
+        let sos_tail = [0xFF, 0xDA, 0x00, 0x04, 0x11, 0x22, 0xFF, 0xD9];
+        fake_jpg.extend_from_slice(&sos_tail);
+        let stripped = optimize::strip_jpeg_metadata_lossless(&fake_jpg).unwrap();
+        assert!(!stripped.windows(4).any(|w| w == b"Exif"));
+        assert!(!stripped.windows(2).any(|w| w == b"Hi"));
+        assert!(stripped.windows(5).any(|w| w == b"Adobe"), "APP14 must be preserved");
+        assert!(stripped.ends_with(&sos_tail));
+
+        // 3) compute_resized_dims caps huge keep_aspect proportionally at <= 16_384.
+        let (rw, rh) = geometry::compute_resized_dims(100, 200, Some(50_000), None, true, None);
+        assert!(rw <= 16_384 && rh <= 16_384, "got {}x{}", rw, rh);
+        assert_eq!(rh, 16_384);
+        assert_eq!(rw, 8_192);
+
+        // 4) apply_pixel_art_img & extract_dominant_palette on tiny 3x3 colorful image preserve color.
+        let tiny_rgb = ImageBuffer::from_fn(3, 3, |x, y| {
+            let palette = [
+                Rgba([255, 0, 0, 255]),
+                Rgba([0, 255, 0, 255]),
+                Rgba([0, 0, 255, 255]),
+            ];
+            palette[((x + y) % 3) as usize]
+        });
+        let tiny_dyn = DynamicImage::ImageRgba8(tiny_rgb);
+        let (px_out, pw, ph) = edit::apply_pixel_art_img(&tiny_dyn, 2, 8);
+        assert!(pw >= 1 && ph >= 1);
+        assert!(
+            px_out.pixels().any(|p| p[0] != p[1] || p[1] != p[2]),
+            "pixel art must not collapse to grayscale"
+        );
+        let dom = utilities::extract_dominant_palette(&tiny_dyn, 4);
+        assert!(!dom.is_empty());
+        assert!(dom.iter().any(|c| c[0] != c[1] || c[1] != c[2]));
+
+        // 5) Valid PNG containing "<svg" inside a tEXt chunk must decode as PNG, not SVG.
+        let dir = tempdir().unwrap();
+        let mut png_bytes = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut png_bytes, 2, 2);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            enc.add_text_chunk("Comment".into(), "<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>".into()).unwrap();
+            let mut writer = enc.write_header().unwrap();
+            writer.write_image_data(&[255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 255]).unwrap();
+        }
+        let b64_png = base64::engine::general_purpose::STANDARD.encode(&png_bytes);
+        let decoded = utilities::decode_base64_to_image(&b64_png, dir.path()).unwrap();
+        assert_eq!(decoded.extension().and_then(|s| s.to_str()), Some("png"));
+        assert_eq!(fs::read(&decoded).unwrap(), png_bytes);
+
+        // 6) normalize_vietnamese_nfc decomposes precomposed toned vowel + combining mark.
+        assert_eq!(edit::normalize_vietnamese_nfc("á\u{0302}"), "ấ");
     }
 }

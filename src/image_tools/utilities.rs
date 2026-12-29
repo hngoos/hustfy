@@ -275,7 +275,7 @@ fn unwrap_embedded_base64(input: &str) -> &str {
     // Unwrap CSS url(...)
     if let Some(url_pos) = low.find("url(") {
         let after = &s[url_pos + 4..];
-        if let Some(end) = after.rfind(')') {
+        if let Some(end) = after.find(')') {
             let inner = after[..end].trim();
             return inner
                 .trim_matches(|c| c == '"' || c == '\'')
@@ -328,14 +328,8 @@ pub fn decode_base64_to_image(raw: &str, out_dir: &Path) -> Result<PathBuf, Stri
         return Err("Decoded image exceeds the 32 MB safety limit".into());
     }
 
-    let head_len = bytes.len().min(1024);
-    let head_low = String::from_utf8_lossy(&bytes[..head_len]).to_ascii_lowercase();
-    let looks_svg = head_low.contains("<svg");
-    let ext = if looks_svg || hint_ext == Some("svg") && head_low.contains('<') {
-        "svg"
-    } else {
-        let fmt = image::guess_format(&bytes)
-            .map_err(|_| "Decoded bytes are not a recognized image format".to_string())?;
+    // Detect binary raster magic bytes BEFORE scanning for `<svg` so XMP/EXIF strings don't misclassify JPEGs/PNGs.
+    let ext = if let Ok(fmt) = image::guess_format(&bytes) {
         match fmt {
             image::ImageFormat::Png => "png",
             image::ImageFormat::Jpeg => "jpg",
@@ -347,6 +341,14 @@ pub fn decode_base64_to_image(raw: &str, out_dir: &Path) -> Result<PathBuf, Stri
             image::ImageFormat::Qoi => "qoi",
             image::ImageFormat::Tga => "tga",
             _ => hint_ext.ok_or_else(|| "Unsupported decoded image format".to_string())?,
+        }
+    } else {
+        let head_len = bytes.len().min(1024);
+        let head_low = String::from_utf8_lossy(&bytes[..head_len]).to_ascii_lowercase();
+        if head_low.contains("<svg") || (hint_ext == Some("svg") && head_low.contains('<')) {
+            "svg"
+        } else {
+            return Err("Decoded bytes are not a recognized image format".into());
         }
     };
 
@@ -505,7 +507,8 @@ pub fn sample_color_at(img: &DynamicImage, norm_x: f32, norm_y: f32) -> SampledC
 pub fn extract_dominant_palette(img: &DynamicImage, count: usize) -> Vec<[u8; 3]> {
     let thumb = img.resize(128, 128, FilterType::Triangle).to_rgba8();
     let n = count.clamp(2, 12);
-    let nq = NeuQuant::new(10, n, thumb.as_raw());
+    let px_count = ((thumb.width() as usize) * (thumb.height() as usize)) as i32;
+    let nq = NeuQuant::new(10.min(px_count).max(1), n, thumb.as_raw());
     let map = nq.color_map_rgba();
     let mut out = Vec::new();
     for c in map.as_chunks::<4>().0 {
@@ -595,6 +598,7 @@ pub fn find_chromium_browser() -> Option<PathBuf> {
 struct BrowserGuard {
     child: std::process::Child,
     profile: PathBuf,
+    _job: Option<crate::state::ScopedJob>,
 }
 
 impl Drop for BrowserGuard {
@@ -1032,12 +1036,15 @@ pub fn capture_url_to_image(
     .stdout(std::process::Stdio::null())
     .stderr(std::process::Stdio::null());
 
+    let local_job = crate::state::ScopedJob::new();
     let child = cmd
         .spawn()
         .map_err(|e| format!("Failed to start headless browser: {}", e))?;
+    crate::state::attach_child_jobs(&child, local_job.as_ref());
     let mut guard = BrowserGuard {
         child,
         profile: tmp_profile,
+        _job: local_job,
     };
 
     let deadline = Instant::now() + Duration::from_secs(30);

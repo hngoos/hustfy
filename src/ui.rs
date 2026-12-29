@@ -205,6 +205,7 @@ pub struct App {
     tray_ready: bool,
     win_width: f32,
     win_height: f32,
+    viewport_width: f32,
     window_maximized: bool,
     resize_save_seq: u64,
     route: Route,
@@ -267,11 +268,12 @@ fn clamp_to_work_area(width: f32, height: f32) -> (f32, f32) {
     (width.clamp(820.0, max_w), height.clamp(520.0, max_h))
 }
 
-fn open_main_window(width: f32, height: f32) -> (window::Id, Task<Message>) {
+fn open_main_window(width: f32, height: f32, maximized: bool) -> (window::Id, Task<Message>) {
     let (w, h) = clamp_to_work_area(width, height);
     let settings = window::Settings {
         size: Size::new(w, h),
         min_size: Some(Size::new(820.0, 520.0)),
+        maximized,
         exit_on_close_request: false,
         icon: load_window_icon(),
         ..Default::default()
@@ -365,6 +367,7 @@ impl App {
             tray_ready,
             win_width: init_w,
             win_height: init_h,
+            viewport_width: init_w,
             window_maximized: cfg.window_maximized,
             resize_save_seq: 0,
             route,
@@ -407,7 +410,7 @@ impl App {
         if start_hidden && tray_ready {
             tray::trim_working_set();
         } else {
-            let (id, open_task) = open_main_window(init_w, init_h);
+            let (id, open_task) = open_main_window(init_w, init_h, cfg.window_maximized);
             app.main_window = Some(id);
             tasks.push(open_task);
             if route == Route::Converter {
@@ -495,8 +498,15 @@ impl App {
     fn has_active_work(&self) -> bool {
         self.installing_tool.is_some()
             || self.image_ws.is_installing_ai()
-            || self.downloads.iter().any(|d| d.status == "active")
-            || self.jobs.iter().any(|j| j.status == "converting")
+            || self.image_ws.is_busy()
+            || self
+                .downloads
+                .iter()
+                .any(|d| matches!(d.status.as_str(), "active" | "queued"))
+            || self
+                .jobs
+                .iter()
+                .any(|j| matches!(j.status.as_str(), "converting" | "queued"))
     }
 
     fn office_ready(&self) -> bool {
@@ -535,9 +545,6 @@ impl App {
                     window::raw_id::<Message>(id).map(Message::WindowRawHandle),
                     window::gain_focus(id),
                 ];
-                if self.window_maximized {
-                    tasks.push(window::maximize(id, true));
-                }
                 if self.route == Route::Converter && self.engines.is_empty() {
                     tasks.push(Task::perform(
                         converter::detect_engines(),
@@ -554,6 +561,9 @@ impl App {
                 Task::none()
             }
             Message::WindowResized(size) => {
+                if size.width >= 320.0 {
+                    self.viewport_width = size.width;
+                }
                 if let Some(id) = self.main_window {
                     return window::is_maximized(id)
                         .map(move |is_max| Message::WindowMaximizedChecked(is_max, size));
@@ -564,7 +574,8 @@ impl App {
                 let mut dirty = self.window_maximized != is_max;
                 self.window_maximized = is_max;
                 if !is_max && size.width >= 820.0 && size.height >= 520.0 {
-                    let (nw, nh) = clamp_to_work_area(size.width, size.height);
+                    let nw = size.width.min(3840.0);
+                    let nh = size.height.min(2160.0);
                     if (self.win_width - nw).abs() > 1.0 || (self.win_height - nh).abs() > 1.0 {
                         self.win_width = nw;
                         self.win_height = nh;
@@ -675,14 +686,19 @@ impl App {
                     self.upsert_job(job);
                     if just_done
                         && self.main_window.is_none()
-                        && !self.jobs.iter().any(|j| j.status == "converting")
+                        && !self
+                            .jobs
+                            .iter()
+                            .any(|j| matches!(j.status.as_str(), "converting" | "queued"))
                     {
                         notify::show_background_toast("Hustfy · Conversion complete", &done_name);
                     }
                     Task::none()
                 }
                 CoreEvent::UpdateProgress(pct) => {
-                    self.update_installing = Some(pct);
+                    if self.update_installing.is_some() {
+                        self.update_installing = Some(pct);
+                    }
                     Task::none()
                 }
                 CoreEvent::ToolInstallProgress {
@@ -693,8 +709,7 @@ impl App {
                     if matches!(name.as_str(), "Remove Background" | "Upscale AI") {
                         self.image_ws
                             .on_tool_install_progress(name, progress, stage);
-                    } else {
-                        self.installing_tool = Some(name);
+                    } else if self.installing_tool.as_deref() == Some(name.as_str()) {
                         self.tool_install_progress = progress;
                         self.tool_install_stage = stage;
                     }
@@ -704,7 +719,8 @@ impl App {
                     if let Some(id) = self.main_window {
                         window::minimize(id, false).chain(window::gain_focus(id))
                     } else {
-                        let (id, open_task) = open_main_window(self.win_width, self.win_height);
+                        let (id, open_task) =
+                            open_main_window(self.win_width, self.win_height, self.window_maximized);
                         self.main_window = Some(id);
                         open_task
                     }
@@ -734,11 +750,16 @@ impl App {
                 Task::none()
             }
             Message::EscapePressed => {
+                if self.update_confirm_active {
+                    self.update_confirm_active = false;
+                    return Task::none();
+                }
                 if self.route == Route::Image && self.image_ws.has_active_tool() {
                     return self.image_ws.update(ImageMessage::BackToHub).map(Message::Image);
                 }
                 if self.route == Route::Downloads && self.dl_preview.is_some() {
                     self.dl_preview = None;
+                    self.dl_playlist = false;
                     self.dl_error = None;
                 }
                 Task::none()
@@ -791,7 +812,7 @@ impl App {
                 match res {
                     Ok(preview) => {
                         self.dl_error = None;
-                        self.dl_playlist = false;
+                        self.dl_playlist = downloader::is_pure_playlist_url(&preview.url);
                         self.dl_preview_format = match &preview.kind {
                             LinkKind::DirectFile { .. } => "Direct HTTP".into(),
                             LinkKind::Media { formats, .. } => {
@@ -924,22 +945,20 @@ impl App {
                         self.conv_error = None;
                     }
                     Ok(None) => {}
-                    Err(e) => {
-                        if self.route == Route::Converter {
-                            self.conv_error = Some(e);
-                        } else {
-                            self.dl_error = Some(e);
-                        }
-                    }
+                    Err(e) => match self.route {
+                        Route::Converter => self.conv_error = Some(e),
+                        Route::Image => self.image_ws.set_error(e),
+                        Route::Downloads => self.dl_error = Some(e),
+                    },
                 }
                 Task::none()
             }
             Message::OpenPath(path) => {
                 if let Err(e) = downloader::open_path_in_explorer(&path) {
-                    if self.route == Route::Converter {
-                        self.conv_error = Some(e);
-                    } else {
-                        self.dl_error = Some(e);
+                    match self.route {
+                        Route::Converter => self.conv_error = Some(e),
+                        Route::Image => self.image_ws.set_error(e),
+                        Route::Downloads => self.dl_error = Some(e),
                     }
                 }
                 Task::none()
@@ -1107,9 +1126,9 @@ impl App {
                 self.update_error = None;
                 self.update_flash = None;
                 let client = self.core.http_client.clone();
-                let etag = self.update_etag.clone();
+                // Manual checks always bypass cached ETag so dismissed/pending updates reappear cleanly.
                 Task::perform(
-                    updater::check_for_update_cached(client, etag),
+                    updater::check_for_update_cached(client, None),
                     Message::UpdateChecked,
                 )
             }
@@ -1119,11 +1138,10 @@ impl App {
                 match res {
                     Ok(chk) => {
                         self.last_update_check_epoch = now_epoch_secs();
-                        if chk.etag.is_some() {
-                            self.update_etag = chk.etag;
-                        }
-                        self.save_config();
                         if let Some(info) = chk.info {
+                            // Never cache an ETag while an update is still pending/uninstalled.
+                            self.update_etag = None;
+                            self.save_config();
                             self.update_checking = false;
                             if manual || self.update_dismissed_tag.as_deref() != Some(info.tag_name.as_str()) {
                                 self.update_available = Some(info);
@@ -1132,11 +1150,15 @@ impl App {
                             self.update_flash = None;
                             Task::none()
                         } else {
+                            if chk.etag.is_some() {
+                                self.update_etag = chk.etag;
+                            }
+                            self.save_config();
                             if !chk.not_modified {
                                 self.update_available = None;
                             }
                             let core = Arc::clone(&self.core);
-                            let yt_etag = self.ytdlp_etag.clone();
+                            let yt_etag = if manual { None } else { self.ytdlp_etag.clone() };
                             Task::perform(
                                 updater::check_and_update_ytdlp_cached(core, yt_etag),
                                 move |yt_res| Message::YtDlpChecked {
@@ -1256,7 +1278,7 @@ impl App {
             .height(Length::Fill)
             .style(theme::divider_style(p));
 
-        let content_w = (self.win_width - 232.0 - 1.0 - 52.0).max(320.0);
+        let content_w = (self.viewport_width - 232.0 - 1.0 - 52.0).max(320.0);
         let main_content = match self.route {
             Route::Downloads => self.view_downloads(p),
             Route::Converter => self.view_converter(p),
@@ -1523,7 +1545,8 @@ impl App {
                     .width(Length::Fill)
                     .style(theme::card_style(p)),
             );
-        } else if let Some(err) = &self.update_error {
+        }
+        if let Some(err) = &self.update_error {
             col = col.push(
                 container(
                     row![
@@ -1820,7 +1843,7 @@ impl App {
                 .spacing(3)
                 .width(Length::Fill);
 
-                let inner: Element<'a, Message> = if self.win_width < 980.0 {
+                let inner: Element<'a, Message> = if self.viewport_width < 980.0 {
                     column![title_col, action_row]
                         .spacing(8)
                         .width(Length::Fill)

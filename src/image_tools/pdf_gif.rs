@@ -480,7 +480,14 @@ pub fn pdf_to_images(
                     return Err("Bitmap buffer mismatch".to_string());
                 };
                 let img = DynamicImage::ImageRgba8(rgba_img);
-                let encoded = encode_image_bytes(&img, &ext, 95)?;
+                let encoded = match encode_image_bytes(&img, &ext, 95) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        (api.close_page)(page);
+                        (api.close_doc)(doc);
+                        return Err(e);
+                    }
+                };
                 if let Some((_, zw)) = zip_writer.as_mut() {
                     let entry_name = format!("{}_page_{:03}.{}", stem, page_idx + 1, ext);
                     if let Err(e) = zw
@@ -623,14 +630,23 @@ pub fn extract_images_from_pdf(input: &Path, out_dir: &Path) -> Result<PathBuf, 
             .get(b"ColorSpace")
             .ok()
             .and_then(|o| resolve_obj(&doc, o));
-        let cs_name: &[u8] = match cs_obj {
-            Some(Object::Name(n)) => n.as_slice(),
+        enum PdfColorSpace {
+            Gray,
+            Rgb,
+            Cmyk,
+            Indexed { hival: usize, lut: Vec<u8>, base_ch: usize },
+        }
+        let pdf_cs = match cs_obj {
+            Some(Object::Name(n)) if n.as_slice() == b"DeviceGray" => PdfColorSpace::Gray,
+            Some(Object::Name(n)) if n.as_slice() == b"DeviceCMYK" => PdfColorSpace::Cmyk,
             Some(Object::Array(arr)) => {
                 let tag = arr
                     .first()
                     .and_then(|o| resolve_obj(&doc, o))
                     .and_then(|o| o.as_name().ok());
-                if tag == Some(b"ICCBased") {
+                if tag == Some(b"CalGray") {
+                    PdfColorSpace::Gray
+                } else if tag == Some(b"ICCBased") {
                     let n_ch = arr
                         .get(1)
                         .and_then(|o| resolve_obj(&doc, o))
@@ -638,15 +654,53 @@ pub fn extract_images_from_pdf(input: &Path, out_dir: &Path) -> Result<PathBuf, 
                         .and_then(|s| s.dict.get(b"N").ok())
                         .and_then(|o| o.as_i64().ok());
                     match n_ch {
-                        Some(1) => b"DeviceGray",
-                        Some(4) => b"DeviceCMYK",
-                        _ => b"DeviceRGB",
+                        Some(1) => PdfColorSpace::Gray,
+                        Some(4) => PdfColorSpace::Cmyk,
+                        _ => PdfColorSpace::Rgb,
+                    }
+                } else if tag == Some(b"Indexed") && arr.len() >= 4 {
+                    let base_ch = match arr.get(1).and_then(|o| resolve_obj(&doc, o)) {
+                        Some(Object::Name(n)) if n.as_slice() == b"DeviceGray" => 1,
+                        Some(Object::Name(n)) if n.as_slice() == b"DeviceCMYK" => 4,
+                        Some(Object::Array(ba)) => {
+                            let bt = ba.first().and_then(|o| resolve_obj(&doc, o)).and_then(|o| o.as_name().ok());
+                            if bt == Some(b"CalGray") {
+                                1
+                            } else if bt == Some(b"ICCBased") {
+                                ba.get(1)
+                                    .and_then(|o| resolve_obj(&doc, o))
+                                    .and_then(|o| o.as_stream().ok())
+                                    .and_then(|s| s.dict.get(b"N").ok())
+                                    .and_then(|o| o.as_i64().ok())
+                                    .map(|n| if n == 1 { 1 } else if n == 4 { 4 } else { 3 })
+                                    .unwrap_or(3)
+                            } else {
+                                3
+                            }
+                        }
+                        _ => 3,
+                    };
+                    let hival = arr
+                        .get(2)
+                        .and_then(|o| resolve_obj(&doc, o))
+                        .and_then(|o| o.as_i64().ok())
+                        .unwrap_or(255)
+                        .clamp(0, 255) as usize;
+                    let lut = match arr.get(3).and_then(|o| resolve_obj(&doc, o)) {
+                        Some(Object::String(bytes, _)) => bytes.clone(),
+                        Some(Object::Stream(ls)) => ls.decompressed_content().unwrap_or_else(|_| ls.content.clone()),
+                        _ => Vec::new(),
+                    };
+                    if lut.len() >= base_ch {
+                        PdfColorSpace::Indexed { hival, lut, base_ch }
+                    } else {
+                        PdfColorSpace::Rgb
                     }
                 } else {
-                    b"DeviceRGB"
+                    PdfColorSpace::Rgb
                 }
             }
-            _ => b"DeviceRGB",
+            _ => PdfColorSpace::Rgb,
         };
         let bpc = stream
             .dict
@@ -658,34 +712,146 @@ pub fn extract_images_from_pdf(input: &Path, out_dir: &Path) -> Result<PathBuf, 
             continue;
         }
 
-        if let Ok(decoded) = stream.decompressed_content() {
-            let expected_px = (width as usize) * (height as usize);
-            let mut png_bytes = Vec::new();
-            let converted = if cs_name == b"DeviceGray" && decoded.len() >= expected_px {
-                let mut cur = Cursor::new(&mut png_bytes);
-                image::GrayImage::from_raw(width, height, decoded[..expected_px].to_vec())
-                    .map(|g| DynamicImage::ImageLuma8(g).write_to(&mut cur, ImageFormat::Png).is_ok())
-                    .unwrap_or(false)
-            } else if decoded.len() >= expected_px * 3 && cs_name == b"DeviceRGB" {
-                let mut cur = Cursor::new(&mut png_bytes);
-                image::RgbImage::from_raw(width, height, decoded[..expected_px * 3].to_vec())
-                    .map(|r| DynamicImage::ImageRgb8(r).write_to(&mut cur, ImageFormat::Png).is_ok())
-                    .unwrap_or(false)
-            } else if decoded.len() >= expected_px * 4 && cs_name == b"DeviceCMYK" {
-                let mut rgb = Vec::with_capacity(expected_px * 3);
-                for px in decoded[..expected_px * 4].as_chunks::<4>().0 {
-                    let c = px[0] as f32 / 255.0;
-                    let m = px[1] as f32 / 255.0;
-                    let y = px[2] as f32 / 255.0;
-                    let k = px[3] as f32 / 255.0;
-                    rgb.push((255.0 * (1.0 - c) * (1.0 - k)).round() as u8);
-                    rgb.push((255.0 * (1.0 - m) * (1.0 - k)).round() as u8);
-                    rgb.push((255.0 * (1.0 - y) * (1.0 - k)).round() as u8);
+        let decode_pdf_stream = |st: &lopdf::Stream, w_px: u32, ch_count: usize| -> Result<Vec<u8>, ()> {
+            let mut st_owned = st.clone();
+            if let Ok(dp_ref) = st.dict.get(b"DecodeParms") {
+                if let Some(resolved_dp) = resolve_obj(&doc, dp_ref) {
+                    let dp_dict = match resolved_dp {
+                        Object::Dictionary(d) => Some(d.clone()),
+                        Object::Array(a) => a
+                            .iter()
+                            .find_map(|item| resolve_obj(&doc, item).and_then(|o| o.as_dict().ok()).cloned()),
+                        _ => None,
+                    };
+                    if let Some(d) = dp_dict {
+                        let pred = d.get(b"Predictor").ok().and_then(|o| o.as_i64().ok()).unwrap_or(1);
+                        if pred == 2 {
+                            use std::io::Read;
+                            let mut z = flate2::read::ZlibDecoder::new(st.content.as_slice());
+                            let mut raw = Vec::new();
+                            if z.read_to_end(&mut raw).is_ok() {
+                                let stride = (w_px as usize) * ch_count;
+                                if stride > 0 {
+                                    for row in raw.chunks_mut(stride) {
+                                        for x in ch_count..row.len() {
+                                            row[x] = row[x].wrapping_add(row[x - ch_count]);
+                                        }
+                                    }
+                                }
+                                return Ok(raw);
+                            }
+                        }
+                        st_owned.dict.set("DecodeParms", Object::Dictionary(d));
+                    }
                 }
+            }
+            st_owned.decompressed_content().map_err(|_| ())
+        };
+
+        let ch_count = match pdf_cs {
+            PdfColorSpace::Gray | PdfColorSpace::Indexed { .. } => 1,
+            PdfColorSpace::Rgb => 3,
+            PdfColorSpace::Cmyk => 4,
+        };
+
+        if let Ok(decoded) = decode_pdf_stream(stream, width, ch_count) {
+            let expected_px = (width as usize) * (height as usize);
+            let rgb_bytes_opt: Option<Vec<u8>> = match pdf_cs {
+                PdfColorSpace::Gray if decoded.len() >= expected_px => {
+                    let mut rgb = Vec::with_capacity(expected_px * 3);
+                    for &g in &decoded[..expected_px] {
+                        rgb.extend_from_slice(&[g, g, g]);
+                    }
+                    Some(rgb)
+                }
+                PdfColorSpace::Rgb if decoded.len() >= expected_px * 3 => {
+                    Some(decoded[..expected_px * 3].to_vec())
+                }
+                PdfColorSpace::Cmyk if decoded.len() >= expected_px * 4 => {
+                    let mut rgb = Vec::with_capacity(expected_px * 3);
+                    for px in decoded[..expected_px * 4].as_chunks::<4>().0 {
+                        let c = px[0] as f32 / 255.0;
+                        let m = px[1] as f32 / 255.0;
+                        let y = px[2] as f32 / 255.0;
+                        let k = px[3] as f32 / 255.0;
+                        rgb.push((255.0 * (1.0 - c) * (1.0 - k)).round() as u8);
+                        rgb.push((255.0 * (1.0 - m) * (1.0 - k)).round() as u8);
+                        rgb.push((255.0 * (1.0 - y) * (1.0 - k)).round() as u8);
+                    }
+                    Some(rgb)
+                }
+                PdfColorSpace::Indexed { hival, ref lut, base_ch } if decoded.len() >= expected_px => {
+                    let mut rgb = Vec::with_capacity(expected_px * 3);
+                    for &raw_idx in &decoded[..expected_px] {
+                        let ci = (raw_idx as usize).min(hival);
+                        let off = ci.saturating_mul(base_ch);
+                        if off + base_ch <= lut.len() {
+                            match base_ch {
+                                1 => {
+                                    let g = lut[off];
+                                    rgb.extend_from_slice(&[g, g, g]);
+                                }
+                                4 => {
+                                    let c = lut[off] as f32 / 255.0;
+                                    let m = lut[off + 1] as f32 / 255.0;
+                                    let y = lut[off + 2] as f32 / 255.0;
+                                    let k = lut[off + 3] as f32 / 255.0;
+                                    rgb.push((255.0 * (1.0 - c) * (1.0 - k)).round() as u8);
+                                    rgb.push((255.0 * (1.0 - m) * (1.0 - k)).round() as u8);
+                                    rgb.push((255.0 * (1.0 - y) * (1.0 - k)).round() as u8);
+                                }
+                                _ => rgb.extend_from_slice(&lut[off..off + 3]),
+                            }
+                        } else {
+                            rgb.extend_from_slice(&[0, 0, 0]);
+                        }
+                    }
+                    Some(rgb)
+                }
+                _ => None,
+            };
+
+            let mut png_bytes = Vec::new();
+            let converted = if let Some(rgb) = rgb_bytes_opt {
+                // Composite /SMask alpha stream when present so transparent PDF images stay transparent.
+                let smask_img = stream
+                    .dict
+                    .get(b"SMask")
+                    .ok()
+                    .and_then(|o| resolve_obj(&doc, o))
+                    .and_then(|o| o.as_stream().ok())
+                    .and_then(|sm| {
+                        let sw = sm.dict.get(b"Width").ok()?.as_i64().ok()? as u32;
+                        let sh = sm.dict.get(b"Height").ok()?.as_i64().ok()? as u32;
+                        let alpha_raw = decode_pdf_stream(sm, sw, 1).ok()?;
+                        let need = (sw as usize) * (sh as usize);
+                        if alpha_raw.len() < need {
+                            return None;
+                        }
+                        let g = image::GrayImage::from_raw(sw, sh, alpha_raw[..need].to_vec())?;
+                        if sw != width || sh != height {
+                            Some(image::imageops::resize(&g, width, height, FilterType::Triangle))
+                        } else {
+                            Some(g)
+                        }
+                    });
                 let mut cur = Cursor::new(&mut png_bytes);
-                image::RgbImage::from_raw(width, height, rgb)
-                    .map(|r| DynamicImage::ImageRgb8(r).write_to(&mut cur, ImageFormat::Png).is_ok())
-                    .unwrap_or(false)
+                if let Some(alpha) = smask_img {
+                    let mut rgba = Vec::with_capacity(expected_px * 4);
+                    for (px_i, rgb_px) in rgb.as_chunks::<3>().0.iter().enumerate() {
+                        rgba.push(rgb_px[0]);
+                        rgba.push(rgb_px[1]);
+                        rgba.push(rgb_px[2]);
+                        rgba.push(alpha.as_raw()[px_i]);
+                    }
+                    image::RgbaImage::from_raw(width, height, rgba)
+                        .map(|im| DynamicImage::ImageRgba8(im).write_to(&mut cur, ImageFormat::Png).is_ok())
+                        .unwrap_or(false)
+                } else {
+                    image::RgbImage::from_raw(width, height, rgb)
+                        .map(|r| DynamicImage::ImageRgb8(r).write_to(&mut cur, ImageFormat::Png).is_ok())
+                        .unwrap_or(false)
+                }
             } else {
                 false
             };

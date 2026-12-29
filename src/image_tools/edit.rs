@@ -134,16 +134,25 @@ static SYSTEM_FONT: OnceLock<Option<FontVec>> = OnceLock::new();
 pub fn load_system_font() -> Option<&'static FontVec> {
     SYSTEM_FONT
         .get_or_init(|| {
-            let candidates = [
+            let mut candidates = Vec::new();
+            if let Some(windir) = std::env::var_os("WINDIR") {
+                let fonts = PathBuf::from(windir).join("Fonts");
+                for name in ["segoeuib.ttf", "segoeui.ttf", "arialbd.ttf", "arial.ttf", "consolab.ttf"] {
+                    candidates.push(fonts.join(name));
+                }
+            }
+            for p in [
                 r"C:\Windows\Fonts\segoeuib.ttf",
                 r"C:\Windows\Fonts\segoeui.ttf",
                 r"C:\Windows\Fonts\arialbd.ttf",
                 r"C:\Windows\Fonts\arial.ttf",
                 r"C:\Windows\Fonts\consolab.ttf",
                 "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-            ];
+            ] {
+                candidates.push(PathBuf::from(p));
+            }
             for p in candidates {
-                if let Ok(bytes) = fs::read(p) {
+                if let Ok(bytes) = fs::read(&p) {
                     if let Ok(font) = FontVec::try_from_vec(bytes) {
                         return Some(font);
                     }
@@ -250,6 +259,24 @@ pub fn normalize_vietnamese_nfc(s: &str) -> String {
         )
     }
 
+    fn decompose_toned(ch: char) -> Option<(char, char)> {
+        let map: [(char, char, char); 60] = [
+            ('à', 'a', '\u{0300}'), ('á', 'a', '\u{0301}'), ('ả', 'a', '\u{0309}'), ('ã', 'a', '\u{0303}'), ('ạ', 'a', '\u{0323}'),
+            ('À', 'A', '\u{0300}'), ('Á', 'A', '\u{0301}'), ('Ả', 'A', '\u{0309}'), ('Ã', 'A', '\u{0303}'), ('Ạ', 'A', '\u{0323}'),
+            ('è', 'e', '\u{0300}'), ('é', 'e', '\u{0301}'), ('ẻ', 'e', '\u{0309}'), ('ẽ', 'e', '\u{0303}'), ('ẹ', 'e', '\u{0323}'),
+            ('È', 'E', '\u{0300}'), ('É', 'E', '\u{0301}'), ('Ẻ', 'E', '\u{0309}'), ('Ẽ', 'E', '\u{0303}'), ('Ẹ', 'E', '\u{0323}'),
+            ('ì', 'i', '\u{0300}'), ('í', 'i', '\u{0301}'), ('ỉ', 'i', '\u{0309}'), ('ĩ', 'i', '\u{0303}'), ('ị', 'i', '\u{0323}'),
+            ('Ì', 'I', '\u{0300}'), ('Í', 'I', '\u{0301}'), ('Ỉ', 'I', '\u{0309}'), ('Ĩ', 'I', '\u{0303}'), ('Ị', 'I', '\u{0323}'),
+            ('ò', 'o', '\u{0300}'), ('ó', 'o', '\u{0301}'), ('ỏ', 'o', '\u{0309}'), ('õ', 'o', '\u{0303}'), ('ọ', 'o', '\u{0323}'),
+            ('Ò', 'O', '\u{0300}'), ('Ó', 'O', '\u{0301}'), ('Ỏ', 'O', '\u{0309}'), ('Õ', 'O', '\u{0303}'), ('Ọ', 'O', '\u{0323}'),
+            ('ù', 'u', '\u{0300}'), ('ú', 'u', '\u{0301}'), ('ủ', 'u', '\u{0309}'), ('ũ', 'u', '\u{0303}'), ('ụ', 'u', '\u{0323}'),
+            ('Ù', 'U', '\u{0300}'), ('Ú', 'U', '\u{0301}'), ('Ủ', 'U', '\u{0309}'), ('Ũ', 'U', '\u{0303}'), ('Ụ', 'U', '\u{0323}'),
+            ('ỳ', 'y', '\u{0300}'), ('ý', 'y', '\u{0301}'), ('ỷ', 'y', '\u{0309}'), ('ỹ', 'y', '\u{0303}'), ('ỵ', 'y', '\u{0323}'),
+            ('Ỳ', 'Y', '\u{0300}'), ('Ý', 'Y', '\u{0301}'), ('Ỷ', 'Y', '\u{0309}'), ('Ỹ', 'Y', '\u{0303}'), ('Ỵ', 'Y', '\u{0323}'),
+        ];
+        map.iter().find(|(c, _, _)| *c == ch).map(|&(_, b, t)| (b, t))
+    }
+
     let mut out = String::with_capacity(s.len());
     let chars: Vec<char> = s.chars().collect();
     let mut i = 0usize;
@@ -266,6 +293,13 @@ pub fn normalize_vietnamese_nfc(s: &str) -> String {
                 tones.push(m);
             }
             i += 1;
+        }
+        // Handle precomposed toned vowel followed by combining shape (e.g. `á\u{0302}` -> `ấ`).
+        if !shapes.is_empty() {
+            if let Some((base, tone)) = decompose_toned(cur) {
+                cur = base;
+                tones.insert(0, tone);
+            }
         }
         let mut leftover = Vec::new();
         for m in shapes {
@@ -297,7 +331,7 @@ pub fn measure_text(text: &str, px_size: f32) -> (u32, u32) {
         let w = (text.chars().count() as f32 * px_size * 0.6).ceil().max(1.0) as u32;
         return (w, (px_size + top_pad).ceil().max(1.0) as u32);
     };
-    let scale = PxScale::from(px_size.max(8.0));
+    let scale = PxScale::from(px_size.max(4.0));
     let scaled = font.as_scaled(scale);
     let mut max_w = 0.0f32;
     let lines: Vec<&str> = text.split('\n').collect();
@@ -371,7 +405,7 @@ pub fn draw_text_rgba(
         return;
     };
 
-    let scale = PxScale::from(px_size.max(8.0));
+    let scale = PxScale::from(px_size.max(4.0));
     let scaled = font.as_scaled(scale);
     let ascent = scaled.ascent();
     let line_h = scaled.height().max(px_size);
@@ -878,7 +912,7 @@ pub fn apply_redactions_img(img: &DynamicImage, boxes: &[RedactBox]) -> DynamicI
                 let scale = (iw.max(ih) as f32 / 760.0).max(1.0);
                 let region = imageops::crop_imm(&canvas, x0, y0, rw, rh).to_image();
                 let sigma = (b.strength as f32 * scale).clamp(2.0, 120.0);
-                let blurred = imageops::blur(&region, sigma);
+                let blurred = imageops::fast_blur(&region, sigma);
                 imageops::replace(&mut canvas, &blurred, x0 as i64, y0 as i64);
             }
         }
@@ -899,18 +933,24 @@ pub fn apply_redactions(
     Ok(out_path)
 }
 
-pub fn apply_beautify_img(
+pub fn apply_beautify_img_scaled(
     img: &DynamicImage,
     padding: u32,
     radius: u32,
     shadow: bool,
     window_dots: bool,
     bg: BeautifyBg,
+    ui_scale: f32,
 ) -> DynamicImage {
     let shot = img.to_rgba8();
     let (sw, sh) = shot.dimensions();
-    let pad = padding.clamp(12, 240);
-    let bar_h = if window_dots { 34u32 } else { 0u32 };
+    let s = ui_scale.clamp(0.15, 2.0);
+    let pad = padding.clamp(4, 240);
+    let bar_h = if window_dots {
+        ((34.0 * s).round() as u32).max(10)
+    } else {
+        0u32
+    };
     let card_w = sw;
     let card_h = sh + bar_h;
     let cw = card_w + pad * 2;
@@ -957,14 +997,25 @@ pub fn apply_beautify_img(
     };
 
     if shadow {
-        let off_y = (pad as f32 * 0.25).round().max(6.0) as i32;
-        let spread = (pad as f32 * 0.45).round().max(12.0);
+        let off_y = (pad as f32 * 0.22).round().max(2.0) as i32;
+        let spread = (pad as f32 * 0.45).round().clamp(4.0, pad as f32);
         let sx0 = (pad as i32 - spread as i32).max(0) as u32;
         let sy0 = (pad as i32 + off_y - spread as i32).max(0) as u32;
         let sx1 = (pad + card_w + spread as u32).min(cw);
         let sy1 = ((pad + card_h) as i32 + off_y + spread as i32).clamp(0, ch as i32) as u32;
         for py in sy0..sy1 {
             for px in sx0..sx1 {
+                // Skip pixels inside the rounded card so transparent screenshots aren't darkened.
+                let inside = is_inside_rounded(
+                    (px as i32 - pad as i32) as f32 + 0.5,
+                    (py as i32 - pad as i32) as f32 + 0.5,
+                    card_w as f32,
+                    card_h as f32,
+                    rad,
+                );
+                if inside >= 0.999 {
+                    continue;
+                }
                 let lx = (px as f32 - pad as f32).clamp(0.0, card_w as f32);
                 let ly = (py as f32 - (pad as i32 + off_y) as f32).clamp(0.0, card_h as f32);
                 let dx = (px as f32 - pad as f32 - lx).abs();
@@ -972,7 +1023,7 @@ pub fn apply_beautify_img(
                 let dist = (dx * dx + dy * dy).sqrt();
                 if dist < spread {
                     let t = 1.0 - dist / spread;
-                    blend_pixel(canvas.get_pixel_mut(px, py), 0, 0, 0, t * t * 0.42);
+                    blend_pixel(canvas.get_pixel_mut(px, py), 0, 0, 0, t * t * 0.42 * (1.0 - inside));
                 }
             }
         }
@@ -1003,24 +1054,30 @@ pub fn apply_beautify_img(
     if window_dots {
         let dot_colors = [[255, 95, 86], [255, 189, 46], [39, 201, 63]];
         let cy = (pad + bar_h / 2) as f32;
+        let dot_r = (6.0 * s).max(2.0);
+        let step_x = (20.0 * s).max(6.0);
+        let start_x = (18.0 * s).max(6.0);
+        let box_r = dot_r.ceil() as i32 + 1;
         for (i, col) in dot_colors.iter().enumerate() {
-            let cx = (pad + 18 + i as u32 * 20) as f32;
-            for py in (cy as u32 - 7)..=(cy as u32 + 7) {
-                for px in (cx as u32 - 7)..=(cx as u32 + 7) {
-                    if px < cw && py < ch {
-                        let d = ((px as f32 + 0.5 - cx).powi(2) + (py as f32 + 0.5 - cy).powi(2)).sqrt();
-                        if d < 6.0 {
-                            let card_cov = is_inside_rounded(
-                                (px as i32 - pad as i32) as f32 + 0.5,
-                                (py as i32 - pad as i32) as f32 + 0.5,
-                                card_w as f32,
-                                card_h as f32,
-                                rad,
-                            );
-                            let cov = (6.0 - d).clamp(0.0, 1.0) * card_cov;
-                            if cov > 0.001 {
-                                blend_pixel(canvas.get_pixel_mut(px, py), col[0], col[1], col[2], cov);
-                            }
+            let cx = pad as f32 + start_x + i as f32 * step_x;
+            let py0 = (cy.floor() as i32 - box_r).max(0) as u32;
+            let py1 = (cy.ceil() as i32 + box_r).min(ch as i32 - 1) as u32;
+            let px0 = (cx.floor() as i32 - box_r).max(0) as u32;
+            let px1 = (cx.ceil() as i32 + box_r).min(cw as i32 - 1) as u32;
+            for py in py0..=py1 {
+                for px in px0..=px1 {
+                    let d = ((px as f32 + 0.5 - cx).powi(2) + (py as f32 + 0.5 - cy).powi(2)).sqrt();
+                    if d < dot_r {
+                        let card_cov = is_inside_rounded(
+                            (px as i32 - pad as i32) as f32 + 0.5,
+                            (py as i32 - pad as i32) as f32 + 0.5,
+                            card_w as f32,
+                            card_h as f32,
+                            rad,
+                        );
+                        let cov = (dot_r - d).clamp(0.0, 1.0) * card_cov;
+                        if cov > 0.001 {
+                            blend_pixel(canvas.get_pixel_mut(px, py), col[0], col[1], col[2], cov);
                         }
                     }
                 }
@@ -1029,6 +1086,17 @@ pub fn apply_beautify_img(
     }
 
     DynamicImage::ImageRgba8(canvas)
+}
+
+pub fn apply_beautify_img(
+    img: &DynamicImage,
+    padding: u32,
+    radius: u32,
+    shadow: bool,
+    window_dots: bool,
+    bg: BeautifyBg,
+) -> DynamicImage {
+    apply_beautify_img_scaled(img, padding, radius, shadow, window_dots, bg, 1.0)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1064,15 +1132,25 @@ pub fn apply_pixel_art_img(img: &DynamicImage, block_size: u32, palette_colors: 
         }
     }
     if !opaque_samples.is_empty() {
-        let nq = NeuQuant::new(10, colors, &opaque_samples);
-        for px in small.pixels_mut() {
-            if px[3] < 128 {
-                px.0 = [0, 0, 0, 0];
-            } else {
-                let a = px[3];
-                let mut rgb_px = [px[0], px[1], px[2], 255];
-                nq.map_pixel(&mut rgb_px);
-                px.0 = [rgb_px[0], rgb_px[1], rgb_px[2], a];
+        let opaque_count = opaque_samples.len() / 4;
+        if opaque_count <= colors {
+            for px in small.pixels_mut() {
+                if px[3] < 128 {
+                    px.0 = [0, 0, 0, 0];
+                }
+            }
+        } else {
+            let sample_fac = 10.min(opaque_count as i32).max(1);
+            let nq = NeuQuant::new(sample_fac, colors, &opaque_samples);
+            for px in small.pixels_mut() {
+                if px[3] < 128 {
+                    px.0 = [0, 0, 0, 0];
+                } else {
+                    let a = px[3];
+                    let mut rgb_px = [px[0], px[1], px[2], 255];
+                    nq.map_pixel(&mut rgb_px);
+                    px.0 = [rgb_px[0], rgb_px[1], rgb_px[2], a];
+                }
             }
         }
     } else {

@@ -203,6 +203,7 @@ pub fn primary_work_area() -> Option<(f32, f32)> {
             pv_param: *mut c_void,
             f_win_ini: u32,
         ) -> i32;
+        fn GetDpiForSystem() -> u32;
     }
     unsafe {
         let mut r = Rect {
@@ -212,8 +213,10 @@ pub fn primary_work_area() -> Option<(f32, f32)> {
             bottom: 0,
         };
         if SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut r as *mut _ as *mut c_void, 0) != 0 {
-            let w = (r.right - r.left) as f32;
-            let h = (r.bottom - r.top) as f32;
+            let dpi = GetDpiForSystem();
+            let scale = if dpi >= 96 { dpi as f32 / 96.0 } else { 1.0 };
+            let w = ((r.right - r.left) as f32) / scale;
+            let h = ((r.bottom - r.top) as f32) / scale;
             if w >= 640.0 && h >= 480.0 {
                 return Some((w, h));
             }
@@ -593,55 +596,81 @@ pub fn is_dev_target_dir(dir: &Path) -> bool {
     })
 }
 
-fn dir_is_writable(dir: &Path) -> bool {
+pub fn dir_is_writable(dir: &Path) -> bool {
+    static PROBE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if fs::create_dir_all(dir).is_err() {
         return false;
     }
-    let probe = dir.join(format!(".hustfy-write-probe-{}", std::process::id()));
+    let seq = PROBE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let probe = dir.join(format!(".hustfy-write-probe-{}-{}", std::process::id(), seq));
     let ok = File::create(&probe).is_ok();
     let _ = fs::remove_file(&probe);
     ok
 }
 
 pub fn resolve_data_dir() -> PathBuf {
-    if let Some(dir) = exe_dir() {
-        if !is_dev_target_dir(&dir)
-            && (dir.join("data").is_dir() || dir.join("hustfy.portable").is_file())
-        {
-            let cand = dir.join("data");
-            if dir_is_writable(&cand) {
-                return cand;
+    static CACHED_DATA_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    CACHED_DATA_DIR
+        .get_or_init(|| {
+            if let Some(dir) = exe_dir() {
+                if !is_dev_target_dir(&dir)
+                    && (dir.join("data").is_dir() || dir.join("hustfy.portable").is_file())
+                {
+                    let cand = dir.join("data");
+                    if dir_is_writable(&cand) {
+                        return cand;
+                    }
+                }
             }
-        }
-    }
-    ProjectDirs::from("com", "hustfy", "desktop")
-        .map(|p| p.data_dir().to_path_buf())
-        .unwrap_or_else(|| PathBuf::from(".hustfy-data"))
+            ProjectDirs::from("com", "hustfy", "desktop")
+                .map(|p| p.data_dir().to_path_buf())
+                .unwrap_or_else(|| PathBuf::from(".hustfy-data"))
+        })
+        .clone()
+}
+
+fn writable_exe_tools_dir() -> Option<PathBuf> {
+    static CACHED_EXE_TOOLS: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    CACHED_EXE_TOOLS
+        .get_or_init(|| {
+            let dir = exe_dir()?;
+            if is_dev_target_dir(&dir) {
+                return None;
+            }
+            let cand = dir.join("tools");
+            dir_is_writable(&cand).then_some(cand)
+        })
+        .clone()
 }
 
 pub fn resolve_tools_dir(app_data_dir: &Path) -> PathBuf {
-    if let Some(dir) = exe_dir() {
-        if !is_dev_target_dir(&dir) {
-            let cand = dir.join("tools");
-            if dir_is_writable(&cand) {
-                return cand;
-            }
-        }
+    if let Some(cand) = writable_exe_tools_dir() {
+        return cand;
     }
     app_data_dir.join("tools")
 }
 
 pub fn bundled_tool_search_dirs(app_data_dir: Option<&Path>) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
-    if let Some(dir) = exe_dir() {
-        if !is_dev_target_dir(&dir) {
-            dirs.push(dir.join("tools"));
-        }
+    let exe_tools_writable = writable_exe_tools_dir();
+    if let Some(ref w) = exe_tools_writable {
+        dirs.push(w.clone());
     }
+    // Prefer writable app_data_dir\tools ahead of read-only exe_dir\tools so updates aren't shadowed.
     if let Some(data) = app_data_dir {
         let cand = data.join("tools");
         if !dirs.contains(&cand) {
             dirs.push(cand);
+        }
+    }
+    if exe_tools_writable.is_none() {
+        if let Some(dir) = exe_dir() {
+            if !is_dev_target_dir(&dir) {
+                let cand = dir.join("tools");
+                if !dirs.contains(&cand) {
+                    dirs.push(cand);
+                }
+            }
         }
     }
     dirs

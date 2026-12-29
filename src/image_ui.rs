@@ -242,9 +242,10 @@ pub enum ImageMessage {
 
     // Execute & Results
     Run,
+    ToggleCombinePreview,
     TaskDone {
         session: u64,
-        res: Result<Vec<ToolResultSummary>, String>,
+        res: Result<(Vec<ToolResultSummary>, Vec<String>), String>,
     },
     TextOutputReady {
         session: u64,
@@ -319,6 +320,7 @@ pub struct ImageWorkspace {
     combine_mode: String,
     combine_cols: String,
     combine_spacing: String,
+    combine_show_preview: bool,
 
     // Edit
     wm_kind: String,
@@ -374,6 +376,11 @@ pub struct ImageWorkspace {
     compare_view: String,
     compare_split: f32,
     compare_opacity: f32,
+    compare_a_working: Option<Arc<image::DynamicImage>>,
+    compare_b_working: Option<Arc<image::DynamicImage>>,
+    compare_b_fitted: Option<(u32, u32, Vec<u8>)>,
+    compare_b_overlay_handle: Option<iced_image::Handle>,
+    compare_split_handle: Option<iced_image::Handle>,
     compare_diff: Option<(iced_image::Handle, u32, u32)>,
     compare_similarity: Option<f32>,
     svg_color_mode: bool,
@@ -485,7 +492,25 @@ fn file_matches_tool(id: ToolId, path: &std::path::Path) -> bool {
         ToolId::GifCompress | ToolId::GifFrameExtractor => ext == "gif",
         ToolId::GifMaker => matches!(
             ext.as_str(),
-            "png" | "jpg" | "jpeg" | "webp" | "bmp" | "mp4" | "mov" | "mkv" | "webm" | "avi"
+            "png"
+                | "jpg"
+                | "jpeg"
+                | "webp"
+                | "bmp"
+                | "tiff"
+                | "tif"
+                | "heic"
+                | "heif"
+                | "avif"
+                | "svg"
+                | "mp4"
+                | "mov"
+                | "mkv"
+                | "webm"
+                | "avi"
+                | "m4v"
+                | "flv"
+                | "wmv"
         ),
         ToolId::QrCode | ToolId::UrlToImage => false,
         _ => matches!(
@@ -609,6 +634,7 @@ impl ImageWorkspace {
             combine_mode: "Horizontal".into(),
             combine_cols: "2".into(),
             combine_spacing: "12".into(),
+            combine_show_preview: false,
 
             wm_kind: "Text".into(),
             wm_text: "© Hustfy".into(),
@@ -661,6 +687,11 @@ impl ImageWorkspace {
             compare_view: "Split".into(),
             compare_split: 0.5,
             compare_opacity: 0.5,
+            compare_a_working: None,
+            compare_b_working: None,
+            compare_b_fitted: None,
+            compare_b_overlay_handle: None,
+            compare_split_handle: None,
             compare_diff: None,
             compare_similarity: None,
             svg_color_mode: true,
@@ -688,19 +719,111 @@ impl ImageWorkspace {
         self.active_tool.is_some()
     }
 
+    pub fn is_busy(&self) -> bool {
+        self.busy
+    }
+
+    pub fn set_error(&mut self, msg: String) {
+        self.error = Some(msg);
+    }
+
     pub fn is_installing_ai(&self) -> bool {
         self.ai_installing.is_some()
+    }
+
+    fn fit_contain_rgba(src: &image::DynamicImage, tw: u32, th: u32) -> Vec<u8> {
+        let mut canvas = image::RgbaImage::new(tw.max(1), th.max(1));
+        if src.width() == 0 || src.height() == 0 {
+            return canvas.into_raw();
+        }
+        let scale = (tw as f32 / src.width() as f32).min(th as f32 / src.height() as f32);
+        let rw = ((src.width() as f32 * scale).round() as u32).clamp(1, tw.max(1));
+        let rh = ((src.height() as f32 * scale).round() as u32).clamp(1, th.max(1));
+        let resized = if rw == src.width() && rh == src.height() {
+            src.to_rgba8()
+        } else {
+            src.resize_exact(rw, rh, image::imageops::FilterType::Triangle).to_rgba8()
+        };
+        let ox = ((tw.saturating_sub(rw)) / 2) as i64;
+        let oy = ((th.saturating_sub(rh)) / 2) as i64;
+        image::imageops::overlay(&mut canvas, &resized, ox, oy);
+        canvas.into_raw()
+    }
+
+    fn rebuild_compare_buffers(&mut self) {
+        let (Some(a), Some(b)) = (&self.compare_a_working, &self.compare_b_working) else {
+            self.compare_b_fitted = None;
+            self.compare_b_overlay_handle = None;
+            self.compare_split_handle = None;
+            return;
+        };
+        let (aw, ah) = (a.width(), a.height());
+        let b_rgba = Self::fit_contain_rgba(b.as_ref(), aw, ah);
+        self.compare_b_overlay_handle = Some(iced_image::Handle::from_rgba(aw, ah, b_rgba.clone()));
+        self.compare_b_fitted = Some((aw, ah, b_rgba));
+        self.rebuild_compare_split();
+    }
+
+    fn rebuild_compare_split(&mut self) {
+        let (Some(a), Some((bw, bh, b_rgba))) = (&self.compare_a_working, &self.compare_b_fitted) else {
+            self.compare_split_handle = None;
+            return;
+        };
+        let aw = a.width();
+        let ah = a.height();
+        if aw != *bw || ah != *bh || aw == 0 || ah == 0 {
+            self.compare_split_handle = None;
+            return;
+        }
+        let a_rgba = a.to_rgba8();
+        let a_raw = a_rgba.as_raw();
+        let split_px = ((self.compare_split.clamp(0.0, 1.0) * aw as f32).round() as usize).min(aw as usize);
+        let row_bytes = aw as usize * 4;
+        let left_bytes = split_px * 4;
+        let mut out = vec![0u8; row_bytes * ah as usize];
+        for y in 0..ah as usize {
+            let off = y * row_bytes;
+            if left_bytes > 0 {
+                out[off..off + left_bytes].copy_from_slice(&a_raw[off..off + left_bytes]);
+            }
+            if left_bytes < row_bytes {
+                out[off + left_bytes..off + row_bytes]
+                    .copy_from_slice(&b_rgba[off + left_bytes..off + row_bytes]);
+            }
+        }
+        self.compare_split_handle = Some(iced_image::Handle::from_rgba(aw, ah, out));
     }
 
     pub fn reload_active_previews(&mut self) -> Task<ImageMessage> {
         let Some(tool) = self.active_tool else {
             return Task::none();
         };
+        let mut tasks = Vec::new();
         if tool == ToolId::QrCode || !self.files.is_empty() {
-            self.run_tool_loaders(tool)
-        } else {
-            Task::none()
+            tasks.push(self.run_tool_loaders(tool));
         }
+        if tool == ToolId::Compare && self.files.is_empty() {
+            if let Some(b_path) = self.second_file.clone() {
+                tasks.push(self.load_second_preview(b_path));
+            }
+        }
+        if tool == ToolId::Watermark && self.cached_wm_logo.is_none() {
+            if let Some(lp) = self.logo_file.clone() {
+                tasks.push(Task::perform(
+                    async move {
+                        let lp_ret = lp.clone();
+                        let res = tokio::task::spawn_blocking(move || {
+                            image_tools::load_image_oriented(&lp).map(Arc::new)
+                        })
+                        .await
+                        .unwrap_or_else(|e| Err(e.to_string()));
+                        (lp_ret, res)
+                    },
+                    |(path, res)| ImageMessage::WmLogoLoaded { path, res },
+                ));
+            }
+        }
+        Task::batch(tasks)
     }
 
     pub fn release_memory(&mut self) {
@@ -711,6 +834,11 @@ impl ImageWorkspace {
         self.cached_wm_logo = None;
         self.preview_handle = None;
         self.second_handle = None;
+        self.compare_a_working = None;
+        self.compare_b_working = None;
+        self.compare_b_fitted = None;
+        self.compare_b_overlay_handle = None;
+        self.compare_split_handle = None;
         self.compare_diff = None;
         self.compare_similarity = None;
     }
@@ -731,8 +859,7 @@ impl ImageWorkspace {
     }
 
     pub fn on_tool_install_progress(&mut self, name: String, progress: f32, stage: String) {
-        if matches!(name.as_str(), "Remove Background" | "Upscale AI") {
-            self.ai_installing = Some(name);
+        if self.ai_installing.as_deref() == Some(name.as_str()) {
             self.ai_install_progress = progress;
             self.ai_install_stage = stage;
         }
@@ -749,7 +876,7 @@ impl ImageWorkspace {
                 "pdf" => ToolId::PdfToImages,
                 "gif" => ToolId::GifCompress,
                 "svg" => ToolId::SvgCompress,
-                "mp4" | "mov" | "mkv" | "webm" | "avi" => ToolId::GifMaker,
+                "mp4" | "mov" | "mkv" | "webm" | "avi" | "m4v" | "flv" | "wmv" => ToolId::GifMaker,
                 _ => ToolId::Compress,
             };
             self.active_tool = Some(target);
@@ -814,6 +941,7 @@ impl ImageWorkspace {
             return Task::none();
         }
         if tool == ToolId::Compare {
+            self.tool_session_seq = self.tool_session_seq.wrapping_add(1);
             self.error = None;
             self.results.clear();
             if filtered.len() >= 2 {
@@ -844,6 +972,8 @@ impl ImageWorkspace {
         } else {
             self.files = vec![filtered[0].clone()];
         }
+        self.tool_session_seq = self.tool_session_seq.wrapping_add(1);
+        self.combine_show_preview = false;
         self.error = None;
         self.results.clear();
         self.text_output.clear();
@@ -909,7 +1039,10 @@ impl ImageWorkspace {
             ));
             return Task::batch(tasks);
         }
-        if !matches!(tool, ToolId::SvgCompress | ToolId::UrlToImage) {
+        if !matches!(tool, ToolId::SvgCompress | ToolId::UrlToImage)
+            && !(tool == ToolId::Combine && !self.combine_show_preview)
+            && !(tool == ToolId::Base64 && self.b64_mode == "Decode")
+        {
             tasks.push(self.refresh_preview());
         }
         if tool == ToolId::ColorPicker {
@@ -1108,19 +1241,20 @@ impl ImageWorkspace {
                         ToolId::BlurRedact => edit::apply_redactions_img(working, &redact_boxes),
                         ToolId::ScreenshotBeautifier => {
                             let scale = working.width() as f32 / orig_w.max(1) as f32;
-                            let p_pad = ((beautify_pad as f32 * scale).round() as u32).max(12);
+                            let p_pad = ((beautify_pad as f32 * scale).round() as u32).max(4);
                             let p_rad = if beautify_radius == 0 {
                                 0
                             } else {
                                 ((beautify_radius as f32 * scale).round() as u32).max(1)
                             };
-                            edit::apply_beautify_img(
+                            edit::apply_beautify_img_scaled(
                                 working,
                                 p_pad,
                                 p_rad,
                                 beautify_shadow,
                                 beautify_dots,
                                 beautify_bg,
+                                scale,
                             )
                         }
                         ToolId::Watermark => {
@@ -1228,6 +1362,8 @@ impl ImageWorkspace {
             }
             ImageMessage::OpenTool(id) => {
                 self.tool_session_seq = self.tool_session_seq.wrapping_add(1);
+                self.preview_seq = self.preview_seq.wrapping_add(1);
+                self.second_preview_seq = self.second_preview_seq.wrapping_add(1);
                 self.busy = false;
                 self.active_tool = Some(id);
                 self.error = None;
@@ -1237,14 +1373,18 @@ impl ImageWorkspace {
                 self.preview_handle = None;
                 self.preview_in_flight = false;
                 self.preview_dirty = false;
+                self.color_full_rgba = None;
+                self.compare_a_working = None;
+                self.compare_b_working = None;
+                self.compare_b_fitted = None;
+                self.compare_b_overlay_handle = None;
+                self.compare_split_handle = None;
                 self.compare_diff = None;
                 self.compare_similarity = None;
+                self.combine_show_preview = false;
                 self.pdf_page_count = None;
                 if id == ToolId::DateStamp && self.wm_pos == WatermarkPos::Tiled.label() {
                     self.wm_pos = WatermarkPos::BottomRight.label().into();
-                }
-                if id == ToolId::Crop {
-                    self.sync_crop_inputs();
                 }
                 self.opt_format = default_format_for_tool(id).into();
                 self.files.retain(|p| file_matches_tool(id, p));
@@ -1253,6 +1393,24 @@ impl ImageWorkspace {
                 }
                 if self.files.is_empty() {
                     self.cached_working = None;
+                    self.picked_point = None;
+                    self.picked_color = None;
+                    self.palette.clear();
+                    self.orig_size = (0, 0);
+                    self.preview_size = (0, 0);
+                }
+                if id == ToolId::Crop {
+                    if self.orig_size.0 > 0 {
+                        if let Some(ratio) = self.crop_aspect_ratio() {
+                            self.crop_rect = image_canvas::snap_crop_to_aspect(
+                                self.crop_rect,
+                                ratio,
+                                self.orig_size.0,
+                                self.orig_size.1.max(1),
+                            );
+                        }
+                    }
+                    self.sync_crop_inputs();
                 }
                 let mut tasks = Vec::new();
                 if id == ToolId::Ocr {
@@ -1284,10 +1442,13 @@ impl ImageWorkspace {
             }
             ImageMessage::BackToHub => {
                 self.tool_session_seq = self.tool_session_seq.wrapping_add(1);
+                self.preview_seq = self.preview_seq.wrapping_add(1);
+                self.second_preview_seq = self.second_preview_seq.wrapping_add(1);
                 self.busy = false;
                 self.active_tool = None;
                 self.error = None;
                 self.results.clear();
+                self.combine_show_preview = false;
                 self.release_memory();
                 Task::none()
             }
@@ -1309,8 +1470,9 @@ impl ImageWorkspace {
                             ToolId::GifMaker => dialog.add_filter(
                                 "Images / Video",
                                 &[
-                                    "png", "jpg", "jpeg", "webp", "bmp", "mp4", "mov", "mkv",
-                                    "webm", "avi",
+                                    "png", "jpg", "jpeg", "webp", "bmp", "tiff", "tif", "heic",
+                                    "heif", "avif", "svg", "mp4", "mov", "mkv", "webm", "avi",
+                                    "m4v", "flv", "wmv",
                                 ],
                             ),
                             _ => dialog.add_filter(
@@ -1363,6 +1525,7 @@ impl ImageWorkspace {
             ),
             ImageMessage::FilesPicked(paths) => self.ingest_files(paths),
             ImageMessage::SecondFilePicked(Some(p)) => {
+                self.tool_session_seq = self.tool_session_seq.wrapping_add(1);
                 let load_b = self.load_second_preview(p);
                 if self.files.is_empty() {
                     load_b
@@ -1403,12 +1566,14 @@ impl ImageWorkspace {
             ImageMessage::MoveFileUp(idx) => {
                 if idx > 0 && idx < self.files.len() {
                     self.files.swap(idx, idx - 1);
+                    self.combine_show_preview = false;
                 }
                 Task::none()
             }
             ImageMessage::MoveFileDown(idx) => {
                 if idx + 1 < self.files.len() {
                     self.files.swap(idx, idx + 1);
+                    self.combine_show_preview = false;
                 }
                 Task::none()
             }
@@ -1416,19 +1581,51 @@ impl ImageWorkspace {
                 if idx < self.files.len() {
                     self.files.remove(idx);
                 }
+                self.combine_show_preview = false;
                 if self.files.is_empty() {
+                    self.preview_seq = self.preview_seq.wrapping_add(1);
+                    self.tool_session_seq = self.tool_session_seq.wrapping_add(1);
                     self.preview_handle = None;
+                    self.cached_working = None;
+                    self.orig_size = (0, 0);
+                    self.preview_size = (0, 0);
+                    self.color_full_rgba = None;
+                    self.picked_point = None;
+                    self.picked_color = None;
+                    self.palette.clear();
+                    self.compare_a_working = None;
+                    self.compare_b_fitted = None;
+                    self.compare_b_overlay_handle = None;
+                    self.compare_split_handle = None;
+                    self.compare_diff = None;
+                    self.compare_similarity = None;
+                    self.results.clear();
                     self.exif_rows.clear();
+                    self.text_output.clear();
+                    self.redact_boxes.clear();
+                    self.pdf_page_count = None;
+                    self.error = None;
+                    return Task::none();
+                }
+                if self.active_tool == Some(ToolId::Combine) {
                     return Task::none();
                 }
                 self.refresh_preview()
             }
             ImageMessage::ClearFiles => {
                 self.tool_session_seq = self.tool_session_seq.wrapping_add(1);
+                self.preview_seq = self.preview_seq.wrapping_add(1);
+                self.second_preview_seq = self.second_preview_seq.wrapping_add(1);
                 self.busy = false;
                 self.files.clear();
                 self.second_file = None;
                 self.second_orig_size = (0, 0);
+                self.orig_size = (0, 0);
+                self.preview_size = (0, 0);
+                self.picked_point = None;
+                self.picked_color = None;
+                self.palette.clear();
+                self.combine_show_preview = false;
                 self.pdf_page_count = None;
                 self.exif_rows.clear();
                 self.results.clear();
@@ -1454,6 +1651,10 @@ impl ImageWorkspace {
                                         oh.max(1),
                                     );
                                 }
+                            }
+                            if self.active_tool == Some(ToolId::Compare) {
+                                self.compare_a_working = Some(Arc::clone(&img));
+                                self.rebuild_compare_buffers();
                             }
                             self.sync_crop_inputs();
                             self.cached_working = Some((path, img, ow, oh));
@@ -1559,11 +1760,17 @@ impl ImageWorkspace {
                     if let Ok(bmp) = res {
                         self.second_size = (bmp.width, bmp.height);
                         self.second_orig_size = (bmp.orig_width, bmp.orig_height);
+                        if let Some(rgba) =
+                            image::RgbaImage::from_raw(bmp.width, bmp.height, bmp.rgba.clone())
+                        {
+                            self.compare_b_working = Some(Arc::new(image::DynamicImage::ImageRgba8(rgba)));
+                        }
                         self.second_handle = Some(iced_image::Handle::from_rgba(
                             bmp.width,
                             bmp.height,
                             bmp.rgba,
                         ));
+                        self.rebuild_compare_buffers();
                     }
                 }
                 Task::none()
@@ -1649,6 +1856,7 @@ impl ImageWorkspace {
                 }
                 CanvasEvent::CompareSplitChanged(v) => {
                     self.compare_split = v.clamp(0.0, 1.0);
+                    self.rebuild_compare_split();
                     Task::none()
                 }
             },
@@ -1790,47 +1998,57 @@ impl ImageWorkspace {
                 }
                 let iw = ow as f32;
                 let ih = oh as f32;
-                let x = self.crop_rect[0] * iw;
-                let y = self.crop_rect[1] * ih;
-                let w = (self.crop_rect[2] * iw).max(8.0);
-                let h = (self.crop_rect[3] * ih).max(8.0);
+                let min_x = 8.0_f32.min(iw);
+                let min_y = 8.0_f32.min(ih);
+                let x = (self.crop_rect[0] * iw).clamp(0.0, (iw - min_x).max(0.0));
+                let y = (self.crop_rect[1] * ih).clamp(0.0, (ih - min_y).max(0.0));
+                let w = (self.crop_rect[2] * iw).clamp(min_x, (iw - x).max(min_x));
+                let h = (self.crop_rect[3] * ih).clamp(min_y, (ih - y).max(min_y));
                 match field {
                     'x' => {
                         let nx = (val as f32).clamp(0.0, (iw - w).max(0.0));
-                        self.crop_rect = [nx / iw, y / ih, w / iw, h / ih];
+                        self.crop_rect = [nx / iw, y / ih, (w / iw).min(1.0), (h / ih).min(1.0)];
                         self.crop_x_str = (nx.round() as u32).to_string();
                     }
                     'y' => {
                         let ny = (val as f32).clamp(0.0, (ih - h).max(0.0));
-                        self.crop_rect = [x / iw, ny / ih, w / iw, h / ih];
+                        self.crop_rect = [x / iw, ny / ih, (w / iw).min(1.0), (h / ih).min(1.0)];
                         self.crop_y_str = (ny.round() as u32).to_string();
                     }
                     'w' => {
-                        let mut nw = (val.max(8) as f32).min(iw - x);
+                        let avail_w = (iw - x).max(min_x);
+                        let mut nw = (val as f32).clamp(min_x, avail_w);
                         if let Some(ratio) = self.crop_aspect_ratio() {
-                            let mut nh = (nw / ratio).max(8.0);
-                            if y + nh > ih {
-                                nh = (ih - y).max(8.0);
-                                nw = (nh * ratio).min(iw - x).max(8.0);
+                            let avail_h = (ih - y).max(min_y);
+                            let mut nh = (nw / ratio).max(min_y);
+                            if nh > avail_h {
+                                nh = avail_h;
+                                nw = (nh * ratio).clamp(min_x, avail_w);
                             }
+                            self.crop_w_str = (nw.round() as u32).to_string();
                             self.crop_h_str = (nh.round() as u32).to_string();
-                            self.crop_rect = [x / iw, y / ih, nw / iw, nh / ih];
+                            self.crop_rect = [x / iw, y / ih, (nw / iw).min(1.0), (nh / ih).min(1.0)];
                         } else {
-                            self.crop_rect = [x / iw, y / ih, nw / iw, h / ih];
+                            self.crop_w_str = (nw.round() as u32).to_string();
+                            self.crop_rect = [x / iw, y / ih, (nw / iw).min(1.0), (h / ih).min(1.0)];
                         }
                     }
                     'h' => {
-                        let mut nh = (val.max(8) as f32).min(ih - y);
+                        let avail_h = (ih - y).max(min_y);
+                        let mut nh = (val as f32).clamp(min_y, avail_h);
                         if let Some(ratio) = self.crop_aspect_ratio() {
-                            let mut nw = (nh * ratio).max(8.0);
-                            if x + nw > iw {
-                                nw = (iw - x).max(8.0);
-                                nh = (nw / ratio).min(ih - y).max(8.0);
+                            let avail_w = (iw - x).max(min_x);
+                            let mut nw = (nh * ratio).max(min_x);
+                            if nw > avail_w {
+                                nw = avail_w;
+                                nh = (nw / ratio).clamp(min_y, avail_h);
                             }
                             self.crop_w_str = (nw.round() as u32).to_string();
-                            self.crop_rect = [x / iw, y / ih, nw / iw, nh / ih];
+                            self.crop_h_str = (nh.round() as u32).to_string();
+                            self.crop_rect = [x / iw, y / ih, (nw / iw).min(1.0), (nh / ih).min(1.0)];
                         } else {
-                            self.crop_rect = [x / iw, y / ih, w / iw, nh / ih];
+                            self.crop_h_str = (nh.round() as u32).to_string();
+                            self.crop_rect = [x / iw, y / ih, (w / iw).min(1.0), (nh / ih).min(1.0)];
                         }
                     }
                     _ => {}
@@ -1877,19 +2095,27 @@ impl ImageWorkspace {
             }
             ImageMessage::CombineModeChanged(s) => {
                 self.combine_mode = s;
+                self.combine_show_preview = false;
                 Task::none()
             }
             ImageMessage::CombineColsChanged(s) => {
                 self.combine_cols = s;
+                self.combine_show_preview = false;
                 Task::none()
             }
             ImageMessage::CombineSpacingChanged(s) => {
                 self.combine_spacing = s;
+                self.combine_show_preview = false;
                 Task::none()
             }
 
             // Edit
             ImageMessage::WatermarkKindChanged(s) => {
+                self.wm_scale = if s == "Logo" {
+                    self.wm_scale.clamp(5.0, 60.0)
+                } else {
+                    self.wm_scale.clamp(2.0, 30.0)
+                };
                 self.wm_kind = s;
                 self.refresh_preview()
             }
@@ -2046,6 +2272,13 @@ impl ImageWorkspace {
             // Utilities
             ImageMessage::QrTextChanged(s) => {
                 self.qr_text = s;
+                if self.qr_text.trim().is_empty() {
+                    self.preview_seq = self.preview_seq.wrapping_add(1);
+                    self.preview_handle = None;
+                    self.preview_in_flight = false;
+                    self.preview_dirty = false;
+                    return Task::none();
+                }
                 self.refresh_qr_preview()
             }
             ImageMessage::QrFgChanged(s) => {
@@ -2061,12 +2294,39 @@ impl ImageWorkspace {
                 Task::none()
             }
             ImageMessage::Base64ModeChanged(s) => {
-                self.b64_mode = s;
+                let was_mode = std::mem::replace(&mut self.b64_mode, s);
+                self.tool_session_seq = self.tool_session_seq.wrapping_add(1);
                 self.text_output.clear();
+                self.results.clear();
+                if self.b64_mode == "Decode" && was_mode != "Decode" {
+                    self.preview_seq = self.preview_seq.wrapping_add(1);
+                    self.preview_handle = None;
+                    self.cached_working = None;
+                    self.preview_in_flight = false;
+                    self.preview_dirty = false;
+                } else if self.b64_mode == "Encode" && was_mode != "Encode" {
+                    if let Some(first) = self.files.first().cloned() {
+                        let fmt = parse_b64_fmt(&self.b64_fmt);
+                        let session = self.tool_session_seq;
+                        let enc = Task::perform(
+                            async move {
+                                let res = tokio::task::spawn_blocking(move || {
+                                    utilities::encode_image_base64(&first, fmt)
+                                })
+                                .await
+                                .unwrap_or_else(|e| Err(e.to_string()));
+                                (session, res)
+                            },
+                            |(session, res)| ImageMessage::TextOutputReady { session, res },
+                        );
+                        return Task::batch([enc, self.refresh_preview()]);
+                    }
+                }
                 Task::none()
             }
             ImageMessage::Base64FormatChanged(s) => {
                 self.b64_fmt = s;
+                self.tool_session_seq = self.tool_session_seq.wrapping_add(1);
                 if let Some(first) = self.files.first().cloned() {
                     if self.b64_mode == "Encode" {
                         let fmt = parse_b64_fmt(&self.b64_fmt);
@@ -2122,8 +2382,13 @@ impl ImageWorkspace {
                 if session == self.tool_session_seq {
                     match res {
                         Ok((img, c, pal)) => {
+                            let sample = if let Some(pt) = self.picked_point {
+                                utilities::sample_color_at(img.as_ref(), pt[0], pt[1])
+                            } else {
+                                c
+                            };
                             self.color_full_rgba = Some((path, img));
-                            self.picked_color = Some(c);
+                            self.picked_color = Some(sample);
                             self.palette = pal;
                         }
                         Err(e) => self.error = Some(e),
@@ -2239,14 +2504,21 @@ impl ImageWorkspace {
             }
 
             ImageMessage::Run => self.run_tool_override(None),
+            ImageMessage::ToggleCombinePreview => {
+                self.combine_show_preview = !self.combine_show_preview;
+                Task::none()
+            }
             ImageMessage::TaskDone { session, res } => {
                 if session != self.tool_session_seq {
                     return Task::none();
                 }
                 self.busy = false;
                 match res {
-                    Ok(items) => {
-                        self.error = None;
+                    Ok((items, errs)) => {
+                        self.error = (!errs.is_empty()).then(|| errs.join("\n"));
+                        if self.active_tool == Some(ToolId::Combine) && !items.is_empty() {
+                            self.combine_show_preview = true;
+                        }
                         let preview_path = if matches!(
                             self.active_tool,
                             Some(
@@ -2264,7 +2536,21 @@ impl ImageWorkspace {
                                     .and_then(|s| s.to_str())
                                     .map(|s| s.to_ascii_lowercase())
                                     .unwrap_or_default();
-                                matches!(e.as_str(), "png" | "jpg" | "jpeg" | "webp" | "bmp" | "tiff" | "gif")
+                                matches!(
+                                    e.as_str(),
+                                    "png"
+                                        | "jpg"
+                                        | "jpeg"
+                                        | "webp"
+                                        | "bmp"
+                                        | "tiff"
+                                        | "tif"
+                                        | "gif"
+                                        | "svg"
+                                        | "ico"
+                                        | "qoi"
+                                        | "tga"
+                                )
                             })
                         } else {
                             None
@@ -2501,146 +2787,215 @@ impl ImageWorkspace {
 
         Task::perform(
             async move {
-                let res = tokio::task::spawn_blocking(move || -> Result<Vec<ToolResultSummary>, String> {
-                    let mut out = Vec::new();
-                    let push_path = |out: &mut Vec<ToolResultSummary>, p: PathBuf, detail: String| {
-                        let title = p
-                            .file_name()
-                            .and_then(|s| s.to_str())
-                            .unwrap_or("output")
-                            .to_string();
-                        out.push(ToolResultSummary {
-                            title,
-                            detail,
-                            path: p.to_string_lossy().to_string(),
-                        });
-                    };
+                let res = tokio::task::spawn_blocking(
+                    move || -> Result<(Vec<ToolResultSummary>, Vec<String>), String> {
+                        let mut out = Vec::new();
+                        let mut errs = Vec::new();
+                        let push_path =
+                            |out: &mut Vec<ToolResultSummary>, p: PathBuf, detail: String| {
+                                let title = p
+                                    .file_name()
+                                    .and_then(|s| s.to_str())
+                                    .unwrap_or("output")
+                                    .to_string();
+                                out.push(ToolResultSummary {
+                                    title,
+                                    detail,
+                                    path: p.to_string_lossy().to_string(),
+                                });
+                            };
+                        let record_err = |errs: &mut Vec<String>, f: &PathBuf, e: String| {
+                            let fname = f
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("file");
+                            errs.push(format!("{}: {}", fname, e));
+                        };
 
-                    match tool {
-                        ToolId::Compress => {
-                            for f in &files {
-                                let r = optimize::compress_image(f, &out_dir, Some(&opt_fmt), opt_q)?;
-                                let pct = r.saved_percent();
-                                let saved = if pct >= 0.0 {
-                                    format!("{} → {} (-{:.0}%)", fmt_bytes(r.original_bytes), fmt_bytes(r.output_bytes), pct)
-                                } else {
-                                    format!("{} → {} ({})", fmt_bytes(r.original_bytes), fmt_bytes(r.output_bytes), r.detail)
-                                };
-                                push_path(&mut out, r.output_path, saved);
+                        match tool {
+                            ToolId::Compress => {
+                                for f in &files {
+                                    match optimize::compress_image(f, &out_dir, Some(&opt_fmt), opt_q) {
+                                        Ok(r) => {
+                                            let pct = r.saved_percent();
+                                            let saved = if pct > 0.0 && !r.detail.contains("no FFmpeg") {
+                                                format!(
+                                                    "{} → {} (-{:.0}%)",
+                                                    fmt_bytes(r.original_bytes),
+                                                    fmt_bytes(r.output_bytes),
+                                                    pct
+                                                )
+                                            } else {
+                                                format!(
+                                                    "{} → {} ({})",
+                                                    fmt_bytes(r.original_bytes),
+                                                    fmt_bytes(r.output_bytes),
+                                                    r.detail
+                                                )
+                                            };
+                                            push_path(&mut out, r.output_path, saved);
+                                        }
+                                        Err(e) => record_err(&mut errs, f, e),
+                                    }
+                                }
                             }
-                        }
-                        ToolId::JpgSizeReducer => {
-                            for f in &files {
-                                let r = optimize::reduce_jpg_to_kb(f, &out_dir, target_kb)?;
+                            ToolId::JpgSizeReducer => {
+                                for f in &files {
+                                    match optimize::reduce_jpg_to_kb(f, &out_dir, target_kb) {
+                                        Ok(r) => {
+                                            push_path(
+                                                &mut out,
+                                                r.output_path,
+                                                format!(
+                                                    "{} → {} · {}",
+                                                    fmt_bytes(r.original_bytes),
+                                                    fmt_bytes(r.output_bytes),
+                                                    r.detail
+                                                ),
+                                            );
+                                        }
+                                        Err(e) => record_err(&mut errs, f, e),
+                                    }
+                                }
+                            }
+                            ToolId::GifCompress => {
+                                let r = optimize::compress_gif(&files[0], &out_dir, gif_colors, gif_scale)?;
                                 push_path(
                                     &mut out,
                                     r.output_path,
                                     format!("{} → {} · {}", fmt_bytes(r.original_bytes), fmt_bytes(r.output_bytes), r.detail),
                                 );
                             }
-                        }
-                        ToolId::GifCompress => {
-                            let r = optimize::compress_gif(&files[0], &out_dir, gif_colors, gif_scale)?;
-                            push_path(
-                                &mut out,
-                                r.output_path,
-                                format!("{} → {} · {}", fmt_bytes(r.original_bytes), fmt_bytes(r.output_bytes), r.detail),
-                            );
-                        }
-                        ToolId::SvgCompress => {
-                            for f in &files {
-                                let r = optimize::compress_svg(f, &out_dir)?;
-                                let pct = r.saved_percent().max(0.0);
-                                let detail = format!("{} → {} (-{:.0}%)", fmt_bytes(r.original_bytes), fmt_bytes(r.output_bytes), pct);
-                                push_path(&mut out, r.output_path, detail);
+                            ToolId::SvgCompress => {
+                                for f in &files {
+                                    match optimize::compress_svg(f, &out_dir) {
+                                        Ok(r) => {
+                                            let pct = r.saved_percent().max(0.0);
+                                            let detail = format!(
+                                                "{} → {} (-{:.0}%)",
+                                                fmt_bytes(r.original_bytes),
+                                                fmt_bytes(r.output_bytes),
+                                                pct
+                                            );
+                                            push_path(&mut out, r.output_path, detail);
+                                        }
+                                        Err(e) => record_err(&mut errs, f, e),
+                                    }
+                                }
                             }
-                        }
-                        ToolId::ExifMetadata => {
-                            for f in &files {
-                                let p = optimize::strip_exif_metadata(f, &out_dir)?;
-                                push_path(&mut out, p, "EXIF metadata stripped".into());
+                            ToolId::ExifMetadata => {
+                                for f in &files {
+                                    match optimize::strip_exif_metadata(f, &out_dir) {
+                                        Ok(p) => push_path(&mut out, p, "EXIF metadata stripped".into()),
+                                        Err(e) => record_err(&mut errs, f, e),
+                                    }
+                                }
                             }
-                        }
-                        ToolId::Resize => {
-                            for f in &files {
-                                let p = geometry::resize_image(
-                                    f,
+                            ToolId::Resize => {
+                                for f in &files {
+                                    match geometry::resize_image(
+                                        f,
+                                        &out_dir,
+                                        resize_w,
+                                        resize_h,
+                                        keep_aspect,
+                                        resize_pct,
+                                        Some(&opt_fmt),
+                                    ) {
+                                        Ok(p) => push_path(&mut out, p, "Resized".into()),
+                                        Err(e) => record_err(&mut errs, f, e),
+                                    }
+                                }
+                            }
+                            ToolId::Crop => {
+                                let p = geometry::crop_image(
+                                    &files[0],
                                     &out_dir,
-                                    resize_w,
-                                    resize_h,
-                                    keep_aspect,
-                                    resize_pct,
-                                    Some(&opt_fmt),
+                                    crop_rect[0],
+                                    crop_rect[1],
+                                    crop_rect[2],
+                                    crop_rect[3],
+                                    crop_circle,
+                                    &single_ext,
                                 )?;
-                                push_path(&mut out, p, "Resized".into());
+                                push_path(&mut out, p, if crop_circle { "Circle crop PNG".into() } else { "Cropped".into() });
                             }
-                        }
-                        ToolId::Crop => {
-                            let p = geometry::crop_image(
-                                &files[0],
-                                &out_dir,
-                                crop_rect[0],
-                                crop_rect[1],
-                                crop_rect[2],
-                                crop_rect[3],
-                                crop_circle,
-                                &single_ext,
-                            )?;
-                            push_path(&mut out, p, if crop_circle { "Circle crop PNG".into() } else { "Cropped".into() });
-                        }
-                        ToolId::RotateFlip => {
-                            for f in &files {
-                                let p = geometry::rotate_flip_image(f, &out_dir, rotate_deg, flip_h, flip_v, Some(&opt_fmt))?;
-                                push_path(&mut out, p, "Rotated / Flipped".into());
+                            ToolId::RotateFlip => {
+                                for f in &files {
+                                    match geometry::rotate_flip_image(
+                                        f,
+                                        &out_dir,
+                                        rotate_deg,
+                                        flip_h,
+                                        flip_v,
+                                        Some(&opt_fmt),
+                                    ) {
+                                        Ok(p) => push_path(&mut out, p, "Rotated / Flipped".into()),
+                                        Err(e) => record_err(&mut errs, f, e),
+                                    }
+                                }
                             }
-                        }
-                        ToolId::Straighten => {
-                            let p = geometry::straighten_image(&files[0], &out_dir, straighten_angle, straighten_crop, &single_ext)?;
-                            push_path(&mut out, p, format!("Straightened {:.1}°", straighten_angle));
-                        }
-                        ToolId::SplitGrid => {
-                            let p = geometry::split_image_grid(&files[0], &out_dir, split_rows, split_cols, &single_ext)?;
-                            push_path(&mut out, p, format!("{}×{} tiles ZIP", split_rows, split_cols));
-                        }
-                        ToolId::Combine => {
-                            let p = geometry::combine_images(&files, &out_dir, combine_layout, combine_spacing, [255, 255, 255, 0], &single_ext)?;
-                            push_path(&mut out, p, format!("Combined {} images", files.len()));
-                        }
-                        ToolId::Watermark => {
-                            let mode = if wm_kind == "Logo" {
-                                if let Some(arc_im) = wm_logo_img {
-                                    WatermarkMode::LogoImage(arc_im)
+                            ToolId::Straighten => {
+                                let p = geometry::straighten_image(&files[0], &out_dir, straighten_angle, straighten_crop, &single_ext)?;
+                                push_path(&mut out, p, format!("Straightened {:.1}°", straighten_angle));
+                            }
+                            ToolId::SplitGrid => {
+                                let p = geometry::split_image_grid(&files[0], &out_dir, split_rows, split_cols, &single_ext)?;
+                                push_path(&mut out, p, format!("{}×{} tiles ZIP", split_rows, split_cols));
+                            }
+                            ToolId::Combine => {
+                                let p = geometry::combine_images(&files, &out_dir, combine_layout, combine_spacing, [255, 255, 255, 0], &single_ext)?;
+                                push_path(&mut out, p, format!("Combined {} images", files.len()));
+                            }
+                            ToolId::Watermark => {
+                                let mode = if wm_kind == "Logo" {
+                                    if let Some(arc_im) = wm_logo_img {
+                                        WatermarkMode::LogoImage(arc_im)
+                                    } else {
+                                        let lp = wm_logo
+                                            .ok_or_else(|| "Choose a logo image first".to_string())?;
+                                        // Decode once before the batch loop.
+                                        let loaded = image_tools::load_image_oriented(&lp)?;
+                                        WatermarkMode::LogoImage(Arc::new(loaded))
+                                    }
                                 } else {
-                                    WatermarkMode::Logo(
-                                        wm_logo
-                                            .ok_or_else(|| "Choose a logo image first".to_string())?,
-                                    )
+                                    if wm_text.trim().is_empty() {
+                                        return Err("Enter watermark text first".into());
+                                    }
+                                    WatermarkMode::Text(wm_text)
+                                };
+                                for f in &files {
+                                    match edit::watermark_image(
+                                        f,
+                                        &out_dir,
+                                        &mode,
+                                        wm_opacity,
+                                        wm_scale,
+                                        wm_pos,
+                                        wm_color,
+                                        &single_ext,
+                                    ) {
+                                        Ok(p) => push_path(&mut out, p, "Watermarked".into()),
+                                        Err(e) => record_err(&mut errs, f, e),
+                                    }
                                 }
-                            } else {
-                                if wm_text.trim().is_empty() {
-                                    return Err("Enter watermark text first".into());
+                            }
+                            ToolId::AddText => {
+                                if add_text_val.trim().is_empty() {
+                                    return Err("Enter caption text first".into());
                                 }
-                                WatermarkMode::Text(wm_text)
-                            };
-                            for f in &files {
-                                let p = edit::watermark_image(f, &out_dir, &mode, wm_opacity, wm_scale, wm_pos, wm_color, &single_ext)?;
-                                push_path(&mut out, p, "Watermarked".into());
+                                let p = edit::add_text_to_image(&files[0], &out_dir, &add_text_val, add_text_size, wm_color, add_text_x, add_text_y, add_text_backdrop, &single_ext)?;
+                                push_path(&mut out, p, "Text added".into());
                             }
-                        }
-                        ToolId::AddText => {
-                            if add_text_val.trim().is_empty() {
-                                return Err("Enter caption text first".into());
+                            ToolId::DateStamp => {
+                                let custom = (!date_custom.trim().is_empty()).then_some(date_custom.as_str());
+                                for f in &files {
+                                    match edit::add_date_stamp(f, &out_dir, custom, date_style, wm_pos, &single_ext) {
+                                        Ok(p) => push_path(&mut out, p, "Date stamped".into()),
+                                        Err(e) => record_err(&mut errs, f, e),
+                                    }
+                                }
                             }
-                            let p = edit::add_text_to_image(&files[0], &out_dir, &add_text_val, add_text_size, wm_color, add_text_x, add_text_y, add_text_backdrop, &single_ext)?;
-                            push_path(&mut out, p, "Text added".into());
-                        }
-                        ToolId::DateStamp => {
-                            let custom = (!date_custom.trim().is_empty()).then_some(date_custom.as_str());
-                            for f in &files {
-                                let p = edit::add_date_stamp(f, &out_dir, custom, date_style, wm_pos, &single_ext)?;
-                                push_path(&mut out, p, "Date stamped".into());
-                            }
-                        }
                         ToolId::ContrastDuotone => {
                             let p = edit::adjust_contrast_duotone(&files[0], &out_dir, tone_b, tone_c, tone_s, tone_duo, &single_ext)?;
                             push_path(&mut out, p, "Adjusted color/tone".into());
@@ -2739,7 +3094,7 @@ impl ImageWorkspace {
                         }
                         ToolId::ColorPicker | ToolId::Compare | ToolId::Ocr => {}
                     }
-                    Ok(out)
+                    Ok((out, errs))
                 })
                 .await
                 .unwrap_or_else(|e| Err(e.to_string()));
@@ -2892,7 +3247,9 @@ impl ImageWorkspace {
         .spacing(12)
         .align_y(Alignment::Center);
 
-        if !matches!(id, ToolId::QrCode | ToolId::UrlToImage) {
+        if !matches!(id, ToolId::QrCode | ToolId::UrlToImage)
+            && !(id == ToolId::Base64 && self.b64_mode == "Decode")
+        {
             if !self.files.is_empty() {
                 top = top.push(
                     button(text("Clear").size(11.5))
@@ -3064,6 +3421,23 @@ impl ImageWorkspace {
     fn view_preview_or_files(&self, id: ToolId, p: theme::Palette, dark: bool) -> Element<'_, ImageMessage> {
         if id == ToolId::ExifMetadata && !self.exif_rows.is_empty() {
             let mut list = Column::new().spacing(4).width(Length::Fill);
+            if self.files.len() > 1 {
+                let first_name = self
+                    .files
+                    .first()
+                    .and_then(|f| f.file_name())
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("file");
+                list = list.push(
+                    text(format!(
+                        "{} files queued — showing tags for {}",
+                        self.files.len(),
+                        first_name
+                    ))
+                    .size(11.0)
+                    .color(p.muted),
+                );
+            }
             for (k, v) in &self.exif_rows {
                 list = list.push(
                     row![
@@ -3112,7 +3486,7 @@ impl ImageWorkspace {
 
         if matches!(id, ToolId::Combine | ToolId::ImagesToPdf | ToolId::GifMaker)
             && !self.files.is_empty()
-            && !(id == ToolId::Combine && !self.results.is_empty() && self.preview_handle.is_some())
+            && !(id == ToolId::Combine && self.combine_show_preview && self.preview_handle.is_some())
         {
             let mut list = Column::new().spacing(6).width(Length::Fill);
             for (idx, f) in self.files.iter().enumerate() {
@@ -3200,20 +3574,47 @@ impl ImageWorkspace {
                         (handle.clone(), pw, ph, CanvasMode::Preview)
                     }
                 }
-                ToolId::Compare => (
+                ToolId::Compare if self.compare_view == "Overlay" => (
                     handle.clone(),
                     pw,
                     ph,
                     CanvasMode::Compare {
                         other: self
-                            .second_handle
+                            .compare_b_overlay_handle
                             .clone()
-                            .map(|h| (h, self.second_size.0, self.second_size.1)),
+                            .map(|h| (h, pw, ph)),
                         split: self.compare_split,
-                        overlay_opacity: (self.compare_view == "Overlay")
-                            .then_some(self.compare_opacity),
+                        split_active: false,
+                        overlay_opacity: Some(self.compare_opacity),
                     },
                 ),
+                ToolId::Compare => {
+                    if let Some(sh) = &self.compare_split_handle {
+                        (
+                            sh.clone(),
+                            pw,
+                            ph,
+                            CanvasMode::Compare {
+                                other: None,
+                                split: self.compare_split,
+                                split_active: true,
+                                overlay_opacity: None,
+                            },
+                        )
+                    } else {
+                        (
+                            handle.clone(),
+                            pw,
+                            ph,
+                            CanvasMode::Compare {
+                                other: None,
+                                split: self.compare_split,
+                                split_active: false,
+                                overlay_opacity: None,
+                            },
+                        )
+                    }
+                }
                 _ => (handle.clone(), pw, ph, CanvasMode::Preview),
             };
             return container(
@@ -3269,7 +3670,10 @@ impl ImageWorkspace {
             column![
                 icons::upload(18.0, p.muted),
                 text(prompt).size(12.5).color(p.muted),
-                if !matches!(id, ToolId::QrCode | ToolId::UrlToImage) && self.files.is_empty() {
+                if !matches!(id, ToolId::QrCode | ToolId::UrlToImage)
+                    && !(id == ToolId::Base64 && self.b64_mode == "Decode")
+                    && self.files.is_empty()
+                {
                     Element::from(
                         button(text("Choose File").size(12.0))
                             .on_press(ImageMessage::PickFiles)
@@ -3328,7 +3732,7 @@ impl ImageWorkspace {
             ToolId::JpgSizeReducer => {
                 c = c
                     .push(text("Target max size (KB)").size(11.5).color(p.muted))
-                    .push(text_input("200", &self.opt_target_kb).on_input(ImageMessage::TargetKbChanged).size(12.5).padding(Padding::from([7, 10])).style(theme::input_style(p)));
+                    .push(text_input("200", &self.opt_target_kb).on_input(ImageMessage::TargetKbChanged).on_submit(ImageMessage::Run).size(12.5).padding(Padding::from([7, 10])).style(theme::input_style(p)));
             }
             ToolId::GifCompress => {
                 let colors: Vec<String> = ["32", "64", "128", "256"].iter().map(|s| s.to_string()).collect();
@@ -3361,8 +3765,8 @@ impl ImageWorkspace {
                 });
                 c = c
                     .push(row![
-                        column![text("Width (px)").size(11.0).color(p.muted), text_input("auto", &self.resize_w).on_input(ImageMessage::ResizeWChanged).size(12.0).padding(Padding::from([6, 8])).style(theme::input_style(p))].spacing(4).width(Length::Fill),
-                        column![text("Height (px)").size(11.0).color(p.muted), text_input("auto", &self.resize_h).on_input(ImageMessage::ResizeHChanged).size(12.0).padding(Padding::from([6, 8])).style(theme::input_style(p))].spacing(4).width(Length::Fill),
+                        column![text("Width (px)").size(11.0).color(p.muted), text_input("auto", &self.resize_w).on_input(ImageMessage::ResizeWChanged).on_submit(ImageMessage::Run).size(12.0).padding(Padding::from([6, 8])).style(theme::input_style(p))].spacing(4).width(Length::Fill),
+                        column![text("Height (px)").size(11.0).color(p.muted), text_input("auto", &self.resize_h).on_input(ImageMessage::ResizeHChanged).on_submit(ImageMessage::Run).size(12.0).padding(Padding::from([6, 8])).style(theme::input_style(p))].spacing(4).width(Length::Fill),
                     ].spacing(8));
                 if let Some((lw, lh)) = live_dims {
                     c = c.push(text(format!("Output: {} × {} px", lw, lh)).size(11.5).color(p.muted));
@@ -3370,7 +3774,7 @@ impl ImageWorkspace {
                 c = c
                     .push(checkbox(self.resize_keep_aspect).label("Keep aspect ratio").on_toggle(ImageMessage::KeepAspectToggled).style(theme::checkbox_style(p)).text_size(12.0))
                     .push(text("Or scale by % (overrides W/H)").size(11.0).color(p.muted))
-                    .push(text_input("e.g. 50", &self.resize_pct).on_input(ImageMessage::ResizePctChanged).size(12.0).padding(Padding::from([6, 8])).style(theme::input_style(p)))
+                    .push(text_input("e.g. 50", &self.resize_pct).on_input(ImageMessage::ResizePctChanged).on_submit(ImageMessage::Run).size(12.0).padding(Padding::from([6, 8])).style(theme::input_style(p)))
                     .push(text("Quick presets").size(11.0).color(p.muted))
                     .push(row![
                         button(text("50%").size(10.5)).on_press(ImageMessage::ResizePreset("50%")).padding(Padding::from([4, 7])).style(theme::secondary_btn_style(p)),
@@ -3454,6 +3858,22 @@ impl ImageWorkspace {
                     .push(text("Spacing (px)").size(11.5).color(p.muted))
                     .push(text_input("12", &self.combine_spacing).on_input(ImageMessage::CombineSpacingChanged).size(12.0).padding(Padding::from([6, 8])).style(theme::input_style(p)))
                     .push(fmt_picker(vec!["png", "jpg", "webp"], &self.opt_format));
+                if !self.results.is_empty() && self.preview_handle.is_some() {
+                    c = c.push(
+                        button(
+                            text(if self.combine_show_preview {
+                                "Edit file order"
+                            } else {
+                                "Show result"
+                            })
+                            .size(11.5),
+                        )
+                        .on_press(ImageMessage::ToggleCombinePreview)
+                        .padding(Padding::from([6, 10]))
+                        .width(Length::Fill)
+                        .style(theme::secondary_btn_style(p)),
+                    );
+                }
             }
             ToolId::Watermark => {
                 let kinds: Vec<String> = ["Text", "Logo"].iter().map(|s| s.to_string()).collect();
@@ -3570,7 +3990,7 @@ impl ImageWorkspace {
                 let dpis: Vec<String> = ["150", "200", "300"].iter().map(|s| s.to_string()).collect();
                 c = c
                     .push(text("Pages (e.g. all or 1-3, 5)").size(11.0).color(p.muted))
-                    .push(text_input("all", &self.pdf_pages_spec).on_input(ImageMessage::PdfPagesSpecChanged).size(12.0).padding(Padding::from([6, 8])).style(theme::input_style(p)))
+                    .push(text_input("all", &self.pdf_pages_spec).on_input(ImageMessage::PdfPagesSpecChanged).on_submit(ImageMessage::Run).size(12.0).padding(Padding::from([6, 8])).style(theme::input_style(p)))
                     .push(text("DPI").size(11.0).color(p.muted))
                     .push(pick_list(dpis, Some(self.pdf_dpi.clone()), ImageMessage::PdfDpiChanged).text_size(12.0).padding(Padding::from([6, 10])).width(Length::Fill).style(theme::pick_style(p)).menu_style(theme::menu_style(p)))
                     .push(fmt_picker(vec!["png", "jpg", "webp", "bmp", "tiff"], &self.opt_format))
@@ -3609,9 +4029,25 @@ impl ImageWorkspace {
                     if !self.text_output.is_empty() {
                         c = c.push(button(text(if self.copied_flash { "Copied!" } else { "Copy Output" }).size(12.0)).on_press(ImageMessage::CopyText(self.text_output.clone())).padding(Padding::from([7, 12])).width(Length::Fill).style(theme::secondary_btn_style(p)));
                     }
+                } else if self.b64_input.len() > 2_048 {
+                    let mb = self.b64_input.len() as f64 / (1024.0 * 1024.0);
+                    c = c.push(
+                        container(
+                            row![
+                                text(format!("Pasted {:.2} MB payload", mb)).size(11.5).color(p.text).width(Length::Fill),
+                                button(text("Clear").size(11.0)).on_press(ImageMessage::Base64InputChanged(String::new())).padding(Padding::from([4, 8])).style(theme::ghost_btn_style(p)),
+                                button(text("Paste").size(11.5)).on_press(ImageMessage::PasteBase64).padding(Padding::from([4, 8])).style(theme::secondary_btn_style(p)),
+                            ]
+                            .spacing(6)
+                            .align_y(Alignment::Center),
+                        )
+                        .padding(Padding::from([6, 8]))
+                        .width(Length::Fill)
+                        .style(theme::card_style(p)),
+                    );
                 } else {
                     c = c.push(row![
-                        text_input("Paste Base64 or data:image/...", &self.b64_input).on_input(ImageMessage::Base64InputChanged).size(12.0).padding(Padding::from([7, 10])).width(Length::Fill).style(theme::input_style(p)),
+                        text_input("Paste Base64 or data:image/...", &self.b64_input).on_input(ImageMessage::Base64InputChanged).on_submit(ImageMessage::Run).size(12.0).padding(Padding::from([7, 10])).width(Length::Fill).style(theme::input_style(p)),
                         button(text("Paste").size(11.5)).on_press(ImageMessage::PasteBase64).padding(Padding::from([7, 10])).style(theme::secondary_btn_style(p)),
                     ].spacing(6).align_y(Alignment::Center));
                 }

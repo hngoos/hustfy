@@ -25,6 +25,7 @@ pub enum CanvasMode {
     Compare {
         other: Option<(iced_image::Handle, u32, u32)>,
         split: f32,
+        split_active: bool,
         overlay_opacity: Option<f32>,
     },
 }
@@ -261,11 +262,12 @@ fn apply_crop_drag(
             CropHandle::N | CropHandle::S => {
                 let desired_w = (h * ih * ratio) / iw;
                 let mid_x = (l + r) * 0.5;
-                let max_w = (mid_x.min(1.0 - mid_x) * 2.0).max(min_s);
-                w = safe_clamp(desired_w, min_s.min(max_w), max_w);
-                l = safe_clamp(mid_x - w * 0.5, 0.0, 1.0 - w);
                 let avail_h = if handle == CropHandle::N { b } else { 1.0 - t };
+                w = safe_clamp(desired_w, min_s.min(1.0), 1.0);
                 h = ((w * iw) / (ratio * ih)).min(avail_h);
+                w = safe_clamp((h * ih * ratio) / iw, min_s.min(1.0), 1.0);
+                // Shift horizontally within [0, 1 - w] so edge-touching boxes can grow to full canvas.
+                l = safe_clamp(mid_x - w * 0.5, 0.0, 1.0 - w);
                 if handle == CropHandle::N {
                     t = (b - h).max(0.0);
                 }
@@ -273,11 +275,12 @@ fn apply_crop_drag(
             CropHandle::W | CropHandle::E => {
                 let desired_h = (w * iw) / (ratio * ih);
                 let mid_y = (t + b) * 0.5;
-                let max_h = (mid_y.min(1.0 - mid_y) * 2.0).max(min_s);
-                h = safe_clamp(desired_h, min_s.min(max_h), max_h);
-                t = safe_clamp(mid_y - h * 0.5, 0.0, 1.0 - h);
                 let avail_w = if handle == CropHandle::W { r } else { 1.0 - l };
+                h = safe_clamp(desired_h, min_s.min(1.0), 1.0);
                 w = ((h * ih * ratio) / iw).min(avail_w);
+                h = safe_clamp((w * iw) / (ratio * ih), min_s.min(1.0), 1.0);
+                // Shift vertically within [0, 1 - h] so edge-touching boxes can grow to full canvas.
+                t = safe_clamp(mid_y - h * 0.5, 0.0, 1.0 - h);
                 if handle == CropHandle::W {
                     l = (r - w).max(0.0);
                 }
@@ -339,7 +342,6 @@ struct BaseImageProgram {
     img_w: u32,
     img_h: u32,
     compare_other: Option<(iced_image::Handle, u32, u32)>,
-    compare_split: f32,
     compare_opacity: Option<f32>,
     dark: bool,
 }
@@ -390,28 +392,12 @@ impl canvas::Program<CanvasEvent> for BaseImageProgram {
 
         frame.draw_image(fitted, &self.handle);
 
-        if let Some((other_h, ow, oh)) = &self.compare_other {
+        if let (Some((other_h, ow, oh)), Some(op)) = (&self.compare_other, self.compare_opacity) {
             let fitted_b = fit_rect(bounds, *ow, *oh);
-            if let Some(op) = self.compare_opacity {
-                frame.draw_image(
-                    fitted_b,
-                    canvas::Image::new(other_h.clone()).opacity(op.clamp(0.0, 1.0)),
-                );
-            } else {
-                let split_x = fitted.x + self.compare_split.clamp(0.0, 1.0) * fitted.width;
-                let right_w = (bounds.width - split_x).max(0.0);
-                if right_w > 1.0 {
-                    let right_clip = Rectangle {
-                        x: split_x,
-                        y: 0.0,
-                        width: right_w,
-                        height: bounds.height,
-                    };
-                    frame.with_clip(right_clip, |f| {
-                        f.draw_image(fitted_b, other_h);
-                    });
-                }
-            }
+            frame.draw_image(
+                fitted_b,
+                canvas::Image::new(other_h.clone()).opacity(op.clamp(0.0, 1.0)),
+            );
         }
 
         vec![frame.into_geometry()]
@@ -453,10 +439,11 @@ impl canvas::Program<CanvasEvent> for OverlayProgram {
             },
             CanvasMode::Compare {
                 split,
+                split_active,
                 overlay_opacity,
                 ..
             } => {
-                if overlay_opacity.is_some() {
+                if !*split_active || overlay_opacity.is_some() {
                     return None;
                 }
                 match event {
@@ -507,6 +494,11 @@ impl canvas::Program<CanvasEvent> for OverlayProgram {
                     let n = to_norm(local, fitted);
                     state.drag_curr = Some(n);
                     if let (Some(h), Some(s)) = (state.crop_handle, state.drag_start) {
+                        if h == CropHandle::NewBox
+                            && ((n[0] - s[0]).abs() < 0.015 || (n[1] - s[1]).abs() < 0.015)
+                        {
+                            return Some(canvas::Action::capture());
+                        }
                         let next = apply_crop_drag(h, state.orig_rect, s, n, *aspect, self.img_w, self.img_h);
                         return Some(canvas::Action::publish(CanvasEvent::CropChanged(next)));
                     }
@@ -518,8 +510,13 @@ impl canvas::Program<CanvasEvent> for OverlayProgram {
                         .crop_handle
                         .zip(state.drag_start)
                         .zip(state.drag_curr)
-                        .map(|((h, s), c)| {
-                            CanvasEvent::CropChanged(apply_crop_drag(
+                        .and_then(|((h, s), c)| {
+                            if h == CropHandle::NewBox
+                                && ((c[0] - s[0]).abs() < 0.015 || (c[1] - s[1]).abs() < 0.015)
+                            {
+                                return None;
+                            }
+                            Some(CanvasEvent::CropChanged(apply_crop_drag(
                                 h,
                                 state.orig_rect,
                                 s,
@@ -527,7 +524,7 @@ impl canvas::Program<CanvasEvent> for OverlayProgram {
                                 *aspect,
                                 self.img_w,
                                 self.img_h,
-                            ))
+                            )))
                         });
                     state.crop_handle = None;
                     state.drag_start = None;
@@ -756,10 +753,11 @@ impl canvas::Program<CanvasEvent> for OverlayProgram {
             }
             CanvasMode::Compare {
                 split,
+                split_active,
                 overlay_opacity,
                 ..
             } => {
-                if overlay_opacity.is_none() {
+                if *split_active && overlay_opacity.is_none() {
                     let split_x = fitted.x + split.clamp(0.0, 1.0) * fitted.width;
                     let line = Path::line(
                         Point::new(split_x, fitted.y),
@@ -827,6 +825,7 @@ impl canvas::Program<CanvasEvent> for OverlayProgram {
             }
             CanvasMode::Compare {
                 split,
+                split_active: true,
                 overlay_opacity: None,
                 ..
             } => {
@@ -852,20 +851,19 @@ pub fn interactive_canvas<'a>(
     mode: CanvasMode,
     dark: bool,
 ) -> Element<'a, CanvasEvent> {
-    let (compare_other, compare_split, compare_opacity) = match &mode {
+    let (compare_other, compare_opacity) = match &mode {
         CanvasMode::Compare {
             other,
-            split,
             overlay_opacity,
-        } => (other.clone(), *split, *overlay_opacity),
-        _ => (None, 0.5, None),
+            ..
+        } => (other.clone(), *overlay_opacity),
+        _ => (None, None),
     };
     let base = Canvas::new(BaseImageProgram {
         handle,
         img_w,
         img_h,
         compare_other,
-        compare_split,
         compare_opacity,
         dark,
     })

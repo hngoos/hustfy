@@ -58,6 +58,12 @@ New-Item -ItemType Directory -Path $dataDir -Force | Out-Null
 
 Copy-Item -Path $releaseExe -Destination (Join-Path $staging 'hustfy.exe') -Force
 Set-Content -Path (Join-Path $staging 'hustfy.portable') -Value 'portable' -Encoding ASCII
+foreach ($doc in @('LICENSE', 'THIRD_PARTY_LICENSES.md')) {
+    $docPath = Join-Path $PSScriptRoot $doc
+    if (Test-Path -LiteralPath $docPath) {
+        Copy-Item -LiteralPath $docPath -Destination (Join-Path $staging $doc) -Force
+    }
+}
 
 if (-not $SkipDownloads) {
     New-Item -ItemType Directory -Path $cacheDir -Force | Out-Null
@@ -67,6 +73,21 @@ if (-not $SkipDownloads) {
         Write-Host 'Downloading yt-dlp.exe...'
         Invoke-WebRequest -Uri 'https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe' `
             -OutFile $cachedYtdlp -UseBasicParsing
+        try {
+            $sumsTxt = (Invoke-WebRequest -Uri 'https://github.com/yt-dlp/yt-dlp/releases/latest/download/SHA2-256SUMS' -UseBasicParsing).Content
+            if ($sumsTxt -match '(?im)^([0-9a-f]{64})\s+\*?yt-dlp\.exe\s*$') {
+                $expected = $Matches[1].ToLowerInvariant()
+                $actual = (Get-FileHash -LiteralPath $cachedYtdlp -Algorithm SHA256).Hash.ToLowerInvariant()
+                if ($actual -ne $expected) {
+                    Remove-Item -LiteralPath $cachedYtdlp -Force -ErrorAction SilentlyContinue
+                    throw "yt-dlp.exe SHA-256 mismatch (expected $expected, got $actual)"
+                }
+                Write-Host 'Verified yt-dlp.exe SHA-256'
+            }
+        } catch {
+            Write-Warning "yt-dlp checksum check failed: $_"
+            if (-not (Test-Path -LiteralPath $cachedYtdlp)) { throw }
+        }
     } else {
         Write-Host 'Using cached yt-dlp.exe'
     }
@@ -75,33 +96,60 @@ if (-not $SkipDownloads) {
     Copy-Item -Path $cachedYtdlp -Destination (Join-Path $ytdlpDir 'yt-dlp.exe') -Force
 
     $cachedFfmpeg = Join-Path $cacheDir 'ffmpeg.exe'
-    if (-not (Test-Path $cachedFfmpeg) -or (Get-Item $cachedFfmpeg).Length -lt 10000000) {
+    $cachedFfprobe = Join-Path $cacheDir 'ffprobe.exe'
+    if (-not (Test-Path $cachedFfmpeg) -or (Get-Item $cachedFfmpeg).Length -lt 10000000 -or
+        -not (Test-Path $cachedFfprobe) -or (Get-Item $cachedFfprobe).Length -lt 10000000) {
         $zipPath = Join-Path $cacheDir 'ffmpeg-essentials.zip'
-        Write-Host 'Downloading FFmpeg Essentials archive...'
+        Write-Host 'Downloading FFmpeg Essentials archive (ffmpeg + ffprobe)...'
         Invoke-WebRequest -Uri 'https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip' `
             -OutFile $zipPath -UseBasicParsing
+        try {
+            $ffSha = (Invoke-WebRequest -Uri 'https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip.sha256' -UseBasicParsing).Content.Trim()
+            if ($ffSha -match '^([0-9a-fA-F]{64})') {
+                $expected = $Matches[1].ToLowerInvariant()
+                $actual = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+                if ($actual -ne $expected) {
+                    Remove-Item -LiteralPath $zipPath -Force -ErrorAction SilentlyContinue
+                    throw "FFmpeg archive SHA-256 mismatch (expected $expected, got $actual)"
+                }
+                Write-Host 'Verified FFmpeg archive SHA-256'
+            }
+        } catch {
+            Write-Warning "FFmpeg checksum check failed: $_"
+            if (-not (Test-Path -LiteralPath $zipPath)) { throw }
+        }
 
         Add-Type -AssemblyName System.IO.Compression.FileSystem
         $archive = [System.IO.Compression.ZipFile]::OpenRead($zipPath)
         try {
-            $entry = $archive.Entries | Where-Object {
+            $entryFf = $archive.Entries | Where-Object {
                 $_.FullName.Replace('\', '/').ToLowerInvariant().EndsWith('/bin/ffmpeg.exe') -or
                 $_.FullName.ToLowerInvariant() -eq 'ffmpeg.exe'
             } | Select-Object -First 1
-            if (-not $entry) {
+            if (-not $entryFf) {
                 throw 'ffmpeg.exe not found inside FFmpeg archive'
             }
-            [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $cachedFfmpeg, $true)
+            [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entryFf, $cachedFfmpeg, $true)
+
+            $entryFp = $archive.Entries | Where-Object {
+                $_.FullName.Replace('\', '/').ToLowerInvariant().EndsWith('/bin/ffprobe.exe') -or
+                $_.FullName.ToLowerInvariant() -eq 'ffprobe.exe'
+            } | Select-Object -First 1
+            if (-not $entryFp) {
+                throw 'ffprobe.exe not found inside FFmpeg archive'
+            }
+            [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entryFp, $cachedFfprobe, $true)
         } finally {
             $archive.Dispose()
         }
         Remove-Item -Path $zipPath -Force -ErrorAction SilentlyContinue
     } else {
-        Write-Host 'Using cached ffmpeg.exe'
+        Write-Host 'Using cached ffmpeg.exe + ffprobe.exe'
     }
     $ffmpegDir = Join-Path $toolsDir 'ffmpeg'
     New-Item -ItemType Directory -Path $ffmpegDir -Force | Out-Null
     Copy-Item -Path $cachedFfmpeg -Destination (Join-Path $ffmpegDir 'ffmpeg.exe') -Force
+    Copy-Item -Path $cachedFfprobe -Destination (Join-Path $ffmpegDir 'ffprobe.exe') -Force
 
     $cachedPdfium = Join-Path $cacheDir 'pdfium.dll'
     if (-not (Test-Path $cachedPdfium) -or (Get-Item $cachedPdfium).Length -lt 1000000) {
@@ -110,6 +158,22 @@ if (-not $SkipDownloads) {
         Write-Host 'Downloading PDFium win-x64 binary...'
         Invoke-WebRequest -Uri 'https://github.com/bblanchon/pdfium-binaries/releases/latest/download/pdfium-win-x64.tgz' `
             -OutFile $tgzPath -UseBasicParsing
+        try {
+            $rel = Invoke-RestMethod -Uri 'https://api.github.com/repos/bblanchon/pdfium-binaries/releases/latest' -Headers @{ 'User-Agent' = 'Hustfy-Packager' }
+            $asset = $rel.assets | Where-Object { $_.name -eq 'pdfium-win-x64.tgz' } | Select-Object -First 1
+            if ($asset -and $asset.digest -match '^sha256:([0-9a-fA-F]{64})$') {
+                $expected = $Matches[1].ToLowerInvariant()
+                $actual = (Get-FileHash -LiteralPath $tgzPath -Algorithm SHA256).Hash.ToLowerInvariant()
+                if ($actual -ne $expected) {
+                    Remove-Item -LiteralPath $tgzPath -Force -ErrorAction SilentlyContinue
+                    throw "PDFium archive SHA-256 mismatch (expected $expected, got $actual)"
+                }
+                Write-Host 'Verified PDFium archive SHA-256'
+            }
+        } catch {
+            Write-Warning "PDFium checksum check skipped/failed: $_"
+            if (-not (Test-Path -LiteralPath $tgzPath)) { throw }
+        }
         if (Test-Path $extractDir) { Remove-Item -Path $extractDir -Recurse -Force }
         New-Item -ItemType Directory -Path $extractDir -Force | Out-Null
         tar -xzf $tgzPath -C $extractDir

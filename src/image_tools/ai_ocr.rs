@@ -97,6 +97,9 @@ Add-Type -AssemblyName System.Runtime.WindowsRuntime
 [void][Windows.Graphics.Imaging.SoftwareBitmap, Windows.Foundation, ContentType=WindowsRuntime]
 [void][Windows.Media.Ocr.OcrEngine, Windows.Foundation, ContentType=WindowsRuntime]
 [void][Windows.Globalization.Language, Windows.Foundation, ContentType=WindowsRuntime]
+[void][Windows.Graphics.Imaging.BitmapPixelFormat, Windows.Foundation, ContentType=WindowsRuntime]
+[void][Windows.Graphics.Imaging.BitmapAlphaMode, Windows.Foundation, ContentType=WindowsRuntime]
+[void][Windows.Graphics.Imaging.BitmapTransform, Windows.Foundation, ContentType=WindowsRuntime]
 
 $asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
     $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'
@@ -113,7 +116,16 @@ $langTag = $env:HUSTFY_OCR_LANG
 $file = Await ([Windows.Storage.StorageFile]::GetFileFromPathAsync($imgPath)) ([Windows.Storage.StorageFile])
 $stream = Await ($file.OpenAsync([Windows.Storage.FileAccessMode]::Read)) ([Windows.Storage.Streams.IRandomAccessStream])
 $decoder = Await ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
-$bitmap = Await ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
+$maxDim = [uint32][Windows.Media.Ocr.OcrEngine]::MaxImageDimension
+$pxW = [uint32]$decoder.PixelWidth
+$pxH = [uint32]$decoder.PixelHeight
+$transform = New-Object Windows.Graphics.Imaging.BitmapTransform
+if ($pxW -gt $maxDim -or $pxH -gt $maxDim) {
+    $scale = [double]$maxDim / [double]([Math]::Max($pxW, $pxH))
+    $transform.ScaledWidth = [uint32][Math]::Max(1, [Math]::Floor($pxW * $scale))
+    $transform.ScaledHeight = [uint32][Math]::Max(1, [Math]::Floor($pxH * $scale))
+}
+$bitmap = Await ($decoder.GetSoftwareBitmapAsync([Windows.Graphics.Imaging.BitmapPixelFormat]::Bgra8, [Windows.Graphics.Imaging.BitmapAlphaMode]::Premultiplied, $transform, [Windows.Graphics.Imaging.ExifOrientationMode]::RespectExifOrientation, [Windows.Graphics.Imaging.ColorManagementMode]::DoNotColorManage)) ([Windows.Graphics.Imaging.SoftwareBitmap])
 $stream.Dispose()
 
 $engine = $null
@@ -172,19 +184,17 @@ $res = Await ($engine.RecognizeAsync($bitmap)) ([Windows.Media.Ocr.OcrResult])
 }
 
 /* ---------- AI tool paths inside Hustfy's tools\ai\ ---------- */
-fn ai_root_in_search(app_data_dir: &Path) -> PathBuf {
+pub fn rembg_paths(app_data_dir: &Path) -> (PathBuf, PathBuf) {
     for dir in crate::state::bundled_tool_search_dirs(Some(app_data_dir)) {
-        let cand = dir.join("ai");
-        if cand.is_dir() {
-            return cand;
+        let root = dir.join("ai");
+        let dll = root.join("onnxruntime.dll");
+        let model = root.join("silueta.onnx");
+        if dll.is_file() && model.is_file() {
+            return (dll, model);
         }
     }
-    crate::state::resolve_tools_dir(app_data_dir).join("ai")
-}
-
-pub fn rembg_paths(app_data_dir: &Path) -> (PathBuf, PathBuf) {
-    let root = ai_root_in_search(app_data_dir);
-    (root.join("onnxruntime.dll"), root.join("silueta.onnx"))
+    let fallback = crate::state::resolve_tools_dir(app_data_dir).join("ai");
+    (fallback.join("onnxruntime.dll"), fallback.join("silueta.onnx"))
 }
 
 pub fn is_rembg_ready(app_data_dir: &Path) -> bool {
@@ -193,10 +203,20 @@ pub fn is_rembg_ready(app_data_dir: &Path) -> bool {
 }
 
 pub fn upscale_paths(app_data_dir: &Path) -> (PathBuf, PathBuf) {
-    let dir = ai_root_in_search(app_data_dir).join("realesrgan");
+    for dir in crate::state::bundled_tool_search_dirs(Some(app_data_dir)) {
+        let sub = dir.join("ai").join("realesrgan");
+        let exe = sub.join("realesrgan-ncnn-vulkan.exe");
+        let model = sub.join("models").join("realesrgan-x4plus.bin");
+        if exe.is_file() && model.is_file() {
+            return (exe, model);
+        }
+    }
+    let fallback = crate::state::resolve_tools_dir(app_data_dir)
+        .join("ai")
+        .join("realesrgan");
     (
-        dir.join("realesrgan-ncnn-vulkan.exe"),
-        dir.join("models").join("realesrgan-x4plus.bin"),
+        fallback.join("realesrgan-ncnn-vulkan.exe"),
+        fallback.join("models").join("realesrgan-x4plus.bin"),
     )
 }
 

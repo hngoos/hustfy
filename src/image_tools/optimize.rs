@@ -37,7 +37,8 @@ fn encode_quantized_png(img: &DynamicImage, colors: usize) -> Result<Vec<u8>, St
     let rgba = img.to_rgba8();
     let (w, h) = rgba.dimensions();
     let mut raw = rgba.into_raw();
-    let nq = NeuQuant::new(10, colors.clamp(16, 256), &raw);
+    let sample_fac = 10.min(((w as usize) * (h as usize)) as i32).max(1);
+    let nq = NeuQuant::new(sample_fac, colors.clamp(16, 256), &raw);
     let palette = nq.color_map_rgba();
     let mut indices = Vec::with_capacity((w as usize) * (h as usize));
     for px in raw.as_chunks_mut::<4>().0 {
@@ -242,7 +243,7 @@ pub fn reduce_jpg_to_kb(
 
     let orig_img = load_image_oriented(input)?;
     let mut best_bytes: Option<(Vec<u8>, u8, u32, u32)> = None;
-    for scale_step in 0..10 {
+    for scale_step in 0..30 {
         let img = if scale_step == 0 {
             orig_img.clone()
         } else {
@@ -420,7 +421,8 @@ pub fn compress_gif(
                 let indices = vec![0u8; (out_w as usize) * (out_h as usize)];
                 gif::Frame::from_palette_pixels(out_w, out_h, indices, vec![0, 0, 0], Some(0))
             } else {
-                let nq = NeuQuant::new(speed, max_opaque, &opaque_rgba);
+                let opaque_count = (opaque_rgba.len() / 4) as i32;
+                let nq = NeuQuant::new(speed.min(opaque_count).max(1), max_opaque, &opaque_rgba);
                 let pal_rgba = nq.color_map_rgba();
                 let mut pal_rgb = Vec::with_capacity(pal_rgba.len() / 4 * 3 + 3);
                 for c in pal_rgba.as_chunks::<4>().0 {
@@ -720,7 +722,8 @@ pub fn strip_jpeg_metadata_lossless(bytes: &[u8]) -> Option<Vec<u8>> {
             return None;
         }
         let seg_end = i + seg_len;
-        let drop_seg = marker == 0xE1 || (0xE3..=0xEF).contains(&marker) || marker == 0xFE;
+        // Preserve APP0 (0xE0), APP2 ICC (0xE2), and APP14 Adobe color transform (0xEE).
+        let drop_seg = marker == 0xE1 || (0xE3..=0xED).contains(&marker) || marker == 0xEF || marker == 0xFE;
         if !drop_seg {
             out.extend_from_slice(&bytes[marker_start..seg_end]);
         }

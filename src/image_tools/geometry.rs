@@ -133,29 +133,34 @@ pub fn compute_resized_dims(
 ) -> (u32, u32) {
     let ow = orig_w.max(1);
     let oh = orig_h.max(1);
+    let cap_prop = |mut rw: f64, mut rh: f64| -> (u32, u32) {
+        rw = rw.round().max(1.0);
+        rh = rh.round().max(1.0);
+        let max_edge = rw.max(rh);
+        if max_edge > 16_384.0 {
+            let cap = 16_384.0 / max_edge;
+            rw = (rw * cap).round().max(1.0);
+            rh = (rh * cap).round().max(1.0);
+        }
+        (rw.min(16_384.0) as u32, rh.min(16_384.0) as u32)
+    };
     if let Some(p) = pct {
-        let factor = (p / 100.0).clamp(0.01, 16.0);
-        return (
-            ((ow as f32 * factor).round().max(1.0) as u32).min(16_384),
-            ((oh as f32 * factor).round().max(1.0) as u32).min(16_384),
-        );
+        let factor = (p / 100.0).clamp(0.01, 16.0) as f64;
+        return cap_prop(ow as f64 * factor, oh as f64 * factor);
     }
     match (target_w.filter(|&v| v > 0), target_h.filter(|&v| v > 0)) {
         (Some(w), Some(h)) if keep_aspect => {
             let scale = (w as f64 / ow as f64).min(h as f64 / oh as f64);
-            (
-                (ow as f64 * scale).round().max(1.0) as u32,
-                (oh as f64 * scale).round().max(1.0) as u32,
-            )
+            cap_prop(ow as f64 * scale, oh as f64 * scale)
         }
         (Some(w), Some(h)) => (w.min(16_384), h.min(16_384)),
         (Some(w), None) => {
-            let h = ((oh as f64 * w as f64) / ow as f64).round().max(1.0) as u32;
-            (w.min(16_384), h.min(16_384))
+            let scale = w as f64 / ow as f64;
+            cap_prop(w as f64, oh as f64 * scale)
         }
         (None, Some(h)) => {
-            let w = ((ow as f64 * h as f64) / oh as f64).round().max(1.0) as u32;
-            (w.min(16_384), h.min(16_384))
+            let scale = h as f64 / oh as f64;
+            cap_prop(ow as f64 * scale, h as f64)
         }
         (None, None) => (ow, oh),
     }
@@ -171,10 +176,10 @@ pub fn apply_crop_img(
 ) -> DynamicImage {
     let iw = img.width().max(1);
     let ih = img.height().max(1);
-    let nx = norm_x.clamp(0.0, 0.985);
-    let ny = norm_y.clamp(0.0, 0.985);
-    let nw = norm_w.clamp(0.01, (1.0 - nx).max(0.01));
-    let nh = norm_h.clamp(0.01, (1.0 - ny).max(0.01));
+    let nx = norm_x.clamp(0.0, 1.0);
+    let ny = norm_y.clamp(0.0, 1.0);
+    let nw = norm_w.clamp(0.0, 1.0 - nx);
+    let nh = norm_h.clamp(0.0, 1.0 - ny);
 
     let x = ((nx * iw as f32).round() as u32).min(iw - 1);
     let y = ((ny * ih as f32).round() as u32).min(ih - 1);
@@ -553,7 +558,7 @@ pub fn combine_images(
             (max_w.max(1), y.max(1), pos)
         }
         CombineLayout::Grid(cols_raw) => {
-            let cols = cols_raw.clamp(1, 12) as usize;
+            let cols = (cols_raw.clamp(1, 12) as usize).min(imgs.len().max(1));
             let rows = imgs.len().div_ceil(cols);
             let cell_w = imgs.iter().map(|i| i.width()).max().unwrap_or(1);
             let cell_h = imgs.iter().map(|i| i.height()).max().unwrap_or(1);
