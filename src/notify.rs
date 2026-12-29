@@ -36,7 +36,11 @@ try {
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
-        let _ = cmd.status();
+        let _ = hustfy_lib::state::run_command_with_timeout(
+            &mut cmd,
+            std::time::Duration::from_secs(15),
+            "Windows toast",
+        );
     });
 }
 

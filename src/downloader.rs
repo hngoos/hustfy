@@ -139,13 +139,21 @@ pub fn load_persisted_downloads(
     (persisted.items, persisted.runtimes)
 }
 
+pub fn ytdlp_video_sort_spec(target_height: Option<u32>) -> String {
+    match target_height {
+        Some(h) if h > 1080 => format!("res:{},fps,ext:mp4:m4a", h),
+        Some(h) => format!("res:{},fps,vcodec:h264,acodec:m4a", h),
+        None => "res,fps,ext:mp4:m4a".to_string(),
+    }
+}
+
 fn persist_downloads_state(
     app_data_dir: &Path,
     downloads: &Arc<Mutex<Vec<DownloadItem>>>,
     runtime: &Arc<Mutex<HashMap<String, DownloadRuntime>>>,
 ) {
-    let items = crate::state::lock_unpoison(&downloads).clone();
-    let runtimes = crate::state::lock_unpoison(&runtime).clone();
+    let items = crate::state::lock_unpoison(downloads).clone();
+    let runtimes = crate::state::lock_unpoison(runtime).clone();
     let persisted = PersistedDownloads { items, runtimes };
     let Ok(json) = serde_json::to_string_pretty(&persisted) else {
         return;
@@ -1087,7 +1095,7 @@ fn update_item_and_emit(
     mutate: impl FnOnce(&mut DownloadItem),
 ) {
     let snapshot = {
-        let mut guard = crate::state::lock_unpoison(&downloads);
+        let mut guard = crate::state::lock_unpoison(downloads);
         if let Some(item) = guard.iter_mut().find(|d| d.id == id) {
             mutate(item);
             Some(item.clone())
@@ -1609,7 +1617,7 @@ async fn run_ytdlp_download(
     let cancels = &core.dl_cancels;
 
     let Some(ytdlp_path) = find_binary("yt-dlp") else {
-        crate::state::lock_unpoison(&cancels).remove(&item.id);
+        crate::state::lock_unpoison(cancels).remove(&item.id);
         update_item_and_emit(app, downloads, &item.id, |d| {
             d.status = "error".into();
             d.error = Some("yt-dlp not found. Click 'yt-dlp · Install' above to install it inside Hustfy.".into());
@@ -1722,18 +1730,20 @@ async fn run_ytdlp_download(
             }
             other => {
                 if let Some(h) = parse_target_video_height(other) {
+                    let sort_spec = ytdlp_video_sort_spec(Some(h));
                     cmd.args([
                         "-S",
-                        &format!("vcodec:h264,res:{},acodec:m4a", h),
+                        &sort_spec,
                         "-f",
                         &format!("bv*[height<={}]+ba/b[height<={}]/bv*+ba/b", h, h),
                         "--merge-output-format",
                         "mp4",
                     ]);
                 } else {
+                    let sort_spec = ytdlp_video_sort_spec(None);
                     cmd.args([
                         "-S",
-                        "vcodec:h264,acodec:m4a",
+                        &sort_spec,
                         "-f",
                         "bv*+ba/b",
                         "--merge-output-format",
@@ -1765,7 +1775,7 @@ async fn run_ytdlp_download(
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
-            crate::state::lock_unpoison(&cancels).remove(&item.id);
+            crate::state::lock_unpoison(cancels).remove(&item.id);
             update_item_and_emit(app, downloads, &item.id, |d| {
                 d.status = "error".into();
                 d.error = Some(format!("Failed to launch yt-dlp: {}", e));
@@ -1895,7 +1905,7 @@ async fn run_ytdlp_download(
     }
 
     let status = child.wait().await;
-    crate::state::lock_unpoison(&cancels).remove(&item.id);
+    crate::state::lock_unpoison(cancels).remove(&item.id);
 
     if cancelled {
         update_item_and_emit(app, downloads, &item.id, |d| {
@@ -1947,13 +1957,13 @@ fn claim_or_steal_work(
     slots: &Arc<Mutex<Vec<Arc<AtomicSlot>>>>,
     pending: &Arc<Mutex<Vec<ChunkState>>>,
 ) -> Option<Arc<AtomicSlot>> {
-    if let Some(chunk) = crate::state::lock_unpoison(&pending).pop() {
+    if let Some(chunk) = crate::state::lock_unpoison(pending).pop() {
         let slot = Arc::new(AtomicSlot::from_chunk(&chunk));
-        crate::state::lock_unpoison(&slots).push(Arc::clone(&slot));
+        crate::state::lock_unpoison(slots).push(Arc::clone(&slot));
         return Some(slot);
     }
 
-    let mut guard = crate::state::lock_unpoison(&slots);
+    let mut guard = crate::state::lock_unpoison(slots);
     let mut best_idx = None;
     let mut best_rem = 0u64;
     let mut best_cur = 0u64;
@@ -2005,11 +2015,11 @@ fn snapshot_chunks(
     slots: &Arc<Mutex<Vec<Arc<AtomicSlot>>>>,
     pending: &Arc<Mutex<Vec<ChunkState>>>,
 ) -> Vec<ChunkState> {
-    let mut out: Vec<ChunkState> = crate::state::lock_unpoison(&slots)
+    let mut out: Vec<ChunkState> = crate::state::lock_unpoison(slots)
         .iter()
         .filter_map(|s| s.snapshot())
         .collect();
-    out.extend(crate::state::lock_unpoison(&pending).iter().cloned());
+    out.extend(crate::state::lock_unpoison(pending).iter().cloned());
     out
 }
 
@@ -2295,7 +2305,7 @@ async fn run_http_download(
 
     if use_multipart && conn_count > 1 {
         let initial_chunks = resume_chunks.unwrap_or_else(|| {
-            let chunk_size = (total_bytes + conn_count as u64 - 1) / conn_count as u64;
+            let chunk_size = total_bytes.div_ceil(conn_count as u64);
             let mut v = Vec::with_capacity(conn_count);
             let mut start = 0u64;
             while start < total_bytes {
@@ -2310,7 +2320,7 @@ async fn run_http_download(
             v
         });
 
-        let init_file = OpenOptions::new().create(true).write(true).open(&part_path);
+        let init_file = OpenOptions::new().create(true).write(true).truncate(false).open(&part_path);
         match init_file {
             Ok(f) => {
                 let cur_len = f.metadata().map(|m| m.len()).unwrap_or(0);
@@ -3647,6 +3657,20 @@ mod tests {
         let got = fs::read(&done_item.file_path).unwrap();
         assert_eq!(got.len(), payload.len());
         assert_eq!(got, *payload);
+    }
+
+    #[test]
+    fn ytdlp_sort_spec_prioritizes_resolution_and_fps() {
+        for target in [None, Some(2160), Some(1440), Some(1080), Some(720)] {
+            let spec = ytdlp_video_sort_spec(target);
+            assert!(spec.starts_with("res"), "spec={}", spec);
+            assert!(spec.contains(",fps"), "spec={}", spec);
+        }
+        assert!(!ytdlp_video_sort_spec(None).contains("vcodec:h264"));
+        assert!(!ytdlp_video_sort_spec(Some(2160)).contains("vcodec:h264"));
+        assert!(!ytdlp_video_sort_spec(Some(1440)).contains("vcodec:h264"));
+        assert!(ytdlp_video_sort_spec(Some(1080)).contains("vcodec:h264"));
+        assert!(ytdlp_video_sort_spec(Some(720)).contains("vcodec:h264"));
     }
 
     #[test]

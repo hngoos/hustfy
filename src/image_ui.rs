@@ -1148,10 +1148,7 @@ impl ImageWorkspace {
                 if id == ToolId::Crop {
                     self.sync_crop_inputs();
                 }
-                let allowed = allowed_formats_for_tool(id);
-                if !allowed.iter().any(|f| *f == self.opt_format) {
-                    self.opt_format = default_format_for_tool(id).into();
-                }
+                self.opt_format = default_format_for_tool(id).into();
                 self.files.retain(|p| file_matches_tool(id, p));
                 if !Self::tool_accepts_multiple(id) && self.files.len() > 1 {
                     self.files.truncate(1);
@@ -2494,8 +2491,15 @@ impl ImageWorkspace {
                             push_path(&mut out, p, "Background removed".into());
                         }
                         ToolId::Upscale => {
+                            let in_dims = image::image_dimensions(&files[0]).ok();
                             let p = ai_ocr::upscale_image_ai(&data_dir, &files[0], &out_dir, upscale_scale, upscale_anime, &single_ext)?;
-                            push_path(&mut out, p, format!("Upscaled {}x", upscale_scale));
+                            let detail = match (in_dims, image::image_dimensions(&p).ok()) {
+                                (Some((iw, ih)), Some((ow, oh))) => {
+                                    format!("Upscaled {}x · {}×{} → {}×{}", upscale_scale, iw, ih, ow, oh)
+                                }
+                                _ => format!("Upscaled {}x", upscale_scale),
+                            };
+                            push_path(&mut out, p, detail);
                         }
                         ToolId::ColorPicker | ToolId::Compare | ToolId::Ocr => {}
                     }

@@ -1,5 +1,5 @@
 use super::optimize::read_exif_datetime;
-use super::{image_output_path, load_image_oriented, save_image_format, source_stem};
+use super::{image_output_path, load_image_oriented, save_image_format, save_image_hq, source_stem};
 use ab_glyph::{Font, FontVec, PxScale, ScaleFont};
 use color_quant::NeuQuant;
 use image::imageops::{self, FilterType};
@@ -393,6 +393,7 @@ pub fn apply_watermark_img(
     Ok(DynamicImage::ImageRgba8(canvas))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn watermark_image(
     input: &Path,
     out_dir: &Path,
@@ -406,7 +407,7 @@ pub fn watermark_image(
     let img = load_image_oriented(input)?;
     let out = apply_watermark_img(&img, mode, opacity, scale_pct, pos, color)?;
     let out_path = image_output_path(out_dir, &source_stem(input), "watermark", out_ext);
-    save_image_format(&out, &out_path, out_ext, 95)?;
+    save_image_hq(&out, &out_path, out_ext, 95)?;
     Ok(out_path)
 }
 
@@ -453,7 +454,7 @@ pub fn add_text_to_image(
     let img = load_image_oriented(input)?;
     let out = apply_add_text_img(&img, text, px_size, color, norm_x, norm_y, backdrop);
     let out_path = image_output_path(out_dir, &source_stem(input), "text", out_ext);
-    save_image_format(&out, &out_path, out_ext, 95)?;
+    save_image_hq(&out, &out_path, out_ext, 95)?;
     Ok(out_path)
 }
 
@@ -563,7 +564,7 @@ pub fn add_date_stamp(
     let img = load_image_oriented(input)?;
     let out = apply_date_stamp_img(&img, Some(input), custom_text, style, pos);
     let out_path = image_output_path(out_dir, &source_stem(input), "dated", out_ext);
-    save_image_format(&out, &out_path, out_ext, 95)?;
+    save_image_hq(&out, &out_path, out_ext, 95)?;
     Ok(out_path)
 }
 
@@ -617,7 +618,7 @@ pub fn adjust_contrast_duotone(
     let img = load_image_oriented(input)?;
     let out = apply_contrast_duotone_img(&img, brightness, contrast, saturation, duotone);
     let out_path = image_output_path(out_dir, &source_stem(input), "tuned", out_ext);
-    save_image_format(&out, &out_path, out_ext, 95)?;
+    save_image_hq(&out, &out_path, out_ext, 95)?;
     Ok(out_path)
 }
 
@@ -697,7 +698,7 @@ pub fn apply_redactions(
     let img = load_image_oriented(input)?;
     let out = apply_redactions_img(&img, boxes);
     let out_path = image_output_path(out_dir, &source_stem(input), "redacted", out_ext);
-    save_image_format(&out, &out_path, out_ext, 95)?;
+    save_image_hq(&out, &out_path, out_ext, 95)?;
     Ok(out_path)
 }
 
@@ -749,9 +750,7 @@ pub fn apply_beautify_img(
             y
         };
         let dist = ((x - cx).powi(2) + (y - cy).powi(2)).sqrt();
-        if cx == x && cy == y {
-            1.0
-        } else if dist <= r - 0.7 {
+        if (cx == x && cy == y) || dist <= r - 0.7 {
             1.0
         } else if dist >= r + 0.7 {
             0.0
@@ -826,6 +825,7 @@ pub fn apply_beautify_img(
     DynamicImage::ImageRgba8(canvas)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn beautify_screenshot(
     input: &Path,
     out_dir: &Path,
@@ -839,7 +839,7 @@ pub fn beautify_screenshot(
     let img = load_image_oriented(input)?;
     let out = apply_beautify_img(&img, padding, radius, shadow, window_dots, bg);
     let out_path = image_output_path(out_dir, &source_stem(input), "framed", out_ext);
-    save_image_format(&out, &out_path, out_ext, 95)?;
+    save_image_hq(&out, &out_path, out_ext, 95)?;
     Ok(out_path)
 }
 

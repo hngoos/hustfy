@@ -1,11 +1,13 @@
 use super::{
-    image_output_path, load_image_oriented, save_image_format, source_stem, CREATE_NO_WINDOW,
+    image_output_path, load_image_oriented, save_image_format, save_image_hq, source_stem,
+    CREATE_NO_WINDOW,
 };
 use crate::events::CoreEvent;
 use crate::state::AppCore;
 use futures_util::StreamExt;
+use image::codecs::png::{CompressionType, FilterType as PngFilter, PngEncoder};
 use image::imageops::FilterType;
-use image::{DynamicImage, RgbaImage};
+use image::{DynamicImage, ExtendedColorType, ImageEncoder, RgbaImage};
 use ort::session::Session;
 use ort::value::TensorRef;
 use std::fs::{self, File};
@@ -51,7 +53,11 @@ Add-Type -AssemblyName System.Runtime.WindowsRuntime
     .stdin(std::process::Stdio::null())
     .stdout(std::process::Stdio::piped())
     .stderr(std::process::Stdio::null());
-    let Ok(out) = cmd.output() else {
+    let Ok(out) = crate::state::run_command_with_timeout(
+        &mut cmd,
+        Duration::from_secs(15),
+        "Windows OCR languages",
+    ) else {
         return vec!["en-US".into()];
     };
     let langs: Vec<String> = String::from_utf8_lossy(&out.stdout)
@@ -423,6 +429,11 @@ pub async fn install_ai_upscale(core: Arc<AppCore>) -> Result<String, String> {
 
 static REMBG_SESSION: Mutex<Option<(ort::environment::Environment, Session)>> = Mutex::new(None);
 
+#[cfg(test)]
+pub(crate) fn clear_rembg_session() {
+    *REMBG_SESSION.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
 fn with_rembg_session<R>(
     app_data_dir: &Path,
     f: impl FnOnce(&mut Session) -> Result<R, String>,
@@ -507,10 +518,17 @@ pub fn remove_background_ai(
         Ok(mask_img)
     })?;
 
-    let full_mask = image::imageops::resize(&mask_img, ow, oh, FilterType::Lanczos3);
+    let full_mask = image::imageops::resize(&mask_img, ow, oh, FilterType::CatmullRom);
     let mut out_rgba: RgbaImage = img.to_rgba8();
     for (x, y, px) in out_rgba.enumerate_pixels_mut() {
-        let alpha = full_mask.get_pixel(x, y).0[0];
+        let raw_a = full_mask.get_pixel(x, y).0[0];
+        let alpha = if raw_a <= 8 {
+            0
+        } else if raw_a >= 247 {
+            255
+        } else {
+            (((raw_a - 8) as f32 / 239.0) * 255.0).round() as u8
+        };
         if let Some(bg) = bg_color {
             let a = alpha as f32 / 255.0;
             let inv = 1.0 - a;
@@ -533,8 +551,30 @@ pub fn remove_background_ai(
         "png"
     };
     let out_path = image_output_path(out_dir, &source_stem(input), "nobg", final_ext);
-    save_image_format(&DynamicImage::ImageRgba8(out_rgba), &out_path, final_ext, 95)?;
+    save_image_hq(&DynamicImage::ImageRgba8(out_rgba), &out_path, final_ext, 98)?;
     Ok(out_path)
+}
+
+fn luma_span(img: &DynamicImage) -> u8 {
+    let rgb = img.to_rgb8();
+    let total = (rgb.width() as usize) * (rgb.height() as usize);
+    if total == 0 {
+        return 0;
+    }
+    let step = (total / 4096).max(1);
+    let raw = rgb.as_raw();
+    let mut min_v = 255u8;
+    let mut max_v = 0u8;
+    let mut idx = 0usize;
+    while idx < total {
+        let base = idx * 3;
+        let luma = ((raw[base] as u16 * 77 + raw[base + 1] as u16 * 150 + raw[base + 2] as u16 * 29)
+            >> 8) as u8;
+        min_v = min_v.min(luma);
+        max_v = max_v.max(luma);
+        idx += step;
+    }
+    max_v.saturating_sub(min_v)
 }
 
 pub fn upscale_image_ai(
@@ -549,11 +589,31 @@ pub fn upscale_image_ai(
     if !exe.is_file() {
         return Err("Real-ESRGAN AI is not installed yet".into());
     }
-    let tmp_in = std::env::temp_dir().join(format!("hustfy-up-in-{}.png", Uuid::new_v4()));
-    let tmp_out = std::env::temp_dir().join(format!("hustfy-up-out-{}.png", Uuid::new_v4()));
     let src_img = load_image_oriented(input)?;
     let (orig_w, orig_h) = (src_img.width(), src_img.height());
-    save_image_format(&src_img, &tmp_in, "png", 100)?;
+    if orig_w.max(orig_h) > 4096 {
+        return Err("Image exceeds 4096 px; resize below 4096 px before AI upscaling.".into());
+    }
+    let src_rgba = src_img.to_rgba8();
+    let has_alpha = src_rgba.pixels().any(|p| p[3] < 255);
+    let src_span = luma_span(&src_img);
+
+    let tmp_in = std::env::temp_dir().join(format!("hustfy-up-in-{}.png", Uuid::new_v4()));
+    let tmp_out = std::env::temp_dir().join(format!("hustfy-up-out-{}.png", Uuid::new_v4()));
+    if has_alpha {
+        save_image_format(&src_img, &tmp_in, "png", 100)?;
+    } else {
+        let rgb = src_img.to_rgb8();
+        let mut png_bytes = Vec::new();
+        let enc = PngEncoder::new_with_quality(
+            &mut png_bytes,
+            CompressionType::Best,
+            PngFilter::Adaptive,
+        );
+        enc.write_image(rgb.as_raw(), orig_w, orig_h, ExtendedColorType::Rgb8)
+            .map_err(|e| format!("Failed to prepare RGB PNG for Real-ESRGAN: {}", e))?;
+        fs::write(&tmp_in, png_bytes).map_err(|e| e.to_string())?;
+    }
 
     let model_name = if anime {
         "realesrgan-x4plus-anime"
@@ -587,11 +647,44 @@ pub fn upscale_image_ai(
 
     let mut upscaled = image::open(&tmp_out).map_err(|e| format!("Upscaled output error: {}", e))?;
     let _ = fs::remove_file(&tmp_out);
+    if upscaled.width() != orig_w * 4 || upscaled.height() != orig_h * 4 {
+        return Err(format!(
+            "Real-ESRGAN returned unexpected size {}×{} (expected {}×{})",
+            upscaled.width(),
+            upscaled.height(),
+            orig_w * 4,
+            orig_h * 4
+        ));
+    }
+    if src_span > 16 && luma_span(&upscaled) < 4 {
+        return Err(
+            "Real-ESRGAN produced a blank image (Vulkan GPU driver issue); try updating GPU drivers."
+                .into(),
+        );
+    }
+    if has_alpha {
+        let mut up_rgba = upscaled.to_rgba8();
+        if !up_rgba.pixels().any(|p| p[3] < 255) {
+            let src_alpha = image::GrayImage::from_fn(orig_w, orig_h, |x, y| {
+                image::Luma([src_rgba.get_pixel(x, y).0[3]])
+            });
+            let up_alpha = image::imageops::resize(
+                &src_alpha,
+                orig_w * 4,
+                orig_h * 4,
+                FilterType::CatmullRom,
+            );
+            for (x, y, px) in up_rgba.enumerate_pixels_mut() {
+                px[3] = up_alpha.get_pixel(x, y).0[0];
+            }
+            upscaled = DynamicImage::ImageRgba8(up_rgba);
+        }
+    }
     if scale == 2 {
         upscaled = upscaled.resize_exact(orig_w * 2, orig_h * 2, FilterType::Lanczos3);
     }
     let suffix = if scale == 2 { "2x" } else { "4x" };
     let out_path = image_output_path(out_dir, &source_stem(input), suffix, out_ext);
-    save_image_format(&upscaled, &out_path, out_ext, 95)?;
+    save_image_hq(&upscaled, &out_path, out_ext, 98)?;
     Ok(out_path)
 }

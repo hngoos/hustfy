@@ -512,7 +512,7 @@ pub fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
             let _ = fs::remove_file(&tmp);
             return Err(format!("Atomic write failed: {}", err));
         }
-        return Ok(());
+        Ok(())
     }
     #[cfg(not(windows))]
     {

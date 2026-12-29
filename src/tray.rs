@@ -185,13 +185,14 @@ pub fn apply_window_taskbar_icon(hwnd_raw: u64) {
         fn SendMessageW(hwnd: *mut c_void, msg: u32, wparam: usize, lparam: isize) -> isize;
     }
 
+    #[allow(clippy::manual_dangling_ptr)]
     unsafe {
         let hinst = GetModuleHandleW(std::ptr::null());
         if hinst.is_null() {
             return;
         }
         let hwnd = hwnd_raw as *mut c_void;
-        // Resource ID 1 matches `1 ICON "..."` emitted by build.rs.
+        // Win32 MAKEINTRESOURCEW(1): integer resource ID 1, not a memory pointer.
         let big = LoadImageW(
             hinst,
             1usize as *const u16,

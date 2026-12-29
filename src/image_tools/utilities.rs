@@ -1,7 +1,7 @@
 use super::{
     encode_image_bytes, image_output_path, load_image_oriented, make_preview, parse_hex_color,
-    pdf_gif::images_to_pdf, pdf_gif::PdfPageMode, save_image_format, source_stem, PreviewBitmap,
-    CREATE_NO_WINDOW,
+    pdf_gif::images_to_pdf, pdf_gif::PdfPageMode, save_image_format, save_image_hq, source_stem,
+    PreviewBitmap, CREATE_NO_WINDOW,
 };
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -82,7 +82,7 @@ pub fn rasterize_svg_to_image(svg_bytes: &[u8], min_edge: u32) -> Result<Dynamic
 
     // tiny-skia outputs premultiplied RGBA; convert back to straight RGBA.
     let mut raw = pixmap.take();
-    for px in raw.chunks_exact_mut(4) {
+    for px in raw.as_chunks_mut::<4>().0 {
         let a = px[3];
         if a > 0 && a < 255 {
             let af = a as f32 / 255.0;
@@ -113,9 +113,10 @@ pub fn raster_to_svg(
     let mut cfg = if color_mode {
         vtracer::Config::default()
     } else {
-        let mut c = vtracer::Config::default();
-        c.clustering = vtracer::Clustering::Binary;
-        c
+        vtracer::Config {
+            clustering: vtracer::Clustering::Binary,
+            ..Default::default()
+        }
     };
     cfg.filter_speckle = (12 - detail.clamp(1, 10) as usize).max(1);
     cfg.corner_threshold = 60;
@@ -199,7 +200,7 @@ pub fn generate_qr_code(
         "pdf" => {
             let tmp_png = std::env::temp_dir().join(format!("hustfy-qr-{}.png", Uuid::new_v4()));
             save_image_format(&raster, &tmp_png, "png", 100)?;
-            let pdf_res = images_to_pdf(&[tmp_png.clone()], out_dir, PdfPageMode::Fit, 24.0);
+            let pdf_res = images_to_pdf(std::slice::from_ref(&tmp_png), out_dir, PdfPageMode::Fit, 24.0);
             let _ = fs::remove_file(&tmp_png);
             let built_pdf = pdf_res?;
             let _ = fs::rename(&built_pdf, &out_path).or_else(|_| {
@@ -209,7 +210,7 @@ pub fn generate_qr_code(
             });
         }
         _ => {
-            save_image_format(&raster, &out_path, &ext, 95)?;
+            save_image_hq(&raster, &out_path, &ext, 95)?;
         }
     }
     Ok((out_path, preview))
@@ -461,7 +462,7 @@ pub fn extract_dominant_palette(img: &DynamicImage, count: usize) -> Vec<[u8; 3]
     let nq = NeuQuant::new(10, n, thumb.as_raw());
     let map = nq.color_map_rgba();
     let mut out = Vec::new();
-    for c in map.chunks_exact(4) {
+    for c in map.as_chunks::<4>().0 {
         let rgb = [c[0], c[1], c[2]];
         if !out.contains(&rgb) {
             out.push(rgb);
@@ -994,7 +995,7 @@ pub fn capture_url_to_image(
         } else {
             let img = image::load_from_memory(&png_bytes)
                 .map_err(|e| format!("Failed to decode screenshot image: {}", e))?;
-            save_image_format(&img, &out_path, &ext, 95)
+            save_image_hq(&img, &out_path, &ext, 95)
         }
     };
 

@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeSet, HashMap};
 use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader, BufWriter, Cursor, Read, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -184,7 +184,8 @@ pub fn detect_engines_sync() -> Vec<EngineStatus> {
     ]
 }
 
-static ENGINES_CACHE: OnceLock<Mutex<Option<(Instant, Vec<EngineStatus>)>>> = OnceLock::new();
+type EnginesCache = OnceLock<Mutex<Option<(Instant, Vec<EngineStatus>)>>>;
+static ENGINES_CACHE: EnginesCache = OnceLock::new();
 
 pub fn invalidate_engines_cache() {
     if let Some(m) = ENGINES_CACHE.get() {
@@ -357,6 +358,9 @@ pub async fn install_tool_local(core: Arc<AppCore>, name: String) -> Result<Stri
                 let file = File::open(&zip_path).map_err(|e| e.to_string())?;
                 let mut archive = ZipArchive::new(file)
                     .map_err(|e| format!("Invalid FFmpeg archive: {}", e))?;
+                if archive.len() > 2_000 {
+                    return Err("FFmpeg archive contains too many entries".into());
+                }
                 let mut target_idx = None;
                 for i in 0..archive.len() {
                     let entry = archive.by_index(i).map_err(|e| e.to_string())?;
@@ -371,7 +375,8 @@ pub async fn install_tool_local(core: Arc<AppCore>, name: String) -> Result<Stri
                 };
                 let mut entry = archive.by_index(idx).map_err(|e| e.to_string())?;
                 let mut out = File::create(&extract_tmp).map_err(|e| e.to_string())?;
-                io::copy(&mut entry, &mut out).map_err(|e| e.to_string())?;
+                let mut remaining = 512u64 * 1024 * 1024;
+                crate::state::copy_bounded(&mut entry, &mut out, &mut remaining, "512 MB")?;
                 out.flush().map_err(|e| e.to_string())?;
                 Ok(())
             })
@@ -1212,7 +1217,7 @@ fn execute_conversion(
     Ok((dst, note))
 }
 
-/* ---------- Pure-Rust Image Converter + Minimal PDF 1.4 ---------- */
+/* ---------- Pure-Rust Image Converter ---------- */
 fn flatten_to_rgb(img: &DynamicImage) -> RgbImage {
     let rgba = img.to_rgba8();
     let (w, h) = rgba.dimensions();
@@ -1228,83 +1233,16 @@ fn flatten_to_rgb(img: &DynamicImage) -> RgbImage {
     rgb
 }
 
-fn write_image_as_pdf(img: &DynamicImage, dst: &Path) -> Result<(), String> {
-    let rgb = flatten_to_rgb(img);
-    let (w, h) = rgb.dimensions();
-    let mut jpeg = Vec::new();
-    let mut enc = JpegEncoder::new_with_quality(Cursor::new(&mut jpeg), 95);
-    enc.encode(rgb.as_raw(), w, h, ExtendedColorType::Rgb8)
-        .map_err(|e| format!("Failed to encode JPEG for PDF: {}", e))?;
-
-    let mut pt_w = w as f64;
-    let mut pt_h = h as f64;
-    let scale = (595.0 / pt_w.max(1.0)).min(842.0 / pt_h.max(1.0)).min(1.0);
-    pt_w *= scale;
-    pt_h *= scale;
-
-    let content = format!("q\n{:.2} 0 0 {:.2} 0 0 cm\n/Im0 Do\nQ\n", pt_w, pt_h);
-    let mut pdf: Vec<u8> = Vec::new();
-    pdf.extend_from_slice(b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n");
-
-    let mut offsets: Vec<usize> = vec![0];
-    let push_obj = |buf: &mut Vec<u8>, offs: &mut Vec<usize>, body: &[u8]| {
-        offs.push(buf.len());
-        let id = offs.len() - 1;
-        buf.extend_from_slice(format!("{} 0 obj\n", id).as_bytes());
-        buf.extend_from_slice(body);
-        buf.extend_from_slice(b"\nendobj\n");
-    };
-
-    push_obj(&mut pdf, &mut offsets, b"<< /Type /Catalog /Pages 2 0 R >>");
-    push_obj(
-        &mut pdf,
-        &mut offsets,
-        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
-    );
-    push_obj(
-        &mut pdf,
-        &mut offsets,
-        format!(
-            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {:.2} {:.2}] /Resources << /XObject << /Im0 4 0 R >> >> /Contents 5 0 R >>",
-            pt_w, pt_h
-        )
-        .as_bytes(),
-    );
-    let mut img_obj = format!(
-        "<< /Type /XObject /Subtype /Image /Width {} /Height {} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length {} >>\nstream\n",
-        w,
-        h,
-        jpeg.len()
-    )
-    .into_bytes();
-    img_obj.extend_from_slice(&jpeg);
-    img_obj.extend_from_slice(b"\nendstream");
-    push_obj(&mut pdf, &mut offsets, &img_obj);
-
-    let cont_obj = format!(
-        "<< /Length {} >>\nstream\n{}endstream",
-        content.len(),
-        content
-    );
-    push_obj(&mut pdf, &mut offsets, cont_obj.as_bytes());
-
-    let xref_pos = pdf.len();
-    pdf.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", offsets.len()).as_bytes());
-    for off in &offsets[1..] {
-        pdf.extend_from_slice(format!("{:010} 00000 n \n", off).as_bytes());
-    }
-    pdf.extend_from_slice(
-        format!(
-            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{}\n%%EOF\n",
-            offsets.len(),
-            xref_pos
-        )
-        .as_bytes(),
-    );
-    fs::write(dst, pdf).map_err(|e| e.to_string())
-}
-
 pub fn convert_image_native(src: &Path, dst: &Path, target_ext: &str) -> Result<String, String> {
+    if target_ext == "pdf" {
+        crate::image_tools::pdf_gif::write_images_to_pdf_path(
+            std::slice::from_ref(&src.to_path_buf()),
+            dst,
+            crate::image_tools::pdf_gif::PdfPageMode::Fit,
+            0.0,
+        )?;
+        return Ok("PDF (lossless)".into());
+    }
     let ext = src
         .extension()
         .and_then(|s| s.to_str())
@@ -1328,10 +1266,6 @@ pub fn convert_image_native(src: &Path, dst: &Path, target_ext: &str) -> Result<
         img
     };
     let note = match target_ext {
-        "pdf" => {
-            write_image_as_pdf(&img, dst)?;
-            "PDF (Q95 image)"
-        }
         "jpg" | "jpeg" => {
             let rgb = flatten_to_rgb(&img);
             let (w, h) = rgb.dimensions();
@@ -1760,11 +1694,11 @@ fn read_document_text(src: &Path, from_ext: &str) -> Result<String, String> {
             for i in 0..archive.len() {
                 let entry = archive.by_index(i).map_err(|e| e.to_string())?;
                 let lower = entry.name().to_ascii_lowercase();
-                if lower.ends_with(".xhtml") || lower.ends_with(".html") || lower.ends_with(".htm")
+                if (lower.ends_with(".xhtml") || lower.ends_with(".html") || lower.ends_with(".htm"))
+                    && !lower.contains("nav.xhtml")
+                    && !lower.contains("toc.xhtml")
                 {
-                    if !lower.contains("nav.xhtml") && !lower.contains("toc.xhtml") {
-                        names.push(entry.name().to_string());
-                    }
+                    names.push(entry.name().to_string());
                 }
             }
             names.sort();
@@ -2885,7 +2819,7 @@ pub fn convert_ffmpeg(
                 .arg("-y")
                 .arg("-i")
                 .arg(src)
-                .args(["-map", "0:v?", "-map", "0:a?", "-c", "copy"]);
+                .args(["-map", "0:v?", "-map", "0:a?", "-map_metadata", "0", "-c", "copy"]);
             if matches!(target_ext, "mp4" | "mov" | "m4v") {
                 remux.args(["-movflags", "+faststart"]);
             }
@@ -2899,7 +2833,10 @@ pub fn convert_ffmpeg(
             }
 
             let mut cmd = std::process::Command::new(bin);
-            cmd.arg("-y").arg("-i").arg(src).args(["-map", "0:v?", "-map", "0:a?"]);
+            cmd.arg("-y")
+                .arg("-i")
+                .arg(src)
+                .args(["-map", "0:v?", "-map", "0:a?", "-map_metadata", "0"]);
             let note = match target_ext {
                 "mp4" | "mov" | "m4v" => {
                     cmd.args([
@@ -2927,6 +2864,8 @@ pub fn convert_ffmpeg(
                         "0:v?",
                         "-map",
                         "0:a?",
+                        "-map_metadata",
+                        "0",
                         "-c:v",
                         "libx264",
                         "-crf",
@@ -2973,7 +2912,7 @@ pub fn convert_ffmpeg(
                         "-c:v",
                         "libvpx-vp9",
                         "-crf",
-                        "24",
+                        "20",
                         "-b:v",
                         "0",
                         "-row-mt",
@@ -2981,7 +2920,7 @@ pub fn convert_ffmpeg(
                         "-c:a",
                         "libopus",
                         "-b:a",
-                        "192k",
+                        "256k",
                     ]);
                     "HQ re-encode (VP9/Opus)"
                 }
@@ -3032,13 +2971,13 @@ pub fn convert_ffmpeg(
             cmd.arg("-y")
                 .arg("-i")
                 .arg(src)
-                .args(["-vn", "-c:a", "aac", "-b:a", "256k"]);
+                .args(["-vn", "-c:a", "aac", "-b:a", "320k"]);
             if target_ext == "m4a" {
                 cmd.args(["-movflags", "+faststart"]);
             }
             cmd.arg(dst);
             run_ffmpeg_with_progress(cmd, dst, duration_secs, cancel, on_progress)?;
-            Ok("AAC 256k".into())
+            Ok("AAC 320k".into())
         }
         "mp3" => {
             let mut cmd = std::process::Command::new(bin);
@@ -3077,7 +3016,7 @@ pub fn convert_ffmpeg(
                 .arg(src)
                 .args([
                     "-vf",
-                    "fps=12,scale=640:-1:flags=lanczos,split[s0][s1];[s0]palettegen[p];[s1][p]paletteuse",
+                    "fps=15,scale='min(960,iw)':-1:flags=lanczos,split[s0][s1];[s0]palettegen=stats_mode=diff[p];[s1][p]paletteuse=dither=sierra2_4a",
                 ])
                 .arg(dst);
             run_ffmpeg_with_progress(cmd, dst, duration_secs, cancel, on_progress)?;
@@ -3088,10 +3027,50 @@ pub fn convert_ffmpeg(
             cmd.arg("-y")
                 .arg("-i")
                 .arg(src)
-                .args(["-c:v", "libaom-av1", "-crf", "22", "-still-picture", "1"])
+                .args(["-c:v", "libaom-av1", "-crf", "18", "-cpu-used", "4", "-still-picture", "1"])
                 .arg(dst);
             run_ffmpeg_with_progress(cmd, dst, duration_secs, cancel, on_progress)?;
             Ok("AVIF HQ".into())
+        }
+        "jpg" | "jpeg" => {
+            let mut cmd = std::process::Command::new(bin);
+            cmd.arg("-y")
+                .arg("-i")
+                .arg(src)
+                .args(["-frames:v", "1", "-q:v", "2"])
+                .arg(dst);
+            run_ffmpeg_with_progress(cmd, dst, duration_secs, cancel, on_progress)?;
+            Ok("HQ JPEG".into())
+        }
+        "png" => {
+            let mut cmd = std::process::Command::new(bin);
+            cmd.arg("-y")
+                .arg("-i")
+                .arg(src)
+                .args(["-frames:v", "1"])
+                .arg(dst);
+            run_ffmpeg_with_progress(cmd, dst, duration_secs, cancel, on_progress)?;
+            Ok("Lossless PNG".into())
+        }
+        "webp" => {
+            let mut cmd = std::process::Command::new(bin);
+            cmd.arg("-y")
+                .arg("-i")
+                .arg(src)
+                .args(["-frames:v", "1", "-c:v", "libwebp", "-lossless", "1"])
+                .arg(dst);
+            run_ffmpeg_with_progress(cmd, dst, duration_secs, cancel, on_progress)?;
+            Ok("Lossless WebP".into())
+        }
+        "bmp" | "tiff" | "tif" => {
+            let mut cmd = std::process::Command::new(bin);
+            cmd.arg("-y")
+                .arg("-i")
+                .arg(src)
+                .args(["-frames:v", "1"])
+                .arg(dst);
+            run_ffmpeg_with_progress(cmd, dst, duration_secs, cancel, on_progress)?;
+            Ok("Lossless".into())
         }
         _ => {
             let mut cmd = std::process::Command::new(bin);
@@ -3173,7 +3152,7 @@ mod tests {
         assert_eq!(decoded_webp, img);
         assert!(fs::read(dir.path().join("out.pdf"))
             .unwrap()
-            .starts_with(b"%PDF-1.4"));
+            .starts_with(b"%PDF-"));
 
         // Luma grayscale input should also convert cleanly to JPEG & WebP
         let src_luma = dir.path().join("gray.png");
@@ -3224,11 +3203,11 @@ mod tests {
         fs::write(&soffice, b"stub").unwrap();
 
         assert_eq!(
-            find_binary_in_roots("ffmpeg", &[tools_root.clone()]),
+            find_binary_in_roots("ffmpeg", std::slice::from_ref(&tools_root)),
             Some(ff)
         );
         assert_eq!(
-            find_binary_in_roots("yt-dlp", &[tools_root.clone()]),
+            find_binary_in_roots("yt-dlp", std::slice::from_ref(&tools_root)),
             Some(ytdlp)
         );
         assert_eq!(
@@ -3507,5 +3486,35 @@ mod tests {
         cancel_convert_job(&core, "q-test-1");
         let after = crate::state::lock_unpoison(&core.converter_jobs)[0].status.clone();
         assert_eq!(after, "ready");
+    }
+
+    #[test]
+    fn ffmpeg_image_targets_preserve_quality() {
+        let Some(ff) = find_binary("ffmpeg") else {
+            return;
+        };
+        let dir = tempdir().unwrap();
+        let src = dir.path().join("sample.png");
+        let img = ImageBuffer::from_fn(96, 64, |x, y| {
+            Rgba([(x * 2) as u8, (y * 3) as u8, ((x + y) % 255) as u8, 255])
+        });
+        img.save(&src).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut progress = |_p: f32| {};
+
+        let dst_jpg = dir.path().join("out.jpg");
+        let note_jpg = convert_ffmpeg(&ff, &src, &dst_jpg, "jpg", &cancel, &mut progress).unwrap();
+        assert_eq!(note_jpg, "HQ JPEG");
+        assert!(fs::metadata(&dst_jpg).unwrap().len() > 0);
+
+        let dst_png = dir.path().join("out.png");
+        let note_png = convert_ffmpeg(&ff, &src, &dst_png, "png", &cancel, &mut progress).unwrap();
+        assert_eq!(note_png, "Lossless PNG");
+        assert_eq!(image::open(&dst_png).unwrap().to_rgba8(), img);
+
+        let dst_webp = dir.path().join("out.webp");
+        let note_webp = convert_ffmpeg(&ff, &src, &dst_webp, "webp", &cancel, &mut progress).unwrap();
+        assert_eq!(note_webp, "Lossless WebP");
+        assert_eq!(image::open(&dst_webp).unwrap().to_rgba8(), img);
     }
 }

@@ -5,9 +5,13 @@ use super::{
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 use image::codecs::gif::GifDecoder;
-use image::codecs::jpeg::JpegEncoder;
+use image::codecs::png::{CompressionType, FilterType as PngFilter, PngEncoder};
 use image::imageops::FilterType;
-use image::{AnimationDecoder, DynamicImage, ExtendedColorType, ImageFormat, RgbaImage};
+use image::metadata::Orientation;
+use image::{
+    AnimationDecoder, DynamicImage, ExtendedColorType, ImageDecoder, ImageEncoder, ImageFormat,
+    ImageReader, RgbaImage,
+};
 use krilla::geom::Size;
 use krilla::image::Image as KrillaImage;
 use krilla::page::PageSettings;
@@ -40,12 +44,12 @@ impl PdfPageMode {
     }
 }
 
-pub fn images_to_pdf(
+pub fn write_images_to_pdf_path(
     inputs: &[PathBuf],
-    out_dir: &Path,
+    dst: &Path,
     page_mode: PdfPageMode,
     margin_pt: f32,
-) -> Result<PathBuf, String> {
+) -> Result<(), String> {
     if inputs.is_empty() {
         return Err("Select at least one image to merge into PDF".into());
     }
@@ -53,13 +57,47 @@ pub fn images_to_pdf(
     let mut doc = Document::new();
 
     for path in inputs {
-        let img = load_image_oriented(path)?;
-        let rgb = flatten_to_rgb(&img);
-        let (w, h) = rgb.dimensions();
-        let mut jpeg = Vec::new();
-        let mut enc = JpegEncoder::new_with_quality(Cursor::new(&mut jpeg), 92);
-        enc.encode(rgb.as_raw(), w, h, ExtendedColorType::Rgb8)
-            .map_err(|e| format!("Failed to encode image for PDF: {}", e))?;
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        let unrotated_jpg = if matches!(ext.as_str(), "jpg" | "jpeg") {
+            let orient = ImageReader::open(path)
+                .ok()
+                .and_then(|r| r.with_guessed_format().ok())
+                .and_then(|r| r.into_decoder().ok())
+                .and_then(|mut d| d.orientation().ok())
+                .unwrap_or(Orientation::NoTransforms);
+            if orient == Orientation::NoTransforms {
+                fs::read(path).ok().and_then(|raw| {
+                    KrillaImage::from_jpeg(raw.into(), false).ok()
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let krilla_img = if let Some(jimg) = unrotated_jpg {
+            jimg
+        } else {
+            let img = load_image_oriented(path)?;
+            let rgb = flatten_to_rgb(&img);
+            let (w, h) = rgb.dimensions();
+            let mut png_buf = Vec::new();
+            let enc = PngEncoder::new_with_quality(
+                &mut png_buf,
+                CompressionType::Default,
+                PngFilter::Adaptive,
+            );
+            enc.write_image(rgb.as_raw(), w, h, ExtendedColorType::Rgb8)
+                .map_err(|e| format!("Failed to encode image for PDF: {}", e))?;
+            KrillaImage::from_png(png_buf.into(), false)
+                .map_err(|e| format!("Failed to embed image into PDF: {:?}", e))?
+        };
+        let (w, h) = krilla_img.size();
 
         let (page_w, page_h, draw_w, draw_h, ox, oy) = match page_mode {
             PdfPageMode::Fit => {
@@ -84,8 +122,6 @@ pub fn images_to_pdf(
             }
         };
 
-        let krilla_img = KrillaImage::from_jpeg(jpeg.into(), false)
-            .map_err(|e| format!("Failed to embed image into PDF: {:?}", e))?;
         let mut page = doc.start_page_with(
             PageSettings::from_wh(page_w, page_h)
                 .ok_or_else(|| "Invalid PDF page dimensions".to_string())?,
@@ -104,10 +140,24 @@ pub fn images_to_pdf(
     let bytes = doc
         .finish()
         .map_err(|e| format!("Failed to write PDF document: {:?}", e))?;
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    fs::write(dst, bytes).map_err(|e| e.to_string())
+}
+
+pub fn images_to_pdf(
+    inputs: &[PathBuf],
+    out_dir: &Path,
+    page_mode: PdfPageMode,
+    margin_pt: f32,
+) -> Result<PathBuf, String> {
+    if inputs.is_empty() {
+        return Err("Select at least one image to merge into PDF".into());
+    }
     let stem = source_stem(&inputs[0]);
     let out_path = image_output_path(out_dir, &stem, "merged", "pdf");
-    fs::create_dir_all(out_dir).map_err(|e| e.to_string())?;
-    fs::write(&out_path, bytes).map_err(|e| e.to_string())?;
+    write_images_to_pdf_path(inputs, &out_path, page_mode, margin_pt)?;
     Ok(out_path)
 }
 
@@ -545,7 +595,7 @@ pub fn extract_images_from_pdf(input: &Path, out_dir: &Path) -> Result<PathBuf, 
                     .unwrap_or(false)
             } else if decoded.len() >= expected_px * 4 && cs == b"DeviceCMYK" {
                 let mut rgb = Vec::with_capacity(expected_px * 3);
-                for px in decoded[..expected_px * 4].chunks_exact(4) {
+                for px in decoded[..expected_px * 4].as_chunks::<4>().0 {
                     let c = px[0] as f32 / 255.0;
                     let m = px[1] as f32 / 255.0;
                     let y = px[2] as f32 / 255.0;
@@ -607,7 +657,7 @@ pub fn make_gif(
         let ffmpeg = crate::state::find_binary("ffmpeg")
             .ok_or_else(|| "FFmpeg is required to turn video into GIF".to_string())?;
         let vf = format!(
-            "fps={},scale={}:-1:flags=lanczos,split[s0][s1];[s0]palettegen[p];[s1][p]paletteuse",
+            "fps={},scale='min({},iw)':-1:flags=lanczos,split[s0][s1];[s0]palettegen=stats_mode=diff[p];[s1][p]paletteuse=dither=sierra2_4a",
             safe_fps, safe_w
         );
         let mut cmd = std::process::Command::new(&ffmpeg);

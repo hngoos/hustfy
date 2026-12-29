@@ -1,6 +1,6 @@
 use super::{
     create_zip_from_entries, encode_image_bytes, image_output_path, load_image_oriented,
-    save_image_format, source_stem,
+    save_image_hq, source_stem,
 };
 use image::codecs::gif::GifDecoder;
 use image::imageops::{self, FilterType};
@@ -76,11 +76,11 @@ pub fn resize_image(
                             }
                         };
                         let (num, den) = fr.delay().numer_denom_ms();
-                        let delay_cs = ((if den == 0 { 100 } else { num / den }) as f32 / 10.0)
+                        let delay_cs = (num.checked_div(den).unwrap_or(100) as f32 / 10.0)
                             .round()
                             .max(2.0) as u16;
                         let mut px = DynamicImage::ImageRgba8(fr.into_buffer())
-                            .resize_exact(nw_u16 as u32, nh_u16 as u32, FilterType::Triangle)
+                            .resize_exact(nw_u16 as u32, nh_u16 as u32, FilterType::Lanczos3)
                             .to_rgba8()
                             .into_raw();
                         let mut gf = gif::Frame::from_rgba_speed(nw_u16, nh_u16, &mut px, 12);
@@ -112,7 +112,7 @@ pub fn resize_image(
         &format!("{}x{}", nw, nh),
         &final_ext,
     );
-    save_image_format(&resized, &out_path, &final_ext, 95)?;
+    save_image_hq(&resized, &out_path, &final_ext, 95)?;
     Ok(out_path)
 }
 
@@ -196,6 +196,7 @@ pub fn apply_crop_img(
     DynamicImage::ImageRgba8(cropped)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn crop_image(
     input: &Path,
     out_dir: &Path,
@@ -211,7 +212,7 @@ pub fn crop_image(
     let final_ext = if circle { "png" } else { out_ext };
     let suffix = if circle { "circle" } else { "cropped" };
     let out_path = image_output_path(out_dir, &source_stem(input), suffix, final_ext);
-    save_image_format(&cropped, &out_path, final_ext, 95)?;
+    save_image_hq(&cropped, &out_path, final_ext, 95)?;
     Ok(out_path)
 }
 
@@ -224,7 +225,7 @@ pub fn rotate_flip_image(
     out_ext: Option<&str>,
 ) -> Result<PathBuf, String> {
     let mut img = load_image_oriented(input)?;
-    let norm_deg = ((rotate_deg % 360) + 360) % 360;
+    let norm_deg = rotate_deg.rem_euclid(360);
     img = match norm_deg {
         90 => img.rotate90(),
         180 => img.rotate180(),
@@ -251,35 +252,52 @@ pub fn rotate_flip_image(
         },
     };
     let out_path = image_output_path(out_dir, &source_stem(input), "rotated", &final_ext);
-    save_image_format(&img, &out_path, &final_ext, 95)?;
+    save_image_hq(&img, &out_path, &final_ext, 95)?;
     Ok(out_path)
 }
 
-fn sample_bilinear(src: &RgbaImage, sx: f32, sy: f32) -> Rgba<u8> {
+fn catmull_rom_weight(t: f32) -> f32 {
+    let a = t.abs();
+    if a <= 1.0 {
+        1.5 * a * a * a - 2.5 * a * a + 1.0
+    } else if a < 2.0 {
+        -0.5 * a * a * a + 2.5 * a * a - 4.0 * a + 2.0
+    } else {
+        0.0
+    }
+}
+
+fn sample_bicubic(src: &RgbaImage, sx: f32, sy: f32) -> Rgba<u8> {
     let w = src.width() as i32;
     let h = src.height() as i32;
     if sx < 0.0 || sy < 0.0 || sx > (w - 1) as f32 || sy > (h - 1) as f32 {
         return Rgba([0, 0, 0, 0]);
     }
-    let x0 = sx.floor() as i32;
-    let y0 = sy.floor() as i32;
-    let x1 = (x0 + 1).min(w - 1);
-    let y1 = (y0 + 1).min(h - 1);
-    let fx = sx - x0 as f32;
-    let fy = sy - y0 as f32;
+    let ix = sx.floor() as i32;
+    let iy = sy.floor() as i32;
+    let fx = sx - ix as f32;
+    let fy = sy - iy as f32;
 
-    let p00 = src.get_pixel(x0 as u32, y0 as u32).0;
-    let p10 = src.get_pixel(x1 as u32, y0 as u32).0;
-    let p01 = src.get_pixel(x0 as u32, y1 as u32).0;
-    let p11 = src.get_pixel(x1 as u32, y1 as u32).0;
-
-    let mut out = [0u8; 4];
-    for c in 0..4 {
-        let top = p00[c] as f32 * (1.0 - fx) + p10[c] as f32 * fx;
-        let bot = p01[c] as f32 * (1.0 - fx) + p11[c] as f32 * fx;
-        out[c] = (top * (1.0 - fy) + bot * fy).round().clamp(0.0, 255.0) as u8;
+    let mut acc = [0.0f32; 4];
+    for j in -1..=2 {
+        let wy = catmull_rom_weight(j as f32 - fy);
+        let py = (iy + j).clamp(0, h - 1) as u32;
+        for i in -1..=2 {
+            let wx = catmull_rom_weight(i as f32 - fx);
+            let px = (ix + i).clamp(0, w - 1) as u32;
+            let weight = wx * wy;
+            let p = src.get_pixel(px, py).0;
+            for c in 0..4 {
+                acc[c] += p[c] as f32 * weight;
+            }
+        }
     }
-    Rgba(out)
+    Rgba([
+        acc[0].round().clamp(0.0, 255.0) as u8,
+        acc[1].round().clamp(0.0, 255.0) as u8,
+        acc[2].round().clamp(0.0, 255.0) as u8,
+        acc[3].round().clamp(0.0, 255.0) as u8,
+    ])
 }
 
 pub fn apply_straighten_img(img: &DynamicImage, angle_deg: f32, auto_crop: bool) -> DynamicImage {
@@ -334,7 +352,7 @@ pub fn apply_straighten_img(img: &DynamicImage, angle_deg: f32, auto_crop: bool)
         let dy = y as f32 - dcy;
         let sx = dx * cos_a + dy * sin_a + cx;
         let sy = -dx * sin_a + dy * cos_a + cy;
-        *px = sample_bilinear(&rgba, sx, sy);
+        *px = sample_bicubic(&rgba, sx, sy);
     }
     DynamicImage::ImageRgba8(out)
 }
@@ -349,7 +367,7 @@ pub fn straighten_image(
     let img = load_image_oriented(input)?;
     let out = apply_straighten_img(&img, angle_deg, auto_crop);
     let out_path = image_output_path(out_dir, &source_stem(input), "straight", out_ext);
-    save_image_format(&out, &out_path, out_ext, 95)?;
+    save_image_hq(&out, &out_path, out_ext, 95)?;
     Ok(out_path)
 }
 
@@ -441,7 +459,7 @@ pub fn combine_images(
         }
         CombineLayout::Grid(cols_raw) => {
             let cols = cols_raw.clamp(1, 12) as usize;
-            let rows = (imgs.len() + cols - 1) / cols;
+            let rows = imgs.len().div_ceil(cols);
             let cell_w = imgs.iter().map(|i| i.width()).max().unwrap_or(1);
             let cell_h = imgs.iter().map(|i| i.height()).max().unwrap_or(1);
             let total_w = (cols as u32) * cell_w + (cols.saturating_sub(1) as u32) * gap;
@@ -459,11 +477,11 @@ pub fn combine_images(
     };
 
     let mut canvas = RgbaImage::from_pixel(canvas_w, canvas_h, Rgba(bg));
-    for (img, (x, y)) in imgs.iter().zip(positions.into_iter()) {
+    for (img, (x, y)) in imgs.iter().zip(positions) {
         imageops::overlay(&mut canvas, &img.to_rgba8(), x, y);
     }
     let stem = source_stem(&inputs[0]);
     let out_path = image_output_path(out_dir, &stem, "combined", out_ext);
-    save_image_format(&DynamicImage::ImageRgba8(canvas), &out_path, out_ext, 95)?;
+    save_image_hq(&DynamicImage::ImageRgba8(canvas), &out_path, out_ext, 95)?;
     Ok(out_path)
 }

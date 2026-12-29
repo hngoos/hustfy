@@ -32,7 +32,7 @@ fn encode_quantized_png(img: &DynamicImage, colors: usize) -> Result<Vec<u8>, St
     let nq = NeuQuant::new(10, colors.clamp(16, 256), &raw);
     let palette = nq.color_map_rgba();
     let mut indices = Vec::with_capacity((w as usize) * (h as usize));
-    for px in raw.chunks_exact_mut(4) {
+    for px in raw.as_chunks_mut::<4>().0 {
         let idx = nq.index_of(px);
         indices.push(idx as u8);
     }
@@ -41,7 +41,7 @@ fn encode_quantized_png(img: &DynamicImage, colors: usize) -> Result<Vec<u8>, St
     let mut rgb_pal = Vec::with_capacity(palette.len() / 4 * 3);
     let mut trns = Vec::with_capacity(palette.len() / 4);
     let mut has_alpha = false;
-    for chunk in palette.chunks_exact(4) {
+    for chunk in palette.as_chunks::<4>().0 {
         rgb_pal.extend_from_slice(&chunk[..3]);
         trns.push(chunk[3]);
         if chunk[3] < 255 {
@@ -222,11 +222,11 @@ pub fn compress_gif(
         for frame_res in std::iter::once(Ok(first_frame)).chain(frames_iter) {
             let frame = frame_res.map_err(|e| format!("Failed to decode GIF frame: {}", e))?;
             let (num, den) = frame.delay().numer_denom_ms();
-            let delay_ms = if den == 0 { 100 } else { num / den };
+            let delay_ms = num.checked_div(den).unwrap_or(100);
             let delay_cs = ((delay_ms as f32) / 10.0).round().max(2.0) as u16;
             let rgba: RgbaImage = if scale < 0.999 {
                 DynamicImage::ImageRgba8(frame.into_buffer())
-                    .resize_exact(out_w as u32, out_h as u32, FilterType::Triangle)
+                    .resize_exact(out_w as u32, out_h as u32, FilterType::Lanczos3)
                     .to_rgba8()
             } else {
                 frame.into_buffer()
@@ -234,7 +234,7 @@ pub fn compress_gif(
             let mut pixels = rgba.into_raw();
             if max_colors < 256 {
                 let nq = NeuQuant::new(speed, (max_colors as usize).clamp(8, 256), &pixels);
-                for px in pixels.chunks_exact_mut(4) {
+                for px in pixels.as_chunks_mut::<4>().0 {
                     nq.map_pixel(px);
                 }
             }

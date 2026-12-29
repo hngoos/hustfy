@@ -579,6 +579,21 @@ pub fn save_image_format(
     f.flush().map_err(|e| e.to_string())
 }
 
+/// Saves non-compression outputs losslessly for PNG/WebP/BMP/TIFF and at `jpg_quality` for JPEG.
+pub fn save_image_hq(
+    img: &DynamicImage,
+    out_path: &Path,
+    ext: &str,
+    jpg_quality: u8,
+) -> Result<(), String> {
+    let q = if ext.eq_ignore_ascii_case("webp") {
+        100
+    } else {
+        jpg_quality
+    };
+    save_image_format(img, out_path, ext, q)
+}
+
 pub fn image_output_path(dir: &Path, stem: &str, suffix: &str, ext: &str) -> PathBuf {
     let clean_stem: String = stem
         .chars()
@@ -1015,5 +1030,276 @@ mod tests {
             "OCR output did not contain HUSTFY: {:?}",
             text
         );
+    }
+
+    #[test]
+    fn quality_lossless_webp_pdf_and_bicubic_straighten() {
+        let dir = tempdir().unwrap();
+        let out = dir.path().join("out");
+        let src_png = make_sample_png(dir.path(), "hq.png", 128, 96);
+        let orig = image::open(&src_png).unwrap();
+
+        // save_image_hq writes lossless WebP (bit-exact round-trip).
+        let webp_out = out.join("lossless.webp");
+        save_image_hq(&orig, &webp_out, "webp", 82).unwrap();
+        assert_eq!(image::open(&webp_out).unwrap().to_rgba8(), orig.to_rgba8());
+
+        // images_to_pdf embeds PNG losslessly (FlateDecode -> image_001.png).
+        let pdf_png = pdf_gif::images_to_pdf(
+            std::slice::from_ref(&src_png),
+            &out,
+            pdf_gif::PdfPageMode::Fit,
+            0.0,
+        )
+        .unwrap();
+        let zip_png = pdf_gif::extract_images_from_pdf(&pdf_png, &out).unwrap();
+        let mut za_png = ZipArchive::new(File::open(&zip_png).unwrap()).unwrap();
+        assert_eq!(za_png.len(), 1);
+        let mut entry_png = za_png.by_index(0).unwrap();
+        assert!(entry_png.name().ends_with(".png"), "name={}", entry_png.name());
+        let mut extracted_png = Vec::new();
+        entry_png.read_to_end(&mut extracted_png).unwrap();
+        let decoded_pdf_png = image::load_from_memory(&extracted_png).unwrap().to_rgb8();
+        assert_eq!(decoded_pdf_png, orig.to_rgb8());
+
+        // images_to_pdf embeds unrotated JPG bit-exact (zero re-encode).
+        let src_jpg = dir.path().join("raw.jpg");
+        let mut jpg_bytes = Vec::new();
+        let mut jenc = JpegEncoder::new_with_quality(&mut jpg_bytes, 90);
+        let rgb = orig.to_rgb8();
+        jenc.encode(rgb.as_raw(), rgb.width(), rgb.height(), ExtendedColorType::Rgb8)
+            .unwrap();
+        fs::write(&src_jpg, &jpg_bytes).unwrap();
+        let pdf_jpg = pdf_gif::images_to_pdf(
+            std::slice::from_ref(&src_jpg),
+            &out,
+            pdf_gif::PdfPageMode::Fit,
+            0.0,
+        )
+        .unwrap();
+        let zip_jpg = pdf_gif::extract_images_from_pdf(&pdf_jpg, &out).unwrap();
+        let mut za_jpg = ZipArchive::new(File::open(&zip_jpg).unwrap()).unwrap();
+        assert_eq!(za_jpg.len(), 1);
+        let mut entry_jpg = za_jpg.by_index(0).unwrap();
+        assert!(entry_jpg.name().ends_with(".jpg"), "name={}", entry_jpg.name());
+        let mut extracted_jpg = Vec::new();
+        entry_jpg.read_to_end(&mut extracted_jpg).unwrap();
+        assert_eq!(extracted_jpg, jpg_bytes, "JPG inside PDF must be bit-exact");
+
+        // Catmull-Rom bicubic straighten stays sharp on high-contrast stripes.
+        let stripes = ImageBuffer::from_fn(96, 96, |x, _y| {
+            if (x / 6) % 2 == 0 {
+                Rgba([245, 245, 245, 255])
+            } else {
+                Rgba([15, 15, 15, 255])
+            }
+        });
+        let straightened = geometry::apply_straighten_img(&DynamicImage::ImageRgba8(stripes), 7.5, true);
+        assert!(straightened.width() > 60 && straightened.height() > 60);
+        let s_rgb = straightened.to_rgb8();
+        let min_l = s_rgb.pixels().map(|p| p[0]).min().unwrap();
+        let max_l = s_rgb.pixels().map(|p| p[0]).max().unwrap();
+        assert!(max_l.saturating_sub(min_l) > 200, "contrast lost: {}..{}", min_l, max_l);
+    }
+
+    #[test]
+    #[ignore]
+    fn ai_rembg_and_upscale_live_quality_verification() {
+        use std::collections::HashMap;
+        use std::sync::{Arc, Mutex};
+
+        fn laplacian_sharpness(img: &DynamicImage) -> f64 {
+            let g = img.to_luma8();
+            let (w, h) = g.dimensions();
+            if w < 3 || h < 3 {
+                return 0.0;
+            }
+            let mut sum = 0.0f64;
+            let mut cnt = 0u64;
+            for y in 1..h - 1 {
+                for x in 1..w - 1 {
+                    let c = g.get_pixel(x, y).0[0] as f64;
+                    let lap = -4.0 * c
+                        + g.get_pixel(x - 1, y).0[0] as f64
+                        + g.get_pixel(x + 1, y).0[0] as f64
+                        + g.get_pixel(x, y - 1).0[0] as f64
+                        + g.get_pixel(x, y + 1).0[0] as f64;
+                    sum += lap * lap;
+                    cnt += 1;
+                }
+            }
+            sum / cnt.max(1) as f64
+        }
+
+        fn mean_abs_err(a: &DynamicImage, b: &DynamicImage) -> f64 {
+            let ra = a.to_rgb8();
+            let rb = b.to_rgb8();
+            let (w, h) = ra.dimensions();
+            assert_eq!((w, h), rb.dimensions());
+            let mut sum = 0.0f64;
+            for (pa, pb) in ra.as_raw().iter().zip(rb.as_raw().iter()) {
+                sum += (*pa as f64 - *pb as f64).abs();
+            }
+            sum / ra.as_raw().len().max(1) as f64
+        }
+
+        let dir = tempdir().unwrap();
+        let data_dir = dir.path().join("appdata");
+        let out_dir = dir.path().join("out");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::create_dir_all(&out_dir).unwrap();
+
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let core = Arc::new(crate::state::AppCore {
+            config: Mutex::new(crate::state::AppConfig::default()),
+            http_client: reqwest::Client::builder()
+                .user_agent("Hustfy-Live-AI-Test/1.1.6")
+                .build()
+                .unwrap(),
+            downloads: Arc::new(Mutex::new(Vec::new())),
+            dl_cancels: Arc::new(Mutex::new(HashMap::new())),
+            dl_runtime: Arc::new(Mutex::new(HashMap::new())),
+            converter_jobs: Arc::new(Mutex::new(Vec::new())),
+            conv_cancels: Arc::new(Mutex::new(HashMap::new())),
+            app_data_dir: data_dir.clone(),
+            events: tx,
+        });
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let msg_rembg = rt.block_on(ai_ocr::install_ai_rembg(Arc::clone(&core))).unwrap();
+        println!("INSTALL rembg: {}", msg_rembg);
+        let msg_up = rt.block_on(ai_ocr::install_ai_upscale(Arc::clone(&core))).unwrap();
+        println!("INSTALL upscale: {}", msg_up);
+        assert!(ai_ocr::is_rembg_ready(&data_dir));
+        assert!(ai_ocr::is_upscale_ready(&data_dir));
+
+        // 1) Remove Background: 256x256 bright subject circle on contrasting background.
+        let subject_path = dir.path().join("subject.png");
+        let subj = ImageBuffer::from_fn(256, 256, |x, y| {
+            let dx = x as f32 - 128.0;
+            let dy = y as f32 - 128.0;
+            let d = (dx * dx + dy * dy).sqrt();
+            if d < 72.0 {
+                let shade = (220.0 - d * 1.1).clamp(90.0, 235.0) as u8;
+                Rgba([shade, (shade as f32 * 0.72) as u8, 80, 255])
+            } else {
+                Rgba([22, 30, 44, 255])
+            }
+        });
+        subj.save(&subject_path).unwrap();
+
+        let nobg_png = ai_ocr::remove_background_ai(&data_dir, &subject_path, &out_dir, None, "png").unwrap();
+        let nobg_img = image::open(&nobg_png).unwrap().to_rgba8();
+        assert_eq!(nobg_img.dimensions(), (256, 256));
+        let corner_a = nobg_img.get_pixel(8, 8).0[3];
+        let center_a = nobg_img.get_pixel(128, 128).0[3];
+        let transparent_px = nobg_img.pixels().filter(|p| p[3] < 16).count();
+        let opaque_px = nobg_img.pixels().filter(|p| p[3] > 200).count();
+        println!(
+            "REMBG PNG: dims={}x{} corner_a={} center_a={} transparent={} opaque={}",
+            nobg_img.width(),
+            nobg_img.height(),
+            corner_a,
+            center_a,
+            transparent_px,
+            opaque_px
+        );
+        assert!(transparent_px > 1000 && opaque_px > 1000 && center_a > 200 && corner_a == 0);
+
+        let nobg_jpg = ai_ocr::remove_background_ai(
+            &data_dir,
+            &subject_path,
+            &out_dir,
+            Some([255, 255, 255]),
+            "jpg",
+        )
+        .unwrap();
+        let nj = image::open(&nobg_jpg).unwrap().to_rgba8();
+        assert_eq!(nj.dimensions(), (256, 256));
+        assert!(nj.pixels().all(|p| p[3] == 255));
+        println!("REMBG SOLID JPG: dims={}x{} ok", nj.width(), nj.height());
+
+        // 2) Upscale AI 4x quality benchmark vs Triangle/Lanczos3.
+        let mut gt = RgbaImage::from_fn(256, 256, |x, y| {
+            let stripe = if (x as i32 - y as i32).abs() < 14 { 235 } else { 24 };
+            let grad_b = ((x * 200) / 256) as u8;
+            let grad_g = ((y * 180) / 256) as u8;
+            if x > 24 && x < 232 && y > 16 && y < 100 {
+                Rgba([248, 248, 248, 255])
+            } else {
+                Rgba([stripe, grad_g, grad_b, 255])
+            }
+        });
+        edit::draw_text_rgba(&mut gt, "HUSTFY", 36, 34, 48.0, [16, 16, 20, 255], false, None);
+        let gt_dyn = DynamicImage::ImageRgba8(gt);
+        let low = gt_dyn.resize_exact(64, 64, FilterType::Triangle);
+        let low_path = dir.path().join("low64.png");
+        low.save(&low_path).unwrap();
+
+        let naive_tri = low.resize_exact(256, 256, FilterType::Triangle);
+        let naive_lan = low.resize_exact(256, 256, FilterType::Lanczos3);
+
+        let up4_path = ai_ocr::upscale_image_ai(&data_dir, &low_path, &out_dir, 4, false, "png").unwrap();
+        let up4 = image::open(&up4_path).unwrap();
+        assert_eq!((up4.width(), up4.height()), (256, 256));
+
+        let gt_sharp = laplacian_sharpness(&gt_dyn);
+        let tri_sharp = laplacian_sharpness(&naive_tri);
+        let lan_sharp = laplacian_sharpness(&naive_lan);
+        let esr_sharp = laplacian_sharpness(&up4);
+        let tri_mae = mean_abs_err(&gt_dyn, &naive_tri);
+        let lan_mae = mean_abs_err(&gt_dyn, &naive_lan);
+        let esr_mae = mean_abs_err(&gt_dyn, &up4);
+        println!(
+            "UPSCALE 4x SHARP (laplacian var): gt={:.1} tri={:.1} lanczos={:.1} realesrgan={:.1}",
+            gt_sharp, tri_sharp, lan_sharp, esr_sharp
+        );
+        println!(
+            "UPSCALE 4x MAE vs GT: tri={:.2} lanczos={:.2} realesrgan={:.2}",
+            tri_mae, lan_mae, esr_mae
+        );
+        assert!(
+            esr_sharp > tri_sharp && esr_sharp > lan_sharp,
+            "expected Real-ESRGAN sharper than naive upscaling"
+        );
+        assert!(esr_mae < 45.0, "color/structure diverged too much: mae={}", esr_mae);
+
+        // 3) Upscale 2x photo PNG + 2x anime WebP.
+        let up2_path = ai_ocr::upscale_image_ai(&data_dir, &low_path, &out_dir, 2, false, "png").unwrap();
+        let up2 = image::open(&up2_path).unwrap();
+        assert_eq!((up2.width(), up2.height()), (128, 128));
+        println!("UPSCALE 2x PHOTO PNG: {}x{} sharp={:.1}", up2.width(), up2.height(), laplacian_sharpness(&up2));
+
+        let up2_anime = ai_ocr::upscale_image_ai(&data_dir, &low_path, &out_dir, 2, true, "webp").unwrap();
+        let up2a = image::open(&up2_anime).unwrap();
+        assert_eq!((up2a.width(), up2a.height()), (128, 128));
+        println!("UPSCALE 2x ANIME WEBP: {}x{} bytes={}", up2a.width(), up2a.height(), fs::metadata(&up2_anime).unwrap().len());
+
+        // 4) Upscale 2x transparent RGBA PNG preserves alpha cleanly.
+        let alpha_path = dir.path().join("alpha128.png");
+        let alpha_img = ImageBuffer::from_fn(128, 128, |x, y| {
+            let dx = x as f32 - 64.0;
+            let dy = y as f32 - 64.0;
+            if dx * dx + dy * dy < 36.0 * 36.0 {
+                Rgba([220u8, 90, 50, 255])
+            } else {
+                Rgba([0u8, 0, 0, 0])
+            }
+        });
+        alpha_img.save(&alpha_path).unwrap();
+        let up_alpha_path = ai_ocr::upscale_image_ai(&data_dir, &alpha_path, &out_dir, 2, false, "png").unwrap();
+        let up_alpha = image::open(&up_alpha_path).unwrap().to_rgba8();
+        assert_eq!(up_alpha.dimensions(), (256, 256));
+        assert_eq!(up_alpha.get_pixel(4, 4).0[3], 0, "corner must remain transparent");
+        assert!(up_alpha.get_pixel(128, 128).0[3] > 200, "center must remain opaque");
+        println!(
+            "UPSCALE 2x ALPHA PNG: {}x{} corner_a={} center_a={}",
+            up_alpha.width(),
+            up_alpha.height(),
+            up_alpha.get_pixel(4, 4).0[3],
+            up_alpha.get_pixel(128, 128).0[3]
+        );
+
+        ai_ocr::clear_rembg_session();
     }
 }
