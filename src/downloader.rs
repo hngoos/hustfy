@@ -438,10 +438,7 @@ pub fn site_display_name(raw_url: &str) -> String {
 pub fn signin_required_message(url: &str, expired: bool) -> String {
     let site = site_display_name(url);
     if expired {
-        format!(
-            "{} sign-in expired — please sign in again to download this link.",
-            site
-        )
+        format!("{} requires signing in again to download this link.", site)
     } else {
         format!("{} requires sign-in to download this link.", site)
     }
@@ -1794,7 +1791,13 @@ async fn resolve_pixiv_artwork(
     let meta_url = format!("https://www.pixiv.net/ajax/illust/{}", id);
     let has_pixiv_cookie = cookies_path
         .and_then(|cp| cookie_header_for_url(cp, &meta_url))
-        .is_some();
+        .is_some_and(|hdr| {
+            hdr.split(';').any(|p| {
+                p.trim()
+                    .strip_prefix("PHPSESSID=")
+                    .is_some_and(|v| !v.is_empty())
+            })
+        });
     let meta_resp = build_req(&meta_url)
         .send()
         .await
@@ -7343,13 +7346,15 @@ mod tests {
             ),
             "YouTube requires sign-in to download this link."
         );
-        assert!(classify_ytdlp_error_for_url(
-            "https://www.youtube.com/watch?v=abc",
-            "ERROR: Private video. Sign in",
-            true,
-            true
-        )
-        .contains("YouTube sign-in expired"));
+        assert_eq!(
+            classify_ytdlp_error_for_url(
+                "https://www.youtube.com/watch?v=abc",
+                "ERROR: Private video. Sign in",
+                true,
+                true
+            ),
+            "YouTube requires signing in again to download this link."
+        );
         assert!(classify_ytdlp_error("ERROR: Unsupported URL: https://example.com/about", true)
             .contains("No downloadable file or media"));
         assert!(classify_ytdlp_error("ERROR: Requested format is not available", false)
@@ -7460,7 +7465,7 @@ mod tests {
         );
         assert_eq!(
             signin_required_message("https://www.pixiv.net/en/artworks/153837058", true),
-            "Pixiv sign-in expired — please sign in again to download this link."
+            "Pixiv requires signing in again to download this link."
         );
     }
 

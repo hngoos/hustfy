@@ -2009,7 +2009,7 @@ impl App {
 
         if let Some(err) = &self.dl_error {
             let needs_signin =
-                err.contains("requires sign-in") || err.contains("sign-in expired");
+                err.contains("requires sign-in") || err.contains("requires signing in");
             let mut err_row = row![
                 icons::alert(14.0, p.error_fg),
                 text(err.as_str()).size(12.0).color(p.error_fg).width(Length::Fill),

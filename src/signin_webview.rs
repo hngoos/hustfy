@@ -43,7 +43,7 @@ mod imp {
     use std::time::{Duration, Instant};
     use webview2_com::Microsoft::Web::WebView2::Win32::{
         ICoreWebView2, ICoreWebView2Controller, ICoreWebView2CookieList, ICoreWebView2Environment,
-        ICoreWebView2Settings2, ICoreWebView2_2,
+        ICoreWebView2_2,
     };
     use webview2_com::{
         take_pwstr, CreateCoreWebView2ControllerCompletedHandler,
@@ -56,12 +56,12 @@ mod imp {
         DWMWA_WINDOW_CORNER_PREFERENCE,
     };
     use windows::Win32::Graphics::Gdi::{
-        BeginPaint, CreateFontW, CreatePen, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint,
-        FillRect, InvalidateRect, LineTo, MoveToEx, RoundRect, ScreenToClient, SelectObject,
-        SetBkMode, SetTextColor, UpdateWindow, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
-        DEFAULT_CHARSET, DEFAULT_PITCH, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_SINGLELINE,
-        DT_VCENTER, FF_DONTCARE, FW_BOLD, FW_SEMIBOLD, HFONT, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
-        PS_SOLID, TRANSPARENT,
+        BeginPaint, ClientToScreen, CreateFontW, CreatePen, CreateSolidBrush, DeleteObject,
+        DrawTextW, EndPaint, FillRect, InvalidateRect, LineTo, MoveToEx, RoundRect, ScreenToClient,
+        SelectObject, SetBkMode, SetTextColor, UpdateWindow, CLEARTYPE_QUALITY,
+        CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT,
+        DT_SINGLELINE, DT_VCENTER, FF_DONTCARE, FW_BOLD, FW_SEMIBOLD, HFONT, OUT_DEFAULT_PRECIS,
+        PAINTSTRUCT, PS_SOLID, TRANSPARENT,
     };
     use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -73,14 +73,14 @@ mod imp {
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect,
-        GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, IsWindow, KillTimer,
+        GetMessageW, GetSystemMetrics, GetWindowLongPtrW, IsIconic, IsWindow, KillTimer,
         LoadCursorW, MsgWaitForMultipleObjects, PeekMessageW, PostMessageW, PostQuitMessage,
-        RegisterClassW, SetTimer, SetWindowLongPtrW, ShowWindow, TranslateMessage, CS_HREDRAW,
-        CS_VREDRAW, GWLP_USERDATA, HTCLIENT, HTCAPTION, IDC_ARROW, MSG, PM_REMOVE, QS_ALLINPUT,
-        SM_CXSCREEN, SM_CYSCREEN, SW_SHOW, WINDOW_EX_STYLE, WM_CLOSE, WM_DESTROY, WM_KEYDOWN,
-        WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST, WM_PAINT, WM_QUIT, WM_SIZE,
-        WM_TIMER, WNDCLASSW, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW, WS_OVERLAPPEDWINDOW, WS_POPUP,
-        WS_VISIBLE,
+        RegisterClassW, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
+        CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HTCAPTION, HTCLIENT, IDC_ARROW, MSG, PM_REMOVE,
+        QS_ALLINPUT, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_SHOW,
+        SW_SHOWNOACTIVATE, WINDOW_EX_STYLE, WM_CLOSE, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONUP,
+        WM_MOUSEMOVE, WM_NCHITTEST, WM_PAINT, WM_QUIT, WM_SIZE, WM_TIMER, WNDCLASSW,
+        WS_CLIPCHILDREN, WS_EX_TOOLWINDOW, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
     };
 
     const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -164,6 +164,8 @@ mod imp {
         closing: Cell<bool>,
         signed_out: Cell<bool>,
         signed_out_flag: Rc<Cell<bool>>,
+        last_rect: Cell<(i32, i32, i32, i32)>,
+        owner_hidden: Cell<bool>,
     }
 
     fn to_wide(s: &str) -> Vec<u16> {
@@ -217,6 +219,23 @@ mod imp {
 
     fn scale_px(px: i32, dpi: i32) -> i32 {
         (px * dpi + 48) / 96
+    }
+
+    fn compute_in_owner_rect(owner: HWND, dpi: i32) -> (i32, i32, i32, i32) {
+        let mut crect = RECT::default();
+        let _ = unsafe { GetClientRect(owner, &mut crect) };
+        let cw = (crect.right - crect.left).max(320);
+        let ch = (crect.bottom - crect.top).max(260);
+        let mut origin = POINT { x: 0, y: 0 };
+        let _ = unsafe { ClientToScreen(owner, &mut origin) };
+        let pad = scale_px(18, dpi);
+        let max_w = (cw - pad * 2).max(320);
+        let max_h = (ch - pad * 2).max(260);
+        let pw = max_w.min(scale_px(820, dpi));
+        let ph = max_h.min(scale_px(620, dpi));
+        let px = origin.x + (cw - pw) / 2;
+        let py = origin.y + (ch - ph) / 2;
+        (px, py, pw, ph)
     }
 
     fn header_layout(client_w: i32, header_h: i32, dpi: i32) -> HeaderLayout {
@@ -595,7 +614,10 @@ mod imp {
                         if pt.y >= 0 && pt.y < hh {
                             let mut cr = RECT::default();
                             let _ = unsafe { GetClientRect(hwnd, &mut cr) };
-                            if hit_test_header(cr.right, hh, state.dpi.get(), pt.x, pt.y).is_some() {
+                            if state.owner.is_some()
+                                || hit_test_header(cr.right, hh, state.dpi.get(), pt.x, pt.y)
+                                    .is_some()
+                            {
                                 return LRESULT(HTCLIENT as isize);
                             }
                             return LRESULT(HTCAPTION as isize);
@@ -655,6 +677,30 @@ mod imp {
                     if let Some(owner) = state.owner {
                         if !unsafe { IsWindow(owner) }.as_bool() {
                             let _ = unsafe { PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0)) };
+                        } else if unsafe { IsIconic(owner) }.as_bool() {
+                            if !state.owner_hidden.replace(true) {
+                                let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
+                            }
+                        } else {
+                            if state.owner_hidden.replace(false) {
+                                let _ = unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
+                            }
+                            let dpi = unsafe { GetDpiForWindow(owner) }.max(96) as i32;
+                            let next = compute_in_owner_rect(owner, dpi);
+                            if next != state.last_rect.get() {
+                                state.last_rect.set(next);
+                                let _ = unsafe {
+                                    SetWindowPos(
+                                        hwnd,
+                                        HWND::default(),
+                                        next.0,
+                                        next.1,
+                                        next.2,
+                                        next.3,
+                                        SWP_NOZORDER | SWP_NOACTIVATE,
+                                    )
+                                };
+                            }
                         }
                     }
                     return LRESULT(0);
@@ -731,14 +777,8 @@ mod imp {
                 .filter(|h| unsafe { IsWindow(*h) }.as_bool());
 
             let (x, y, win_w, win_h, style, ex_style, parent) = if let Some(owner) = owner_opt {
-                let mut orect = RECT::default();
-                let _ = unsafe { GetWindowRect(owner, &mut orect) };
-                let ow = (orect.right - orect.left).max(480);
-                let oh = (orect.bottom - orect.top).max(420);
-                let pw = ((ow as f32 * 0.88) as i32).clamp(460, 920).min((ow - 20).max(420));
-                let ph = ((oh as f32 * 0.88) as i32).clamp(420, 680).min((oh - 36).max(380));
-                let px = orect.left + (ow - pw) / 2;
-                let py = orect.top + (oh - ph) / 2;
+                let owner_dpi = unsafe { GetDpiForWindow(owner) }.max(96) as i32;
+                let (px, py, pw, ph) = compute_in_owner_rect(owner, owner_dpi);
                 (
                     px,
                     py,
@@ -866,10 +906,12 @@ mod imp {
                 closing: Cell::new(false),
                 signed_out: Cell::new(false),
                 signed_out_flag: Rc::clone(&signed_out_flag),
+                last_rect: Cell::new((x, y, win_w, win_h)),
+                owner_hidden: Cell::new(false),
             });
             unsafe {
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, Rc::into_raw(Rc::clone(&state)) as isize);
-                let _ = SetTimer(hwnd, 1, 500, None);
+                let _ = SetTimer(hwnd, 1, 50, None);
                 let _ = ShowWindow(hwnd, SW_SHOW);
                 let _ = UpdateWindow(hwnd);
             }
@@ -920,13 +962,6 @@ mod imp {
             let controller = wait_with_pump(&ctrl_rx, Duration::from_secs(20))??;
             let webview = unsafe { controller.CoreWebView2() }
                 .map_err(|e| format!("Failed to access WebView2 instance: {}", e))?;
-
-            if let Ok(settings) = unsafe { webview.Settings() } {
-                if let Ok(s2) = settings.cast::<ICoreWebView2Settings2>() {
-                    let ua = to_wide("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36");
-                    let _ = unsafe { s2.SetUserAgent(PCWSTR::from_raw(ua.as_ptr())) };
-                }
-            }
 
             *state.controller.borrow_mut() = Some(controller);
             *state.webview.borrow_mut() = Some(webview.clone());
