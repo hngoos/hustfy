@@ -3,13 +3,322 @@ use crate::downloader::{load_persisted_downloads, DownloadItem, DownloadRuntime}
 use crate::events::EventTx;
 use directories::{ProjectDirs, UserDirs};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::fs;
+use std::fs::{self, File};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 use tokio::sync::watch;
+
+/// Acquires a mutex while recovering from poisoned state instead of cascading panics.
+pub fn lock_unpoison<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+pub fn sha256_file_hex(path: &Path) -> Result<String, String> {
+    let mut file = File::open(path).map_err(|e| format!("Failed to open file for SHA-256: {}", e))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 65536];
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|e| format!("Failed to read file for SHA-256: {}", e))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{:02x}", b);
+    }
+    Ok(hex)
+}
+
+pub fn verify_sha256_file(path: &Path, expected: &str) -> Result<(), String> {
+    let want = expected
+        .trim()
+        .strip_prefix("sha256:")
+        .or_else(|| expected.trim().strip_prefix("SHA256:"))
+        .unwrap_or(expected.trim())
+        .to_ascii_lowercase();
+    if want.len() != 64 || !want.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("Invalid expected SHA-256 digest format".into());
+    }
+    let actual = sha256_file_hex(path)?;
+    if actual != want {
+        return Err(format!(
+            "SHA-256 mismatch (expected {}…, got {}…)",
+            &want[..12],
+            &actual[..12]
+        ));
+    }
+    Ok(())
+}
+
+/// Copies stream bytes up to `*remaining`, rejecting oversized archives (Zip/Gzip bombs).
+pub fn copy_bounded<R: Read, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    remaining: &mut u64,
+    limit_label: &str,
+) -> Result<u64, String> {
+    let mut buf = [0u8; 65536];
+    let mut copied = 0u64;
+    loop {
+        let n = reader
+            .read(&mut buf)
+            .map_err(|e| format!("Read error during extraction: {}", e))?;
+        if n == 0 {
+            break;
+        }
+        if n as u64 > *remaining {
+            return Err(format!("Archive exceeded safety limit ({})", limit_label));
+        }
+        writer
+            .write_all(&buf[..n])
+            .map_err(|e| format!("Write error during extraction: {}", e))?;
+        *remaining -= n as u64;
+        copied += n as u64;
+    }
+    Ok(copied)
+}
+
+/// Runs a subprocess with a wall-clock timeout and concurrent stdout/stderr draining.
+pub fn run_command_with_timeout(
+    cmd: &mut std::process::Command,
+    timeout: Duration,
+    label: &str,
+) -> Result<std::process::Output, String> {
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to start {}: {}", label, e))?;
+
+    let out_reader = child.stdout.take().map(|mut s| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = s.read_to_end(&mut buf);
+            buf
+        })
+    });
+    let err_reader = child.stderr.take().map(|mut s| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = s.read_to_end(&mut buf);
+            buf
+        })
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    drop(out_reader);
+                    drop(err_reader);
+                    return Err(format!("{} timed out after {}s", label, timeout.as_secs()));
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("{} wait error: {}", label, e));
+            }
+        }
+    };
+
+    let stdout = out_reader
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let stderr = err_reader
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+fn find_in_path(exe_name: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let cand = dir.join(exe_name);
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+fn find_in_winget_packages(exe_name: &str, needle: &str, depth: u8) -> Option<PathBuf> {
+    let local = std::env::var_os("LOCALAPPDATA")?;
+    let pkg_root = PathBuf::from(local).join("Microsoft").join("WinGet").join("Packages");
+    if !pkg_root.is_dir() {
+        return None;
+    }
+    fn walk(dir: &Path, exe_name: &str, depth: u8) -> Option<PathBuf> {
+        if depth == 0 {
+            return None;
+        }
+        for entry in fs::read_dir(dir).ok()?.flatten() {
+            let p = entry.path();
+            if p.is_file() {
+                if let Some(n) = p.file_name().and_then(|s| s.to_str()) {
+                    if n.eq_ignore_ascii_case(exe_name) {
+                        return Some(p);
+                    }
+                }
+            } else if p.is_dir() {
+                if let Some(found) = walk(&p, exe_name, depth - 1) {
+                    return Some(found);
+                }
+            }
+        }
+        None
+    }
+    for entry in fs::read_dir(&pkg_root).ok()?.flatten() {
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        if name.contains(needle) {
+            if let Some(found) = walk(&entry.path(), exe_name, depth) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+fn walk_for_file(dir: &Path, exe_name: &str, depth: u8) -> Option<PathBuf> {
+    if depth == 0 || !dir.is_dir() {
+        return None;
+    }
+    for entry in fs::read_dir(dir).ok()?.flatten() {
+        let p = entry.path();
+        if p.is_file() {
+            if let Some(n) = p.file_name().and_then(|s| s.to_str()) {
+                if n.eq_ignore_ascii_case(exe_name) {
+                    return Some(p);
+                }
+            }
+        } else if p.is_dir() {
+            if let Some(found) = walk_for_file(&p, exe_name, depth - 1) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+pub fn find_binary_in_roots(name: &str, roots: &[PathBuf]) -> Option<PathBuf> {
+    let lower = name.to_ascii_lowercase();
+    for root in roots {
+        let candidates: Vec<PathBuf> = match lower.as_str() {
+            "ffmpeg" => vec![
+                root.join("ffmpeg").join("ffmpeg.exe"),
+                root.join("ffmpeg").join("bin").join("ffmpeg.exe"),
+                root.join("ffmpeg.exe"),
+            ],
+            "yt-dlp" => vec![
+                root.join("yt-dlp").join("yt-dlp.exe"),
+                root.join("yt-dlp.exe"),
+            ],
+            "libreoffice" | "soffice" => vec![
+                root.join("libreoffice").join("program").join("soffice.exe"),
+                root.join("libreoffice")
+                    .join("PFiles64")
+                    .join("LibreOffice")
+                    .join("program")
+                    .join("soffice.exe"),
+                root.join("LibreOfficePortable")
+                    .join("App")
+                    .join("libreoffice")
+                    .join("program")
+                    .join("soffice.exe"),
+            ],
+            "pdfium" => vec![
+                root.join("pdfium").join("pdfium.dll"),
+                root.join("pdfium.dll"),
+            ],
+            _ => Vec::new(),
+        };
+        if let Some(found) = candidates.into_iter().find(|p| p.is_file()) {
+            return Some(found);
+        }
+        if matches!(lower.as_str(), "libreoffice" | "soffice") {
+            if let Some(found) = walk_for_file(&root.join("libreoffice"), "soffice.exe", 5) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+pub fn find_binary(name: &str) -> Option<PathBuf> {
+    let lower = name.to_ascii_lowercase();
+    let data_dir = resolve_data_dir();
+    let tool_roots = bundled_tool_search_dirs(Some(&data_dir));
+    if let Some(local) = find_binary_in_roots(&lower, &tool_roots) {
+        return Some(local);
+    }
+
+    let exe = if cfg!(windows) && !lower.ends_with(".exe") {
+        format!("{}.exe", lower)
+    } else {
+        lower.clone()
+    };
+
+    if let Some(p) = find_in_path(&exe) {
+        return Some(p);
+    }
+
+    let mut extra: Vec<PathBuf> = Vec::new();
+    let local_app = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    if let Some(ref la) = local_app {
+        extra.push(la.join("Microsoft").join("WinGet").join("Links").join(&exe));
+    }
+
+    match lower.as_str() {
+        "ffmpeg" => {
+            extra.push(PathBuf::from(r"C:\ffmpeg\bin\ffmpeg.exe"));
+            if let Some(p) = extra.into_iter().find(|p| p.is_file()) {
+                return Some(p);
+            }
+            return find_in_winget_packages("ffmpeg.exe", "ffmpeg", 5);
+        }
+        "libreoffice" | "soffice" => {
+            extra.push(PathBuf::from(r"C:\Program Files\LibreOffice\program\soffice.exe"));
+            extra.push(PathBuf::from(
+                r"C:\Program Files (x86)\LibreOffice\program\soffice.exe",
+            ));
+            if let Some(p) = find_in_path("soffice.exe") {
+                return Some(p);
+            }
+            return extra.into_iter().find(|p| p.is_file());
+        }
+        "yt-dlp" => {
+            if let Some(p) = extra.into_iter().find(|p| p.is_file()) {
+                return Some(p);
+            }
+            return find_in_winget_packages("yt-dlp.exe", "yt-dlp", 4);
+        }
+        _ => {}
+    }
+
+    extra.into_iter().find(|p| p.is_file())
+}
 
 pub fn exe_dir() -> Option<PathBuf> {
     std::env::current_exe()
@@ -214,11 +523,40 @@ impl AppCore {
         let path = self.app_data_dir.join("config.json");
         let tmp = path.with_extension("json.tmp");
         let json = serde_json::to_string_pretty(cfg).map_err(|e| e.to_string())?;
-        fs::write(&tmp, json).map_err(|e| e.to_string())?;
-        if path.exists() {
-            let _ = fs::remove_file(&path);
+        {
+            let mut f = File::create(&tmp).map_err(|e| e.to_string())?;
+            f.write_all(json.as_bytes()).map_err(|e| e.to_string())?;
+            f.sync_all().map_err(|e| e.to_string())?;
         }
-        fs::rename(&tmp, &path).map_err(|e| e.to_string())
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStrExt;
+            #[link(name = "kernel32")]
+            extern "system" {
+                fn MoveFileExW(src: *const u16, dst: *const u16, flags: u32) -> i32;
+            }
+            const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+            const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+            let src_w: Vec<u16> = tmp.as_os_str().encode_wide().chain(Some(0)).collect();
+            let dst_w: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+            let ok = unsafe {
+                MoveFileExW(
+                    src_w.as_ptr(),
+                    dst_w.as_ptr(),
+                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+                )
+            };
+            if ok == 0 {
+                let err = io::Error::last_os_error();
+                let _ = fs::remove_file(&tmp);
+                return Err(format!("Atomic config save failed: {}", err));
+            }
+            return Ok(());
+        }
+        #[cfg(not(windows))]
+        {
+            fs::rename(&tmp, &path).map_err(|e| e.to_string())
+        }
     }
 }
 
@@ -282,5 +620,37 @@ mod tests {
         let cfg = parsed.normalize();
         assert_eq!(cfg.window_width, 1040.0);
         assert_eq!(cfg.window_height, 680.0);
+    }
+
+    #[test]
+    fn verifies_sha256_bounded_copy_and_command_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let sample = dir.path().join("hello.txt");
+        fs::write(&sample, b"hello").unwrap();
+        // Known SHA-256 of "hello".
+        let expected = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
+        assert_eq!(sha256_file_hex(&sample).unwrap(), expected);
+        assert!(verify_sha256_file(&sample, expected).is_ok());
+        assert!(verify_sha256_file(&sample, &format!("sha256:{}", expected.to_ascii_uppercase())).is_ok());
+        assert!(verify_sha256_file(&sample, &"0".repeat(64)).is_err());
+
+        let mut rem = 5u64;
+        let mut out = Vec::new();
+        assert_eq!(copy_bounded(&mut io::Cursor::new(b"abc"), &mut out, &mut rem, "5 B").unwrap(), 3);
+        assert_eq!(rem, 2);
+        assert!(copy_bounded(&mut io::Cursor::new(b"xyz"), &mut out, &mut rem, "5 B").is_err());
+
+        if cfg!(windows) {
+            let mut ok_cmd = std::process::Command::new("cmd.exe");
+            ok_cmd.args(["/C", "echo ok"]);
+            let res = run_command_with_timeout(&mut ok_cmd, Duration::from_secs(5), "echo").unwrap();
+            assert!(res.status.success());
+            assert!(String::from_utf8_lossy(&res.stdout).contains("ok"));
+
+            let mut slow_cmd = std::process::Command::new("powershell.exe");
+            slow_cmd.args(["-NoProfile", "-NonInteractive", "-Command", "Start-Sleep -Seconds 10"]);
+            let err = run_command_with_timeout(&mut slow_cmd, Duration::from_millis(500), "sleep").unwrap_err();
+            assert!(err.contains("timed out"), "unexpected err: {}", err);
+        }
     }
 }

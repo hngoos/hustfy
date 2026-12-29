@@ -9,7 +9,7 @@ use image::{DynamicImage, RgbaImage};
 use ort::session::Session;
 use ort::value::TensorRef;
 use std::fs::{self, File};
-use std::io::{self, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -22,10 +22,13 @@ use std::os::windows::process::CommandExt;
 
 const ORT_ZIP_URL: &str =
     "https://github.com/microsoft/onnxruntime/releases/download/v1.20.1/onnxruntime-win-x64-1.20.1.zip";
+const ORT_ZIP_SHA256: &str = "78d447051e48bd2e1e778bba378bec4ece11191c9e538cf7b2c4a4565e8f5581";
 const SILUETA_URL: &str =
     "https://github.com/danielgatis/rembg/releases/download/v0.0.0/silueta.onnx";
+const SILUETA_SHA256: &str = "75da6c8d2f8096ec743d071951be73b4a8bc7b3e51d9a6625d63644f90ffeedb";
 const REALESRGAN_URL: &str =
     "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.5.0/realesrgan-ncnn-vulkan-20220424-windows.zip";
+const REALESRGAN_SHA256: &str = "abc02804e17982a3be33675e4d471e91ea374e65b70167abc09e31acb412802d";
 
 pub fn list_windows_ocr_languages() -> Vec<String> {
     let script = r#"
@@ -142,7 +145,11 @@ $res = Await ($engine.RecognizeAsync($bitmap)) ([Windows.Media.Ocr.OcrResult])
     .stdout(std::process::Stdio::piped())
     .stderr(std::process::Stdio::piped());
 
-    let output = cmd.output().map_err(|e| format!("Failed to start Windows OCR: {}", e));
+    let output = crate::state::run_command_with_timeout(
+        &mut cmd,
+        Duration::from_secs(60),
+        "Windows OCR",
+    );
     if let Some(tmp) = cleanup_tmp {
         let _ = fs::remove_file(tmp);
     }
@@ -274,8 +281,12 @@ pub async fn install_ai_rembg(core: Arc<AppCore>) -> Result<String, String> {
         let dll_c = dll_dst.clone();
         let ai_dir_c = ai_dir.clone();
         let extract_res = tokio::task::spawn_blocking(move || -> Result<(), String> {
+            crate::state::verify_sha256_file(&zip_c, ORT_ZIP_SHA256)?;
             let f = File::open(&zip_c).map_err(|e| e.to_string())?;
             let mut archive = ZipArchive::new(f).map_err(|e| e.to_string())?;
+            if archive.len() > 1_000 {
+                return Err("ONNX archive contains too many entries".into());
+            }
             let mut idx_main = None;
             let mut idx_shared = None;
             for i in 0..archive.len() {
@@ -290,17 +301,18 @@ pub async fn install_ai_rembg(core: Arc<AppCore>) -> Result<String, String> {
             let Some(i) = idx_main else {
                 return Err("onnxruntime.dll not found inside archive".into());
             };
+            let mut remaining = 512u64 * 1024 * 1024;
             {
                 let mut entry = archive.by_index(i).map_err(|e| e.to_string())?;
                 let mut out = File::create(&dll_c).map_err(|e| e.to_string())?;
-                io::copy(&mut entry, &mut out).map_err(|e| e.to_string())?;
+                crate::state::copy_bounded(&mut entry, &mut out, &mut remaining, "512 MB")?;
                 out.flush().map_err(|e| e.to_string())?;
             }
             if let Some(si) = idx_shared {
                 let mut sentry = archive.by_index(si).map_err(|e| e.to_string())?;
                 let mut sout = File::create(ai_dir_c.join("onnxruntime_providers_shared.dll"))
                     .map_err(|e| e.to_string())?;
-                io::copy(&mut sentry, &mut sout).map_err(|e| e.to_string())?;
+                crate::state::copy_bounded(&mut sentry, &mut sout, &mut remaining, "512 MB")?;
                 sout.flush().map_err(|e| e.to_string())?;
             }
             Ok(())
@@ -324,6 +336,16 @@ pub async fn install_ai_rembg(core: Arc<AppCore>) -> Result<String, String> {
         )
         .await;
         if let Err(e) = res {
+            let _ = fs::remove_file(&model_tmp);
+            return Err(e);
+        }
+        let check_tmp = model_tmp.clone();
+        let verify_res = tokio::task::spawn_blocking(move || {
+            crate::state::verify_sha256_file(&check_tmp, SILUETA_SHA256)
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+        if let Err(e) = verify_res {
             let _ = fs::remove_file(&model_tmp);
             return Err(e);
         }
@@ -366,8 +388,13 @@ pub async fn install_ai_upscale(core: Arc<AppCore>) -> Result<String, String> {
     let zip_c = zip_tmp.clone();
     let dest_c = dest.clone();
     let extract_res = tokio::task::spawn_blocking(move || -> Result<(), String> {
+        crate::state::verify_sha256_file(&zip_c, REALESRGAN_SHA256)?;
         let f = File::open(&zip_c).map_err(|e| e.to_string())?;
         let mut archive = ZipArchive::new(f).map_err(|e| e.to_string())?;
+        if archive.len() > 1_000 {
+            return Err("Real-ESRGAN archive contains too many entries".into());
+        }
+        let mut remaining = 512u64 * 1024 * 1024;
         for i in 0..archive.len() {
             let mut entry = archive.by_index(i).map_err(|e| e.to_string())?;
             let Some(rel) = entry.enclosed_name().map(|p| p.to_path_buf()) else {
@@ -381,7 +408,7 @@ pub async fn install_ai_upscale(core: Arc<AppCore>) -> Result<String, String> {
                     fs::create_dir_all(parent).map_err(|e| e.to_string())?;
                 }
                 let mut out = File::create(&out_p).map_err(|e| e.to_string())?;
-                io::copy(&mut entry, &mut out).map_err(|e| e.to_string())?;
+                crate::state::copy_bounded(&mut entry, &mut out, &mut remaining, "512 MB")?;
             }
         }
         Ok(())
@@ -425,6 +452,7 @@ pub fn remove_background_ai(
     input: &Path,
     out_dir: &Path,
     bg_color: Option<[u8; 3]>,
+    out_ext: &str,
 ) -> Result<PathBuf, String> {
     let img = load_image_oriented(input)?;
     let (ow, oh) = (img.width(), img.height());
@@ -495,9 +523,17 @@ pub fn remove_background_ai(
         }
     }
 
-    let out_ext = if bg_color.is_some() { "png" } else { "png" };
-    let out_path = image_output_path(out_dir, &source_stem(input), "nobg", out_ext);
-    save_image_format(&DynamicImage::ImageRgba8(out_rgba), &out_path, out_ext, 100)?;
+    let final_ext = if bg_color.is_some() {
+        match out_ext.trim_start_matches('.').to_ascii_lowercase().as_str() {
+            "jpg" | "jpeg" => "jpg",
+            "webp" => "webp",
+            _ => "png",
+        }
+    } else {
+        "png"
+    };
+    let out_path = image_output_path(out_dir, &source_stem(input), "nobg", final_ext);
+    save_image_format(&DynamicImage::ImageRgba8(out_rgba), &out_path, final_ext, 95)?;
     Ok(out_path)
 }
 
@@ -536,7 +572,11 @@ pub fn upscale_image_ai(
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped());
-    let output = cmd.output().map_err(|e| format!("Failed to run Real-ESRGAN: {}", e));
+    let output = crate::state::run_command_with_timeout(
+        &mut cmd,
+        Duration::from_secs(300),
+        "Real-ESRGAN",
+    );
     let _ = fs::remove_file(&tmp_in);
     let out = output?;
     if !out.status.success() || !tmp_out.is_file() {

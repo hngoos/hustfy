@@ -89,172 +89,7 @@ pub struct ConverterJob {
 
 static OFFICE_COM_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
-fn find_in_path(exe_name: &str) -> Option<PathBuf> {
-    let path_var = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_var) {
-        let cand = dir.join(exe_name);
-        if cand.is_file() {
-            return Some(cand);
-        }
-    }
-    None
-}
-
-fn find_in_winget_packages(exe_name: &str, needle: &str, depth: u8) -> Option<PathBuf> {
-    let local = std::env::var_os("LOCALAPPDATA")?;
-    let pkg_root = PathBuf::from(local).join("Microsoft").join("WinGet").join("Packages");
-    if !pkg_root.is_dir() {
-        return None;
-    }
-    fn walk(dir: &Path, exe_name: &str, depth: u8) -> Option<PathBuf> {
-        if depth == 0 {
-            return None;
-        }
-        for entry in fs::read_dir(dir).ok()?.flatten() {
-            let p = entry.path();
-            if p.is_file() {
-                if let Some(n) = p.file_name().and_then(|s| s.to_str()) {
-                    if n.eq_ignore_ascii_case(exe_name) {
-                        return Some(p);
-                    }
-                }
-            } else if p.is_dir() {
-                if let Some(found) = walk(&p, exe_name, depth - 1) {
-                    return Some(found);
-                }
-            }
-        }
-        None
-    }
-    for entry in fs::read_dir(&pkg_root).ok()?.flatten() {
-        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
-        if name.contains(needle) {
-            if let Some(found) = walk(&entry.path(), exe_name, depth) {
-                return Some(found);
-            }
-        }
-    }
-    None
-}
-
-fn walk_for_file(dir: &Path, exe_name: &str, depth: u8) -> Option<PathBuf> {
-    if depth == 0 || !dir.is_dir() {
-        return None;
-    }
-    for entry in fs::read_dir(dir).ok()?.flatten() {
-        let p = entry.path();
-        if p.is_file() {
-            if let Some(n) = p.file_name().and_then(|s| s.to_str()) {
-                if n.eq_ignore_ascii_case(exe_name) {
-                    return Some(p);
-                }
-            }
-        } else if p.is_dir() {
-            if let Some(found) = walk_for_file(&p, exe_name, depth - 1) {
-                return Some(found);
-            }
-        }
-    }
-    None
-}
-
-pub fn find_binary_in_roots(name: &str, roots: &[PathBuf]) -> Option<PathBuf> {
-    let lower = name.to_ascii_lowercase();
-    for root in roots {
-        let candidates: Vec<PathBuf> = match lower.as_str() {
-            "ffmpeg" => vec![
-                root.join("ffmpeg").join("ffmpeg.exe"),
-                root.join("ffmpeg").join("bin").join("ffmpeg.exe"),
-                root.join("ffmpeg.exe"),
-            ],
-            "yt-dlp" => vec![
-                root.join("yt-dlp").join("yt-dlp.exe"),
-                root.join("yt-dlp.exe"),
-            ],
-            "libreoffice" | "soffice" => vec![
-                root.join("libreoffice").join("program").join("soffice.exe"),
-                root.join("libreoffice")
-                    .join("PFiles64")
-                    .join("LibreOffice")
-                    .join("program")
-                    .join("soffice.exe"),
-                root.join("LibreOfficePortable")
-                    .join("App")
-                    .join("libreoffice")
-                    .join("program")
-                    .join("soffice.exe"),
-            ],
-            "pdfium" => vec![
-                root.join("pdfium").join("pdfium.dll"),
-                root.join("pdfium.dll"),
-            ],
-            _ => Vec::new(),
-        };
-        if let Some(found) = candidates.into_iter().find(|p| p.is_file()) {
-            return Some(found);
-        }
-        if matches!(lower.as_str(), "libreoffice" | "soffice") {
-            if let Some(found) = walk_for_file(&root.join("libreoffice"), "soffice.exe", 5) {
-                return Some(found);
-            }
-        }
-    }
-    None
-}
-
-pub fn find_binary(name: &str) -> Option<PathBuf> {
-    let lower = name.to_ascii_lowercase();
-    let data_dir = crate::state::resolve_data_dir();
-    let tool_roots = crate::state::bundled_tool_search_dirs(Some(&data_dir));
-    if let Some(local) = find_binary_in_roots(&lower, &tool_roots) {
-        return Some(local);
-    }
-
-    let exe = if cfg!(windows) && !lower.ends_with(".exe") {
-        format!("{}.exe", lower)
-    } else {
-        lower.clone()
-    };
-
-    if let Some(p) = find_in_path(&exe) {
-        return Some(p);
-    }
-
-    let mut extra: Vec<PathBuf> = Vec::new();
-    let local_app = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
-    if let Some(ref la) = local_app {
-        extra.push(la.join("Microsoft").join("WinGet").join("Links").join(&exe));
-    }
-
-    match lower.as_str() {
-        "ffmpeg" => {
-            extra.push(PathBuf::from(r"C:\ffmpeg\bin\ffmpeg.exe"));
-            if let Some(p) = extra.into_iter().find(|p| p.is_file()) {
-                return Some(p);
-            }
-            return find_in_winget_packages("ffmpeg.exe", "ffmpeg", 5);
-        }
-        "libreoffice" | "soffice" => {
-            extra.push(PathBuf::from(r"C:\Program Files\LibreOffice\program\soffice.exe"));
-            extra.push(PathBuf::from(
-                r"C:\Program Files (x86)\LibreOffice\program\soffice.exe",
-            ));
-            if let Some(p) = find_in_path("soffice.exe") {
-                return Some(p);
-            }
-            return extra.into_iter().find(|p| p.is_file());
-        }
-        "yt-dlp" => {
-            if let Some(p) = extra.into_iter().find(|p| p.is_file()) {
-                return Some(p);
-            }
-            return find_in_winget_packages("yt-dlp.exe", "yt-dlp", 4);
-        }
-        _ => {}
-    }
-
-    extra.into_iter().find(|p| p.is_file())
-}
+pub use crate::state::{find_binary, find_binary_in_roots};
 
 pub fn detect_ms_office() -> OfficeApps {
     let mut apps = OfficeApps::default();
@@ -908,7 +743,7 @@ pub async fn list_converter_jobs(core: Arc<AppCore>) -> Result<Vec<ConverterJob>
     let statuses = tokio::task::spawn_blocking(detect_engines_cached_sync)
         .await
         .map_err(|e| e.to_string())?;
-    let mut guard = core.converter_jobs.lock().unwrap();
+    let mut guard = crate::state::lock_unpoison(&core.converter_jobs);
     for job in guard.iter_mut() {
         job.engine_ready = engine_is_ready(&job.engine, &statuses);
     }
@@ -946,7 +781,7 @@ pub async fn add_converter_files(
         collect_supported_files(Path::new(&raw), 0, &mut expanded, 200);
     }
     let mut added = Vec::new();
-    let mut guard = core.converter_jobs.lock().unwrap();
+    let mut guard = crate::state::lock_unpoison(&core.converter_jobs);
     for p in expanded {
         let p_str = p.to_string_lossy().to_string();
         if guard.iter().any(|j| same_file_path(&j.input_path, &p_str)) {
@@ -968,7 +803,7 @@ pub async fn set_converter_target(
     let statuses = tokio::task::spawn_blocking(detect_engines_cached_sync)
         .await
         .map_err(|e| e.to_string())?;
-    let mut guard = core.converter_jobs.lock().unwrap();
+    let mut guard = crate::state::lock_unpoison(&core.converter_jobs);
     let Some(job) = guard.iter_mut().find(|j| j.id == id) else {
         return Err("Job not found".into());
     };
@@ -988,20 +823,18 @@ pub async fn set_converter_target(
 }
 
 pub fn cancel_convert_job(core: &Arc<AppCore>, id: &str) {
-    if let Some(flag) = core.conv_cancels.lock().unwrap().get(id) {
+    if let Some(flag) = crate::state::lock_unpoison(&core.conv_cancels).get(id) {
         flag.store(true, Ordering::Release);
     }
 }
 
 pub fn remove_converter_job(core: &Arc<AppCore>, id: &str) {
     cancel_convert_job(core, id);
-    core.converter_jobs.lock().unwrap().retain(|j| j.id != id);
+    crate::state::lock_unpoison(&core.converter_jobs).retain(|j| j.id != id);
 }
 
 pub fn clear_done_converter_jobs(core: &Arc<AppCore>) {
-    core.converter_jobs
-        .lock()
-        .unwrap()
+    crate::state::lock_unpoison(&core.converter_jobs)
         .retain(|j| j.status != "done");
 }
 
@@ -1017,7 +850,7 @@ fn spawn_job(
     id: String,
 ) {
     let snapshot = {
-        let mut guard = jobs.lock().unwrap();
+        let mut guard = crate::state::lock_unpoison(&jobs);
         let Some(job) = guard.iter_mut().find(|j| j.id == id) else {
             return;
         };
@@ -1031,9 +864,7 @@ fn spawn_job(
         job.clone()
     };
     let cancel_flag = Arc::new(AtomicBool::new(false));
-    cancels
-        .lock()
-        .unwrap()
+    crate::state::lock_unpoison(&cancels)
         .insert(snapshot.id.clone(), Arc::clone(&cancel_flag));
     emit_job(&app, &snapshot);
 
@@ -1051,7 +882,7 @@ fn spawn_job(
             last_pct = clamped;
             last_emit = Instant::now();
             let maybe = {
-                let mut guard = prog_jobs.lock().unwrap();
+                let mut guard = crate::state::lock_unpoison(&prog_jobs);
                 guard.iter_mut().find(|j| j.id == prog_id).map(|job| {
                     job.progress = Some(clamped);
                     job.clone()
@@ -1082,9 +913,9 @@ fn spawn_job(
                 Err(format!("Converter internal error: {}", msg))
             }
         };
-        cancels.lock().unwrap().remove(&snapshot.id);
+        crate::state::lock_unpoison(&cancels).remove(&snapshot.id);
         let updated = {
-            let mut guard = jobs.lock().unwrap();
+            let mut guard = crate::state::lock_unpoison(&jobs);
             if let Some(job) = guard.iter_mut().find(|j| j.id == snapshot.id) {
                 match result {
                     Ok((out, note)) => {
@@ -1123,7 +954,7 @@ pub async fn start_convert_job(core: Arc<AppCore>, id: String) -> Result<(), Str
         .await
         .map_err(|e| e.to_string())?;
     let job = {
-        let guard = core.converter_jobs.lock().unwrap();
+        let guard = crate::state::lock_unpoison(&core.converter_jobs);
         guard
             .iter()
             .find(|j| j.id == id)
@@ -1138,7 +969,7 @@ pub async fn start_convert_job(core: Arc<AppCore>, id: String) -> Result<(), Str
         });
     }
     let output_dir = Some(PathBuf::from(
-        core.config.lock().unwrap().download_dir.clone(),
+        crate::state::lock_unpoison(&core.config).download_dir.clone(),
     ));
     spawn_job(
         core.events.clone(),
@@ -1155,7 +986,7 @@ pub async fn convert_all_jobs(core: Arc<AppCore>) -> Result<usize, String> {
         .await
         .map_err(|e| e.to_string())?;
     let ready_ids: Vec<String> = {
-        let guard = core.converter_jobs.lock().unwrap();
+        let guard = crate::state::lock_unpoison(&core.converter_jobs);
         guard
             .iter()
             .filter(|j| j.status == "ready" && engine_is_ready(&j.engine, &statuses))
@@ -1163,7 +994,7 @@ pub async fn convert_all_jobs(core: Arc<AppCore>) -> Result<usize, String> {
             .collect()
     };
     let output_dir = Some(PathBuf::from(
-        core.config.lock().unwrap().download_dir.clone(),
+        crate::state::lock_unpoison(&core.config).download_dir.clone(),
     ));
     let count = ready_ids.len();
     for id in ready_ids {
@@ -2428,10 +2259,16 @@ pub fn convert_archive_native(
     fs::create_dir_all(&stage).map_err(|e| e.to_string())?;
 
     let result = (|| -> Result<(), String> {
+        const MAX_ARCHIVE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+        const MAX_ARCHIVE_ENTRIES: usize = 10_000;
+        let mut remaining = MAX_ARCHIVE_BYTES;
         match from_ext {
             "zip" => {
                 let file = File::open(src).map_err(|e| e.to_string())?;
                 let mut archive = ZipArchive::new(file).map_err(|e| e.to_string())?;
+                if archive.len() > MAX_ARCHIVE_ENTRIES {
+                    return Err("Archive exceeds the 10,000 entry safety limit".into());
+                }
                 for i in 0..archive.len() {
                     let mut entry = archive.by_index(i).map_err(|e| e.to_string())?;
                     let enclosed = entry
@@ -2445,20 +2282,20 @@ pub fn convert_archive_native(
                             fs::create_dir_all(parent).map_err(|e| e.to_string())?;
                         }
                         let mut out_f = File::create(&out_p).map_err(|e| e.to_string())?;
-                        io::copy(&mut entry, &mut out_f).map_err(|e| e.to_string())?;
+                        crate::state::copy_bounded(&mut entry, &mut out_f, &mut remaining, "4 GB")?;
                     }
                 }
             }
             "tar" => {
                 let file = File::open(src).map_err(|e| e.to_string())?;
                 let mut archive = tar::Archive::new(file);
-                unpack_tar_safely(&mut archive, &stage)?;
+                unpack_tar_safely(&mut archive, &stage, &mut remaining, MAX_ARCHIVE_ENTRIES)?;
             }
             "tar.gz" | "tgz" => {
                 let file = File::open(src).map_err(|e| e.to_string())?;
                 let dec = GzDecoder::new(file);
                 let mut archive = tar::Archive::new(dec);
-                unpack_tar_safely(&mut archive, &stage)?;
+                unpack_tar_safely(&mut archive, &stage, &mut remaining, MAX_ARCHIVE_ENTRIES)?;
             }
             "gz" => {
                 let file = File::open(src).map_err(|e| e.to_string())?;
@@ -2468,7 +2305,7 @@ pub fn convert_archive_native(
                     .and_then(|s| s.to_str())
                     .unwrap_or("file.bin");
                 let mut out_f = File::create(stage.join(out_name)).map_err(|e| e.to_string())?;
-                io::copy(&mut dec, &mut out_f).map_err(|e| e.to_string())?;
+                crate::state::copy_bounded(&mut dec, &mut out_f, &mut remaining, "4 GB")?;
             }
             other => return Err(format!("Unsupported source archive: {}", other)),
         }
@@ -2512,8 +2349,15 @@ pub fn convert_archive_native(
 fn unpack_tar_safely<R: io::Read>(
     archive: &mut tar::Archive<R>,
     stage: &Path,
+    remaining: &mut u64,
+    max_entries: usize,
 ) -> Result<(), String> {
+    let mut count = 0usize;
     for entry in archive.entries().map_err(|e| e.to_string())? {
+        count += 1;
+        if count > max_entries {
+            return Err("Archive exceeds the 10,000 entry safety limit".into());
+        }
         let mut entry = entry.map_err(|e| e.to_string())?;
         let rel = entry.path().map_err(|e| e.to_string())?.into_owned();
         let out_p = safe_join(stage, &rel)?;
@@ -2524,7 +2368,7 @@ fn unpack_tar_safely<R: io::Read>(
                 fs::create_dir_all(parent).map_err(|e| e.to_string())?;
             }
             let mut out_f = File::create(&out_p).map_err(|e| e.to_string())?;
-            io::copy(&mut entry, &mut out_f).map_err(|e| e.to_string())?;
+            crate::state::copy_bounded(&mut entry, &mut out_f, remaining, "4 GB")?;
         }
     }
     Ok(())

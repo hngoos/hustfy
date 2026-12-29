@@ -404,7 +404,7 @@ pub fn load_image_oriented(path: &Path) -> Result<DynamicImage, String> {
     }
 
     if matches!(ext.as_str(), "heic" | "heif" | "avif") {
-        let ffmpeg = crate::converter::find_binary("ffmpeg")
+        let ffmpeg = crate::state::find_binary("ffmpeg")
             .ok_or_else(|| format!("FFmpeg is required to decode .{} images", ext))?;
         let tmp_png = std::env::temp_dir().join(format!("hustfy-img-{}.png", Uuid::new_v4()));
         let mut cmd = std::process::Command::new(&ffmpeg);
@@ -548,7 +548,7 @@ pub fn save_image_format(
     }
     let ext_lower = ext.to_ascii_lowercase();
     if ext_lower == "webp" && quality < 100 {
-        if let Some(ffmpeg) = crate::converter::find_binary("ffmpeg") {
+        if let Some(ffmpeg) = crate::state::find_binary("ffmpeg") {
             let tmp_png = std::env::temp_dir().join(format!("hustfy-webp-{}.png", Uuid::new_v4()));
             let png_bytes = encode_image_bytes(img, "png", 100)?;
             fs::write(&tmp_png, png_bytes).map_err(|e| e.to_string())?;
@@ -872,6 +872,11 @@ mod tests {
                 let im = image::open(&rp).unwrap();
                 assert!(im.width() > 50 && im.height() > 50);
             }
+
+            let zipped = pdf_gif::pdf_to_images(&pdf, &out, "1-2", 100, "png", true).unwrap();
+            assert_eq!(zipped.len(), 1);
+            let pza = ZipArchive::new(File::open(&zipped[0]).unwrap()).unwrap();
+            assert_eq!(pza.len(), 2);
         }
     }
 
@@ -945,6 +950,8 @@ mod tests {
         assert!(data_url.starts_with("data:image/png;base64,"));
         let decoded = utilities::decode_base64_to_image(&data_url, &out).unwrap();
         assert_eq!(fs::read(&decoded).unwrap(), fs::read(&p1).unwrap());
+        let huge = "A".repeat(44 * 1024 * 1024 + 8);
+        assert!(utilities::decode_base64_to_image(&huge, &out).is_err());
 
         let ico = utilities::generate_favicon_ico(&p1, &out, false).unwrap();
         let ico_bytes = fs::read(&ico).unwrap();

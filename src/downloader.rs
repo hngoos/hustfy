@@ -1,6 +1,5 @@
-use crate::converter::find_binary;
 use crate::events::{CoreEvent, EventTx};
-use crate::state::AppCore;
+use crate::state::{find_binary, AppCore};
 use futures_util::StreamExt;
 use reqwest::header::{
     ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, RANGE,
@@ -145,8 +144,8 @@ fn persist_downloads_state(
     downloads: &Arc<Mutex<Vec<DownloadItem>>>,
     runtime: &Arc<Mutex<HashMap<String, DownloadRuntime>>>,
 ) {
-    let items = downloads.lock().unwrap().clone();
-    let runtimes = runtime.lock().unwrap().clone();
+    let items = crate::state::lock_unpoison(&downloads).clone();
+    let runtimes = crate::state::lock_unpoison(&runtime).clone();
     let persisted = PersistedDownloads { items, runtimes };
     let Ok(json) = serde_json::to_string_pretty(&persisted) else {
         return;
@@ -655,6 +654,7 @@ pub async fn inspect_download_url(
             "--encoding",
             "utf-8",
         ])
+        .arg("--")
         .arg(&normalized)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
@@ -710,9 +710,9 @@ pub async fn inspect_download_url(
                 }
             }
         }
-    } else if json_val.get("height").and_then(|v| v.as_u64()).unwrap_or(0) > 0 {
+    } else if let Some(h) = json_val.get("height").and_then(|v| v.as_u64()).filter(|&h| h > 0) {
         has_video = true;
-        heights.push(json_val["height"].as_u64().unwrap());
+        heights.push(h);
     }
 
     let formats = build_media_formats_from_heights(&heights, has_video);
@@ -774,9 +774,7 @@ pub fn available_disk_bytes(_dir: &Path) -> Option<u64> {
 }
 
 fn has_active_download_for_url(core: &AppCore, url: &str) -> bool {
-    core.downloads
-        .lock()
-        .unwrap()
+    crate::state::lock_unpoison(&core.downloads)
         .iter()
         .any(|d| d.url == url && matches!(d.status.as_str(), "active" | "queued"))
 }
@@ -791,7 +789,7 @@ pub async fn start_download_from_preview(
     if has_active_download_for_url(&core, &preview.url) {
         return Err("This link is already downloading.".into());
     }
-    let dl_dir = PathBuf::from(core.config.lock().unwrap().download_dir.clone());
+    let dl_dir = PathBuf::from(crate::state::lock_unpoison(&core.config).download_dir.clone());
     fs::create_dir_all(&dl_dir).map_err(|e| format!("Failed to create download folder: {}", e))?;
 
     let (engine, initial_title, total_bytes, resolved_format, resolved_playlist) =
@@ -836,13 +834,13 @@ pub async fn start_download_from_preview(
 
     let cancel_rx_opt = if can_start {
         let (tx, rx) = watch::channel(false);
-        core.dl_cancels.lock().unwrap().insert(id.clone(), tx);
+        crate::state::lock_unpoison(&core.dl_cancels).insert(id.clone(), tx);
         Some(rx)
     } else {
         None
     };
 
-    core.downloads.lock().unwrap().insert(0, item.clone());
+    crate::state::lock_unpoison(&core.downloads).insert(0, item.clone());
     emit_update(&core.events, &item);
     persist_downloads(&core);
 
@@ -1096,7 +1094,7 @@ fn update_item_and_emit(
     mutate: impl FnOnce(&mut DownloadItem),
 ) {
     let snapshot = {
-        let mut guard = downloads.lock().unwrap();
+        let mut guard = crate::state::lock_unpoison(&downloads);
         if let Some(item) = guard.iter_mut().find(|d| d.id == id) {
             mutate(item);
             Some(item.clone())
@@ -1134,13 +1132,11 @@ fn parse_human_size(raw: &str) -> Option<u64> {
 }
 
 pub fn list_downloads(core: &Arc<AppCore>) -> Vec<DownloadItem> {
-    core.downloads.lock().unwrap().clone()
+    crate::state::lock_unpoison(&core.downloads).clone()
 }
 
 fn active_count(core: &AppCore) -> usize {
-    core.downloads
-        .lock()
-        .unwrap()
+    crate::state::lock_unpoison(&core.downloads)
         .iter()
         .filter(|d| d.status == "active")
         .count()
@@ -1149,7 +1145,7 @@ fn active_count(core: &AppCore) -> usize {
 fn pump_download_queue(core: &Arc<AppCore>) {
     let to_start: Vec<(DownloadItem, watch::Receiver<bool>)> = {
         let mut started = Vec::new();
-        let mut guard = core.downloads.lock().unwrap();
+        let mut guard = crate::state::lock_unpoison(&core.downloads);
         let mut active = guard.iter().filter(|d| d.status == "active").count();
         if active >= MAX_CONCURRENT_DOWNLOADS {
             return;
@@ -1163,9 +1159,7 @@ fn pump_download_queue(core: &Arc<AppCore>) {
                 item.status = "active".into();
                 item.error = None;
                 let (cancel_tx, cancel_rx) = watch::channel(false);
-                core.dl_cancels
-                    .lock()
-                    .unwrap()
+                crate::state::lock_unpoison(&core.dl_cancels)
                     .insert(item.id.clone(), cancel_tx);
                 emit_update(&core.events, item);
                 started.push((item.clone(), cancel_rx));
@@ -1196,7 +1190,7 @@ pub async fn start_download(
         return Err("This link is already downloading.".into());
     }
     let parsed = Url::parse(&normalized).map_err(|_| "Enter a valid URL (http/https)".to_string())?;
-    let dl_dir = PathBuf::from(core.config.lock().unwrap().download_dir.clone());
+    let dl_dir = PathBuf::from(crate::state::lock_unpoison(&core.config).download_dir.clone());
     fs::create_dir_all(&dl_dir).map_err(|e| format!("Failed to create download folder: {}", e))?;
 
     let initial_engine = if format == "Direct HTTP" {
@@ -1231,13 +1225,13 @@ pub async fn start_download(
 
     let cancel_rx_opt = if can_start {
         let (tx, rx) = watch::channel(false);
-        core.dl_cancels.lock().unwrap().insert(id.clone(), tx);
+        crate::state::lock_unpoison(&core.dl_cancels).insert(id.clone(), tx);
         Some(rx)
     } else {
         None
     };
 
-    core.downloads.lock().unwrap().insert(0, item.clone());
+    crate::state::lock_unpoison(&core.downloads).insert(0, item.clone());
     emit_update(&core.events, &item);
     persist_downloads(&core);
 
@@ -1250,11 +1244,11 @@ pub async fn start_download(
 }
 
 pub fn pause_download(core: &Arc<AppCore>, id: &str) -> Result<(), String> {
-    if let Some(tx) = core.dl_cancels.lock().unwrap().remove(id) {
+    if let Some(tx) = crate::state::lock_unpoison(&core.dl_cancels).remove(id) {
         let _ = tx.send(true);
     }
     let snapshot = {
-        let mut guard = core.downloads.lock().unwrap();
+        let mut guard = crate::state::lock_unpoison(&core.downloads);
         guard.iter_mut().find(|d| d.id == id).and_then(|item| {
             if item.status == "active" || item.status == "queued" {
                 item.status = "paused".into();
@@ -1276,7 +1270,7 @@ pub fn pause_download(core: &Arc<AppCore>, id: &str) -> Result<(), String> {
 pub async fn resume_download(core: Arc<AppCore>, id: String) -> Result<(), String> {
     let can_start = active_count(&core) < MAX_CONCURRENT_DOWNLOADS;
     let item = {
-        let mut guard = core.downloads.lock().unwrap();
+        let mut guard = crate::state::lock_unpoison(&core.downloads);
         let Some(found) = guard.iter_mut().find(|d| d.id == id) else {
             return Err("Download item not found".into());
         };
@@ -1292,7 +1286,7 @@ pub async fn resume_download(core: Arc<AppCore>, id: String) -> Result<(), Strin
     emit_update(&core.events, &item);
     if can_start {
         let (cancel_tx, cancel_rx) = watch::channel(false);
-        core.dl_cancels.lock().unwrap().insert(id, cancel_tx);
+        crate::state::lock_unpoison(&core.dl_cancels).insert(id, cancel_tx);
         persist_downloads(&core);
         let core_clone = Arc::clone(&core);
         tokio::spawn(run_download_dispatch(core_clone, item, true, cancel_rx));
@@ -1303,12 +1297,12 @@ pub async fn resume_download(core: Arc<AppCore>, id: String) -> Result<(), Strin
 }
 
 pub fn remove_download(core: &Arc<AppCore>, id: &str) -> Result<(), String> {
-    if let Some(tx) = core.dl_cancels.lock().unwrap().remove(id) {
+    if let Some(tx) = crate::state::lock_unpoison(&core.dl_cancels).remove(id) {
         let _ = tx.send(true);
     }
-    let rt_part = core.dl_runtime.lock().unwrap().remove(id).map(|rt| rt.part_path);
+    let rt_part = crate::state::lock_unpoison(&core.dl_runtime).remove(id).map(|rt| rt.part_path);
     let removed_item = {
-        let mut guard = core.downloads.lock().unwrap();
+        let mut guard = crate::state::lock_unpoison(&core.downloads);
         let pos = guard.iter().position(|d| d.id == id);
         pos.map(|idx| guard.remove(idx))
     };
@@ -1317,7 +1311,7 @@ pub fn remove_download(core: &Arc<AppCore>, id: &str) -> Result<(), String> {
         let file_path = item.file_path;
         (is_ytdlp, file_path)
     });
-    let fallback_dir = PathBuf::from(core.config.lock().unwrap().download_dir.clone());
+    let fallback_dir = PathBuf::from(crate::state::lock_unpoison(&core.config).download_dir.clone());
     if rt_part.is_some() || cleanup_info.as_ref().map(|(_, fp)| !fp.is_empty()).unwrap_or(false) {
         std::thread::spawn(move || {
             for attempt in 0..3 {
@@ -1357,15 +1351,12 @@ pub fn remove_download(core: &Arc<AppCore>, id: &str) -> Result<(), String> {
 }
 
 pub fn clear_done_downloads(core: &Arc<AppCore>) {
-    core.downloads.lock().unwrap().retain(|d| d.status != "done");
+    crate::state::lock_unpoison(&core.downloads).retain(|d| d.status != "done");
     persist_downloads(core);
 }
 
 pub fn cancel_all_downloads(core: &Arc<AppCore>) {
-    let senders: Vec<_> = core
-        .dl_cancels
-        .lock()
-        .unwrap()
+    let senders: Vec<_> = crate::state::lock_unpoison(&core.dl_cancels)
         .drain()
         .map(|(_, tx)| tx)
         .collect();
@@ -1373,7 +1364,7 @@ pub fn cancel_all_downloads(core: &Arc<AppCore>) {
         let _ = tx.send(true);
     }
     {
-        let mut guard = core.downloads.lock().unwrap();
+        let mut guard = crate::state::lock_unpoison(&core.downloads);
         for item in guard.iter_mut() {
             if item.status == "active" || item.status == "queued" {
                 item.status = "paused".into();
@@ -1397,7 +1388,7 @@ pub async fn pick_download_dir(core: Arc<AppCore>) -> Result<Option<String>, Str
         return Ok(None);
     };
     let path_str = folder.to_string_lossy().to_string();
-    let mut cfg = core.config.lock().unwrap();
+    let mut cfg = crate::state::lock_unpoison(&core.config);
     cfg.download_dir = path_str.clone();
     core.save_config(&cfg)?;
     Ok(Some(path_str))
@@ -1407,6 +1398,13 @@ pub fn open_path_in_explorer(path: &str) -> Result<(), String> {
     let p = PathBuf::from(path);
     if p.is_file() {
         let mut cmd = std::process::Command::new("explorer.exe");
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            let clean = p.to_string_lossy().replace('"', "");
+            cmd.raw_arg(format!("/select,\"{}\"", clean));
+        }
+        #[cfg(not(windows))]
         cmd.arg("/select,").arg(&p);
         cmd.spawn().map_err(|e| e.to_string())?;
         return Ok(());
@@ -1518,7 +1516,7 @@ async fn run_download_dispatch(
     is_resume: bool,
     cancel_rx: watch::Receiver<bool>,
 ) {
-    let dl_dir = PathBuf::from(core.config.lock().unwrap().download_dir.clone());
+    let dl_dir = PathBuf::from(crate::state::lock_unpoison(&core.config).download_dir.clone());
     let mut initial_probe = None;
 
     let engine = if is_gdrive_url(&item.url) {
@@ -1539,7 +1537,7 @@ async fn run_download_dispatch(
         match decide_engine_from_probe(&item.url, &item.format, item.playlist, initial_probe.as_ref()) {
             Ok(eng) => eng,
             Err(err) => {
-                core.dl_cancels.lock().unwrap().remove(&item.id);
+                crate::state::lock_unpoison(&core.dl_cancels).remove(&item.id);
                 update_item_and_emit(&core.events, &core.downloads, &item.id, |d| {
                     d.status = "error".into();
                     d.speed_bps = 0.0;
@@ -1562,7 +1560,7 @@ async fn run_download_dispatch(
     }
 
     if *cancel_rx.borrow() {
-        core.dl_cancels.lock().unwrap().remove(&item.id);
+        crate::state::lock_unpoison(&core.dl_cancels).remove(&item.id);
         update_item_and_emit(&core.events, &core.downloads, &item.id, |d| {
             d.status = "paused".into();
             d.speed_bps = 0.0;
@@ -1618,7 +1616,7 @@ async fn run_ytdlp_download(
     let cancels = &core.dl_cancels;
 
     let Some(ytdlp_path) = find_binary("yt-dlp") else {
-        cancels.lock().unwrap().remove(&item.id);
+        crate::state::lock_unpoison(&cancels).remove(&item.id);
         update_item_and_emit(app, downloads, &item.id, |d| {
             d.status = "error".into();
             d.error = Some("yt-dlp not found. Click 'yt-dlp · Install' above to install it inside Hustfy.".into());
@@ -1765,7 +1763,8 @@ async fn run_ytdlp_download(
         ]);
     }
 
-    cmd.arg(&item.url)
+    cmd.arg("--")
+        .arg(&item.url)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
@@ -1773,7 +1772,7 @@ async fn run_ytdlp_download(
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
-            cancels.lock().unwrap().remove(&item.id);
+            crate::state::lock_unpoison(&cancels).remove(&item.id);
             update_item_and_emit(app, downloads, &item.id, |d| {
                 d.status = "error".into();
                 d.error = Some(format!("Failed to launch yt-dlp: {}", e));
@@ -1804,9 +1803,9 @@ async fn run_ytdlp_download(
                             continue;
                         }
                         if t.contains("ERROR:") {
-                            *err_pref_clone.lock().unwrap() = t.to_string();
+                            *crate::state::lock_unpoison(&err_pref_clone) = t.to_string();
                         }
-                        *err_clone.lock().unwrap() = t.to_string();
+                        *crate::state::lock_unpoison(&err_clone) = t.to_string();
                     }
                 }
             }
@@ -1847,7 +1846,7 @@ async fn run_ytdlp_download(
                                 let dest_trimmed = dest.trim().to_string();
                                 if !dest_trimmed.is_empty() {
                                     let part = PathBuf::from(format!("{}.part", dest_trimmed));
-                                    core.dl_runtime.lock().unwrap().insert(
+                                    crate::state::lock_unpoison(&core.dl_runtime).insert(
                                         item.id.clone(),
                                         DownloadRuntime {
                                             part_path: part,
@@ -1903,7 +1902,7 @@ async fn run_ytdlp_download(
     }
 
     let status = child.wait().await;
-    cancels.lock().unwrap().remove(&item.id);
+    crate::state::lock_unpoison(&cancels).remove(&item.id);
 
     if cancelled {
         update_item_and_emit(app, downloads, &item.id, |d| {
@@ -1921,7 +1920,7 @@ async fn run_ytdlp_download(
             } else {
                 0
             };
-            core.dl_runtime.lock().unwrap().remove(&item.id);
+            crate::state::lock_unpoison(&core.dl_runtime).remove(&item.id);
             update_item_and_emit(app, downloads, &item.id, |d| {
                 d.status = "done".into();
                 d.progress = 100.0;
@@ -1934,11 +1933,11 @@ async fn run_ytdlp_download(
             persist_downloads(core);
         }
         _ => {
-            let pref = last_err_line.lock().unwrap().clone();
+            let pref = crate::state::lock_unpoison(&last_err_line).clone();
             let raw_err = if !pref.is_empty() {
                 pref
             } else {
-                last_err.lock().unwrap().clone()
+                crate::state::lock_unpoison(&last_err).clone()
             };
             let friendly = classify_ytdlp_error(&raw_err, has_ffmpeg);
             update_item_and_emit(app, downloads, &item.id, |d| {
@@ -1955,13 +1954,13 @@ fn claim_or_steal_work(
     slots: &Arc<Mutex<Vec<Arc<AtomicSlot>>>>,
     pending: &Arc<Mutex<Vec<ChunkState>>>,
 ) -> Option<Arc<AtomicSlot>> {
-    if let Some(chunk) = pending.lock().unwrap().pop() {
+    if let Some(chunk) = crate::state::lock_unpoison(&pending).pop() {
         let slot = Arc::new(AtomicSlot::from_chunk(&chunk));
-        slots.lock().unwrap().push(Arc::clone(&slot));
+        crate::state::lock_unpoison(&slots).push(Arc::clone(&slot));
         return Some(slot);
     }
 
-    let mut guard = slots.lock().unwrap();
+    let mut guard = crate::state::lock_unpoison(&slots);
     let mut best_idx = None;
     let mut best_rem = 0u64;
     let mut best_cur = 0u64;
@@ -2013,13 +2012,11 @@ fn snapshot_chunks(
     slots: &Arc<Mutex<Vec<Arc<AtomicSlot>>>>,
     pending: &Arc<Mutex<Vec<ChunkState>>>,
 ) -> Vec<ChunkState> {
-    let mut out: Vec<ChunkState> = slots
-        .lock()
-        .unwrap()
+    let mut out: Vec<ChunkState> = crate::state::lock_unpoison(&slots)
         .iter()
         .filter_map(|s| s.snapshot())
         .collect();
-    out.extend(pending.lock().unwrap().iter().cloned());
+    out.extend(crate::state::lock_unpoison(&pending).iter().cloned());
     out
 }
 
@@ -2165,7 +2162,7 @@ async fn run_http_download(
     }
 
     let existing_rt = if is_resume {
-        runtime.lock().unwrap().get(&item.id).cloned()
+        crate::state::lock_unpoison(&runtime).get(&item.id).cloned()
     } else {
         None
     };
@@ -2286,7 +2283,7 @@ async fn run_http_download(
             .saturating_add(16 * 1024 * 1024);
         if let Some(avail) = available_disk_bytes(&dl_dir) {
             if avail < needed {
-                cancels.lock().unwrap().remove(&item.id);
+                crate::state::lock_unpoison(&cancels).remove(&item.id);
                 let msg = format!(
                     "Not enough free disk space in save folder (need {:.1} MB, {:.1} MB available)",
                     needed as f64 / (1024.0 * 1024.0),
@@ -2326,7 +2323,7 @@ async fn run_http_download(
                 let cur_len = f.metadata().map(|m| m.len()).unwrap_or(0);
                 if cur_len < total_bytes {
                     if let Err(e) = f.set_len(total_bytes) {
-                        cancels.lock().unwrap().remove(&item.id);
+                        crate::state::lock_unpoison(&cancels).remove(&item.id);
                         update_item_and_emit(&app, &downloads, &item.id, |d| {
                             d.status = "error".into();
                             d.error = Some(format!("Disk pre-allocation failed: {}", e));
@@ -2336,7 +2333,7 @@ async fn run_http_download(
                 }
             }
             Err(e) => {
-                cancels.lock().unwrap().remove(&item.id);
+                crate::state::lock_unpoison(&cancels).remove(&item.id);
                 update_item_and_emit(&app, &downloads, &item.id, |d| {
                     d.status = "error".into();
                     d.error = Some(format!("Failed to create .part file: {}", e));
@@ -2358,7 +2355,7 @@ async fn run_http_download(
         let slots = Arc::new(Mutex::new(slot_arcs.clone()));
         let pending = Arc::new(Mutex::new(Vec::<ChunkState>::new()));
 
-        runtime.lock().unwrap().insert(
+        crate::state::lock_unpoison(&runtime).insert(
             item.id.clone(),
             DownloadRuntime {
                 part_path: part_path.clone(),
@@ -2475,7 +2472,7 @@ async fn run_http_download(
                                 }
                                 continue;
                             }
-                            let other_active = slots.lock().unwrap().iter().any(|s| {
+                            let other_active = crate::state::lock_unpoison(&slots).iter().any(|s| {
                                 !Arc::ptr_eq(s, &slot)
                                     && s.active.load(Ordering::Acquire)
                                     && !s.retired.load(Ordering::Acquire)
@@ -2483,7 +2480,7 @@ async fn run_http_download(
                             if other_active {
                                 let rem_end = slot.end.load(Ordering::Acquire);
                                 if offset <= rem_end {
-                                    pending.lock().unwrap().push(ChunkState {
+                                    crate::state::lock_unpoison(&pending).push(ChunkState {
                                         start: offset,
                                         end: rem_end,
                                         current: offset,
@@ -2669,7 +2666,7 @@ async fn run_http_download(
         // Finish any pending ranges left by rate-limited workers before finalizing.
         if !cancelled && first_err.is_none() && !*cancel_rx.borrow() {
             loop {
-                let next_chunk = pending.lock().unwrap().pop();
+                let next_chunk = crate::state::lock_unpoison(&pending).pop();
                 let Some(chunk) = next_chunk else {
                     break;
                 };
@@ -2685,13 +2682,13 @@ async fn run_http_download(
                 .await
                 {
                     Ok(true) => {
-                        pending.lock().unwrap().push(chunk);
+                        crate::state::lock_unpoison(&pending).push(chunk);
                         cancelled = true;
                         break;
                     }
                     Ok(false) => {}
                     Err(e) => {
-                        pending.lock().unwrap().push(chunk);
+                        crate::state::lock_unpoison(&pending).push(chunk);
                         first_err = Some(e);
                         break;
                     }
@@ -2699,12 +2696,12 @@ async fn run_http_download(
             }
         }
 
-        cancels.lock().unwrap().remove(&item.id);
+        crate::state::lock_unpoison(&cancels).remove(&item.id);
 
         if cancelled || *cancel_rx.borrow() {
             let saved = snapshot_chunks(&slots, &pending);
             let done_now: u64 = total_done.load(Ordering::Relaxed);
-            runtime.lock().unwrap().insert(
+            crate::state::lock_unpoison(&runtime).insert(
                 item.id.clone(),
                 DownloadRuntime {
                     part_path,
@@ -2727,7 +2724,7 @@ async fn run_http_download(
         if let Some(err) = first_err {
             let saved = snapshot_chunks(&slots, &pending);
             let done_now = total_done.load(Ordering::Relaxed);
-            runtime.lock().unwrap().insert(
+            crate::state::lock_unpoison(&runtime).insert(
                 item.id.clone(),
                 DownloadRuntime {
                     part_path,
@@ -2743,14 +2740,14 @@ async fn run_http_download(
             return;
         }
 
-        let all_complete = pending.lock().unwrap().is_empty()
-            && slots.lock().unwrap().iter().all(|s| {
+        let all_complete = crate::state::lock_unpoison(&pending).is_empty()
+            && crate::state::lock_unpoison(&slots).iter().all(|s| {
                 s.retired.load(Ordering::Acquire)
                     || s.current.load(Ordering::Acquire) > s.end.load(Ordering::Acquire)
             });
         if !all_complete {
             let saved = snapshot_chunks(&slots, &pending);
-            runtime.lock().unwrap().insert(
+            crate::state::lock_unpoison(&runtime).insert(
                 item.id.clone(),
                 DownloadRuntime {
                     part_path,
@@ -2775,7 +2772,7 @@ async fn run_http_download(
             return;
         }
 
-        runtime.lock().unwrap().remove(&item.id);
+        crate::state::lock_unpoison(&runtime).remove(&item.id);
         update_item_and_emit(&app, &downloads, &item.id, |d| {
             d.status = "done".into();
             d.downloaded_bytes = total_bytes;
@@ -2786,7 +2783,7 @@ async fn run_http_download(
     }
 
     // Single-stream fallback (servers without Range support or files < 1 MB) with auto-retry
-    runtime.lock().unwrap().insert(
+    crate::state::lock_unpoison(&runtime).insert(
         item.id.clone(),
         DownloadRuntime {
             part_path: part_path.clone(),
@@ -2938,7 +2935,7 @@ async fn run_http_download(
                             if let Err(e) = writer.write_all(&bytes) {
                                 last_err = Some(e.to_string());
                                 let _ = writer.flush();
-                                cancels.lock().unwrap().remove(&item.id);
+                                crate::state::lock_unpoison(&cancels).remove(&item.id);
                                 update_item_and_emit(&app, &downloads, &item.id, |d| {
                                     d.status = "error".into();
                                     d.speed_bps = 0.0;
@@ -3003,7 +3000,7 @@ async fn run_http_download(
         }
     }
 
-    cancels.lock().unwrap().remove(&item.id);
+    crate::state::lock_unpoison(&cancels).remove(&item.id);
 
     if cancelled {
         update_item_and_emit(&app, &downloads, &item.id, |d| {
@@ -3032,7 +3029,7 @@ async fn run_http_download(
         });
         return;
     }
-    runtime.lock().unwrap().remove(&item.id);
+    crate::state::lock_unpoison(&runtime).remove(&item.id);
     update_item_and_emit(&app, &downloads, &item.id, |d| {
         d.status = "done".into();
         d.downloaded_bytes = downloaded;

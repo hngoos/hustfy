@@ -1,5 +1,6 @@
 /target/
 /dist/
+/graphify-out/
 *.exe
 *.part
 *.tmp

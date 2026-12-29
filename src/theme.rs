@@ -34,7 +34,7 @@ pub fn palette(dark: bool) -> Palette {
             hover: Color::from_rgb8(0x1D, 0x1D, 0x1D),
             input_bg: Color::from_rgb8(0x11, 0x11, 0x11),
             border: Color::from_rgb8(0x26, 0x26, 0x26),
-            border_strong: Color::from_rgb8(0x45, 0x45, 0x4A),
+            border_strong: Color::from_rgb8(0x6E, 0x6E, 0x78),
             text: Color::from_rgb8(0xF4, 0xF4, 0xF5),
             muted: Color::from_rgb8(0x8A, 0x8A, 0x93),
             primary_bg: Color::from_rgb8(0xF4, 0xF4, 0xF5),
@@ -54,9 +54,9 @@ pub fn palette(dark: bool) -> Palette {
             hover: Color::from_rgb8(0xEF, 0xEF, 0xF1),
             input_bg: Color::from_rgb8(0xFA, 0xFA, 0xFB),
             border: Color::from_rgb8(0xE2, 0xE2, 0xE6),
-            border_strong: Color::from_rgb8(0x9E, 0x9E, 0xA7),
+            border_strong: Color::from_rgb8(0x76, 0x76, 0x80),
             text: Color::from_rgb8(0x11, 0x11, 0x11),
-            muted: Color::from_rgb8(0x6B, 0x6B, 0x73),
+            muted: Color::from_rgb8(0x5A, 0x5A, 0x63),
             primary_bg: Color::from_rgb8(0x11, 0x11, 0x11),
             primary_fg: Color::from_rgb8(0xFF, 0xFF, 0xFF),
             primary_hover: Color::from_rgb8(0x2A, 0x2A, 0x2E),
@@ -185,7 +185,8 @@ pub fn primary_btn_style(p: Palette) -> impl Fn(&Theme, button::Status) -> butto
     move |_, status| {
         let (bg, fg) = match status {
             button::Status::Disabled => (p.badge_bg, p.muted),
-            button::Status::Hovered | button::Status::Pressed => (p.primary_hover, p.primary_fg),
+            button::Status::Pressed => (p.muted, p.primary_fg),
+            button::Status::Hovered => (p.primary_hover, p.primary_fg),
             button::Status::Active => (p.primary_bg, p.primary_fg),
         };
         button::Style {
@@ -204,7 +205,8 @@ pub fn primary_btn_style(p: Palette) -> impl Fn(&Theme, button::Status) -> butto
 pub fn secondary_btn_style(p: Palette) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_, status| {
         let bg = match status {
-            button::Status::Hovered | button::Status::Pressed => p.hover,
+            button::Status::Pressed => p.badge_bg,
+            button::Status::Hovered => p.hover,
             _ => p.card,
         };
         button::Style {
@@ -214,7 +216,11 @@ pub fn secondary_btn_style(p: Palette) -> impl Fn(&Theme, button::Status) -> but
                 _ => p.text,
             },
             border: Border {
-                color: p.border,
+                color: if matches!(status, button::Status::Hovered | button::Status::Pressed) {
+                    p.border_strong
+                } else {
+                    p.border
+                },
                 width: 1.0,
                 radius: 7.0.into(),
             },
@@ -268,7 +274,7 @@ pub fn input_style(p: Palette) -> impl Fn(&Theme, text_input::Status) -> text_in
             background: Background::Color(p.input_bg),
             border: Border {
                 color: if focused { p.border_strong } else { p.border },
-                width: 1.0,
+                width: if focused { 1.5 } else { 1.0 },
                 radius: 7.0.into(),
             },
             icon: p.muted,
@@ -280,22 +286,22 @@ pub fn input_style(p: Palette) -> impl Fn(&Theme, text_input::Status) -> text_in
 }
 
 pub fn pick_style(p: Palette) -> impl Fn(&Theme, pick_list::Status) -> pick_list::Style {
-    move |_, status| pick_list::Style {
-        text_color: p.text,
-        placeholder_color: p.muted,
-        handle_color: p.muted,
-        background: Background::Color(match status {
-            pick_list::Status::Hovered => p.hover,
-            _ => p.input_bg,
-        }),
-        border: Border {
-            color: match status {
-                pick_list::Status::Opened { .. } | pick_list::Status::Hovered => p.border_strong,
-                _ => p.border,
+    move |_, status| {
+        let active = matches!(status, pick_list::Status::Opened { .. } | pick_list::Status::Hovered);
+        pick_list::Style {
+            text_color: p.text,
+            placeholder_color: p.muted,
+            handle_color: p.muted,
+            background: Background::Color(match status {
+                pick_list::Status::Hovered => p.hover,
+                _ => p.input_bg,
+            }),
+            border: Border {
+                color: if active { p.border_strong } else { p.border },
+                width: if matches!(status, pick_list::Status::Opened { .. }) { 1.5 } else { 1.0 },
+                radius: 7.0.into(),
             },
-            width: 1.0,
-            radius: 7.0.into(),
-        },
+        }
     }
 }
 
@@ -416,12 +422,21 @@ pub fn hidden_scroll_dir() -> scrollable::Direction {
 
 pub fn tile_btn_style(p: Palette) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_, status| {
-        let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+        let bg = match status {
+            button::Status::Pressed => p.badge_bg,
+            button::Status::Hovered => p.hover,
+            _ => p.card,
+        };
+        let border_col = if matches!(status, button::Status::Hovered | button::Status::Pressed) {
+            p.border_strong
+        } else {
+            p.border
+        };
         button::Style {
-            background: Some(Background::Color(if hovered { p.hover } else { p.card })),
+            background: Some(Background::Color(bg)),
             text_color: p.text,
             border: Border {
-                color: if hovered { p.border_strong } else { p.border },
+                color: border_col,
                 width: 1.0,
                 radius: 12.0.into(),
             },

@@ -238,9 +238,14 @@ pub fn encode_image_base64(input: &Path, fmt: Base64Format) -> Result<String, St
 }
 
 pub fn decode_base64_to_image(raw: &str, out_dir: &Path) -> Result<PathBuf, String> {
+    const MAX_RAW_LEN: usize = 44 * 1024 * 1024;
+    const MAX_DECODED_LEN: usize = 32 * 1024 * 1024;
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err("Paste a Base64 string or data URL first".into());
+    }
+    if trimmed.len() > MAX_RAW_LEN {
+        return Err("Base64 input exceeds the 32 MB image safety limit".into());
     }
     let (hint_ext, payload) = if let Some(comma) = trimmed.find(',') {
         let header = trimmed[..comma].to_ascii_lowercase();
@@ -270,6 +275,9 @@ pub fn decode_base64_to_image(raw: &str, out_dir: &Path) -> Result<PathBuf, Stri
         .map_err(|e| format!("Invalid Base64 data: {}", e))?;
     if bytes.is_empty() {
         return Err("Decoded Base64 data is empty".into());
+    }
+    if bytes.len() > MAX_DECODED_LEN {
+        return Err("Decoded image exceeds the 32 MB safety limit".into());
     }
 
     let ext = hint_ext.unwrap_or_else(|| {

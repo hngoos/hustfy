@@ -131,6 +131,7 @@ pub enum ImageMessage {
     KeepAspectToggled(bool),
     CropAspectChanged(String),
     CropCircleToggled(bool),
+    CropInputChanged { field: char, value: String },
     ResetCrop,
     RotateDegSet(i32),
     FlipHToggled(bool),
@@ -219,6 +220,7 @@ pub enum ImageMessage {
     TextOutputReady(Result<String, String>),
     SaveOcrTxt,
     OpenPath(String),
+    DismissError,
     ClearCopyFlash(u64),
 }
 
@@ -233,6 +235,8 @@ pub struct ImageWorkspace {
     logo_file: Option<PathBuf>,
 
     preview_seq: u64,
+    preview_in_flight: bool,
+    preview_dirty: bool,
     cached_working: Option<(PathBuf, Arc<image::DynamicImage>, u32, u32)>,
     preview_handle: Option<iced_image::Handle>,
     preview_size: (u32, u32),
@@ -265,6 +269,10 @@ pub struct ImageWorkspace {
     crop_rect: [f32; 4],
     crop_aspect: String,
     crop_circle: bool,
+    crop_x_str: String,
+    crop_y_str: String,
+    crop_w_str: String,
+    crop_h_str: String,
     rotate_deg: i32,
     flip_h: bool,
     flip_v: bool,
@@ -408,6 +416,7 @@ fn allowed_formats_for_tool(id: ToolId) -> &'static [&'static str] {
         | ToolId::DateStamp
         | ToolId::ContrastDuotone
         | ToolId::BlurRedact
+        | ToolId::RemoveBg
         | ToolId::Upscale => &["png", "jpg", "webp"],
         ToolId::PdfToImages => &["png", "jpg", "webp", "bmp", "tiff"],
         ToolId::GifFrameExtractor => &["png", "jpg", "webp"],
@@ -511,6 +520,8 @@ impl ImageWorkspace {
             second_file: None,
             logo_file: None,
             preview_seq: 0,
+            preview_in_flight: false,
+            preview_dirty: false,
             cached_working: None,
             preview_handle: None,
             preview_size: (0, 0),
@@ -540,6 +551,10 @@ impl ImageWorkspace {
             crop_rect: [0.1, 0.1, 0.8, 0.8],
             crop_aspect: "Free".into(),
             crop_circle: false,
+            crop_x_str: String::new(),
+            crop_y_str: String::new(),
+            crop_w_str: String::new(),
+            crop_h_str: String::new(),
             rotate_deg: 0,
             flip_h: false,
             flip_v: false,
@@ -624,12 +639,33 @@ impl ImageWorkspace {
         }
     }
 
+    pub fn has_active_tool(&self) -> bool {
+        self.active_tool.is_some()
+    }
+
     pub fn release_memory(&mut self) {
+        self.preview_in_flight = false;
+        self.preview_dirty = false;
         self.cached_working = None;
         self.preview_handle = None;
         self.second_handle = None;
         self.compare_diff = None;
         self.compare_similarity = None;
+    }
+
+    fn sync_crop_inputs(&mut self) {
+        let (ow, oh) = self.orig_size;
+        if ow == 0 || oh == 0 {
+            return;
+        }
+        let x = (self.crop_rect[0] * ow as f32).round() as u32;
+        let y = (self.crop_rect[1] * oh as f32).round() as u32;
+        let w = (self.crop_rect[2] * ow as f32).round().max(1.0) as u32;
+        let h = (self.crop_rect[3] * oh as f32).round().max(1.0) as u32;
+        self.crop_x_str = x.to_string();
+        self.crop_y_str = y.to_string();
+        self.crop_w_str = w.to_string();
+        self.crop_h_str = h.to_string();
     }
 
     pub fn on_tool_install_progress(&mut self, name: String, progress: f32, stage: String) {
@@ -660,7 +696,7 @@ impl ImageWorkspace {
     }
 
     pub fn output_dir(&self) -> PathBuf {
-        PathBuf::from(self.core.config.lock().unwrap().download_dir.clone())
+        PathBuf::from(hustfy_lib::state::lock_unpoison(&self.core.config).download_dir.clone())
     }
 
     fn tool_accepts_multiple(id: ToolId) -> bool {
@@ -711,6 +747,8 @@ impl ImageWorkspace {
         self.picked_color = None;
         self.palette.clear();
         self.pdf_page_count = None;
+        self.preview_in_flight = false;
+        self.preview_dirty = false;
 
         self.run_tool_loaders(tool)
     }
@@ -792,10 +830,16 @@ impl ImageWorkspace {
         if content.trim().is_empty() {
             return Task::none();
         }
+        if self.preview_in_flight {
+            self.preview_dirty = true;
+            return Task::none();
+        }
         let fg = self.qr_fg.clone();
         let bg = self.qr_bg.clone();
         self.preview_seq = self.preview_seq.wrapping_add(1);
         let seq = self.preview_seq;
+        self.preview_in_flight = true;
+        self.preview_dirty = false;
         Task::perform(
             async move {
                 let res = tokio::task::spawn_blocking(move || {
@@ -816,6 +860,8 @@ impl ImageWorkspace {
         let Some(first) = self.files.first().cloned() else {
             self.preview_handle = None;
             self.cached_working = None;
+            self.preview_in_flight = false;
+            self.preview_dirty = false;
             return Task::none();
         };
         let ext = first
@@ -826,8 +872,6 @@ impl ImageWorkspace {
         if matches!(ext.as_str(), "mp4" | "mov" | "mkv" | "webm" | "avi" | "pdf") {
             return Task::none();
         }
-        self.preview_seq = self.preview_seq.wrapping_add(1);
-        let seq = self.preview_seq;
 
         // Decode + downscale once per file; subsequent slider tweaks operate purely in RAM.
         let cached = self
@@ -836,6 +880,10 @@ impl ImageWorkspace {
             .filter(|(p, _, _, _)| p == &first)
             .map(|(_, img, ow, oh)| (Arc::clone(img), *ow, *oh));
         if cached.is_none() {
+            self.preview_seq = self.preview_seq.wrapping_add(1);
+            let seq = self.preview_seq;
+            self.preview_in_flight = true;
+            self.preview_dirty = false;
             let f_load = first.clone();
             let f_ret = first;
             return Task::perform(
@@ -858,6 +906,16 @@ impl ImageWorkspace {
                 |(seq, path, res)| ImageMessage::SourceLoaded { seq, path, res },
             );
         }
+
+        // Coalesce rapid slider drags so at most one render thread runs at a time.
+        if self.preview_in_flight {
+            self.preview_dirty = true;
+            return Task::none();
+        }
+        self.preview_seq = self.preview_seq.wrapping_add(1);
+        let seq = self.preview_seq;
+        self.preview_in_flight = true;
+        self.preview_dirty = false;
 
         let (working_arc, orig_w, orig_h) = cached.unwrap();
         let brightness = self.tone_brightness;
@@ -1035,9 +1093,14 @@ impl ImageWorkspace {
                 self.text_output.clear();
                 self.exif_rows.clear();
                 self.preview_handle = None;
+                self.preview_in_flight = false;
+                self.preview_dirty = false;
                 self.compare_diff = None;
                 self.compare_similarity = None;
                 self.pdf_page_count = None;
+                if id == ToolId::Crop {
+                    self.sync_crop_inputs();
+                }
                 let allowed = allowed_formats_for_tool(id);
                 if !allowed.iter().any(|f| *f == self.opt_format) {
                     self.opt_format = default_format_for_tool(id).into();
@@ -1219,8 +1282,11 @@ impl ImageWorkspace {
 
             ImageMessage::SourceLoaded { seq, path, res } => {
                 if seq == self.preview_seq {
+                    self.preview_in_flight = false;
                     match res {
                         Ok((img, ow, oh)) => {
+                            self.orig_size = (ow, oh);
+                            self.sync_crop_inputs();
                             self.cached_working = Some((path, img, ow, oh));
                             return self.refresh_preview();
                         }
@@ -1231,10 +1297,12 @@ impl ImageWorkspace {
             }
             ImageMessage::PreviewLoaded { seq, res } => {
                 if seq == self.preview_seq {
+                    self.preview_in_flight = false;
                     match res {
                         Ok(bmp) => {
                             self.preview_size = (bmp.width, bmp.height);
                             self.orig_size = (bmp.orig_width, bmp.orig_height);
+                            self.sync_crop_inputs();
                             self.preview_handle = Some(iced_image::Handle::from_rgba(
                                 bmp.width,
                                 bmp.height,
@@ -1243,11 +1311,16 @@ impl ImageWorkspace {
                         }
                         Err(e) => self.error = Some(e),
                     }
+                    if self.preview_dirty {
+                        self.preview_dirty = false;
+                        return self.refresh_preview();
+                    }
                 }
                 Task::none()
             }
             ImageMessage::PdfPreviewLoaded { seq, res } => {
                 if seq == self.preview_seq {
+                    self.preview_in_flight = false;
                     match res {
                         Ok((pages, bmp)) => {
                             self.pdf_page_count = Some(pages);
@@ -1261,11 +1334,16 @@ impl ImageWorkspace {
                         }
                         Err(e) => self.error = Some(e),
                     }
+                    if self.preview_dirty {
+                        self.preview_dirty = false;
+                        return self.refresh_preview();
+                    }
                 }
                 Task::none()
             }
             ImageMessage::QrPreviewLoaded { seq, res } => {
                 if seq == self.preview_seq {
+                    self.preview_in_flight = false;
                     if let Ok(bmp) = res {
                         self.preview_size = (bmp.width, bmp.height);
                         self.orig_size = (bmp.orig_width, bmp.orig_height);
@@ -1274,6 +1352,10 @@ impl ImageWorkspace {
                             bmp.height,
                             bmp.rgba,
                         ));
+                    }
+                    if self.preview_dirty {
+                        self.preview_dirty = false;
+                        return self.refresh_qr_preview();
                     }
                 }
                 Task::none()
@@ -1320,6 +1402,7 @@ impl ImageWorkspace {
             ImageMessage::Canvas(ev) => match ev {
                 CanvasEvent::CropChanged(r) => {
                     self.crop_rect = r;
+                    self.sync_crop_inputs();
                     Task::none()
                 }
                 CanvasEvent::RedactBoxAdded(r) => {
@@ -1340,11 +1423,21 @@ impl ImageWorkspace {
                 }
                 CanvasEvent::ColorPicked(pt) => {
                     self.picked_point = Some(pt);
-                    if let Some(first) = self.files.first().cloned() {
+                    if let Some(first) = self.files.first() {
+                        if let Some((_, working, _, _)) = self
+                            .cached_working
+                            .as_ref()
+                            .filter(|(p, _, _, _)| p == first)
+                        {
+                            self.picked_color =
+                                Some(utilities::sample_color_at(working.as_ref(), pt[0], pt[1]));
+                            return Task::none();
+                        }
+                        let f = first.clone();
                         return Task::perform(
                             async move {
                                 tokio::task::spawn_blocking(move || {
-                                    let img = image_tools::load_image_oriented(&first)?;
+                                    let img = image_tools::load_image_oriented(&f)?;
                                     let c = utilities::sample_color_at(&img, pt[0], pt[1]);
                                     let p = utilities::extract_dominant_palette(&img, 8);
                                     Ok((c, p))
@@ -1467,6 +1560,7 @@ impl ImageWorkspace {
                     let (ow, oh) = self.orig_size;
                     self.crop_rect = image_canvas::snap_crop_to_aspect(self.crop_rect, ratio, ow.max(1), oh.max(1));
                 }
+                self.sync_crop_inputs();
                 Task::none()
             }
             ImageMessage::CropCircleToggled(b) => {
@@ -1475,6 +1569,71 @@ impl ImageWorkspace {
                     self.crop_aspect = "1:1".into();
                     let (ow, oh) = self.orig_size;
                     self.crop_rect = image_canvas::snap_crop_to_aspect(self.crop_rect, 1.0, ow.max(1), oh.max(1));
+                }
+                self.sync_crop_inputs();
+                Task::none()
+            }
+            ImageMessage::CropInputChanged { field, value } => {
+                match field {
+                    'x' => self.crop_x_str = value.clone(),
+                    'y' => self.crop_y_str = value.clone(),
+                    'w' => self.crop_w_str = value.clone(),
+                    'h' => self.crop_h_str = value.clone(),
+                    _ => return Task::none(),
+                }
+                let Ok(val) = value.trim().parse::<u32>() else {
+                    return Task::none();
+                };
+                let (ow, oh) = self.orig_size;
+                if ow == 0 || oh == 0 {
+                    return Task::none();
+                }
+                let iw = ow as f32;
+                let ih = oh as f32;
+                let x = self.crop_rect[0] * iw;
+                let y = self.crop_rect[1] * ih;
+                let w = (self.crop_rect[2] * iw).max(8.0);
+                let h = (self.crop_rect[3] * ih).max(8.0);
+                match field {
+                    'x' => {
+                        let nx = val.min(ow.saturating_sub(8)) as f32;
+                        let nw = w.min(iw - nx).max(8.0);
+                        self.crop_rect = [nx / iw, y / ih, nw / iw, h / ih];
+                    }
+                    'y' => {
+                        let ny = val.min(oh.saturating_sub(8)) as f32;
+                        let nh = h.min(ih - ny).max(8.0);
+                        self.crop_rect = [x / iw, ny / ih, w / iw, nh / ih];
+                    }
+                    'w' => {
+                        let mut nw = (val.max(8) as f32).min(iw - x);
+                        if let Some(ratio) = self.crop_aspect_ratio() {
+                            let mut nh = (nw / ratio).max(8.0);
+                            if y + nh > ih {
+                                nh = (ih - y).max(8.0);
+                                nw = (nh * ratio).min(iw - x).max(8.0);
+                            }
+                            self.crop_h_str = (nh.round() as u32).to_string();
+                            self.crop_rect = [x / iw, y / ih, nw / iw, nh / ih];
+                        } else {
+                            self.crop_rect = [x / iw, y / ih, nw / iw, h / ih];
+                        }
+                    }
+                    'h' => {
+                        let mut nh = (val.max(8) as f32).min(ih - y);
+                        if let Some(ratio) = self.crop_aspect_ratio() {
+                            let mut nw = (nh * ratio).max(8.0);
+                            if x + nw > iw {
+                                nw = (iw - x).max(8.0);
+                                nh = (nw / ratio).min(ih - y).max(8.0);
+                            }
+                            self.crop_w_str = (nw.round() as u32).to_string();
+                            self.crop_rect = [x / iw, y / ih, nw / iw, nh / ih];
+                        } else {
+                            self.crop_rect = [x / iw, y / ih, w / iw, nh / ih];
+                        }
+                    }
+                    _ => {}
                 }
                 Task::none()
             }
@@ -1485,6 +1644,7 @@ impl ImageWorkspace {
                 } else {
                     self.crop_rect = [0.0, 0.0, 1.0, 1.0];
                 }
+                self.sync_crop_inputs();
                 Task::none()
             }
             ImageMessage::RotateDegSet(d) => {
@@ -1933,6 +2093,10 @@ impl ImageWorkspace {
                 }
                 Task::none()
             }
+            ImageMessage::DismissError => {
+                self.error = None;
+                Task::none()
+            }
         }
     }
 
@@ -2270,7 +2434,7 @@ impl ImageWorkspace {
                         }
                         ToolId::RemoveBg => {
                             let bg = rembg_solid.then(|| image_tools::parse_hex_color(&rembg_hex, [255, 255, 255]));
-                            let p = ai_ocr::remove_background_ai(&data_dir, &files[0], &out_dir, bg)?;
+                            let p = ai_ocr::remove_background_ai(&data_dir, &files[0], &out_dir, bg, &single_ext)?;
                             push_path(&mut out, p, "Background removed".into());
                         }
                         ToolId::Upscale => {
@@ -2334,9 +2498,10 @@ impl ImageWorkspace {
             .collect();
 
         let gap = 12.0_f32;
-        let tile_side = ((content_width - 4.0 * gap) / 5.0).floor().max(110.0);
-        let icon_box_sz = (tile_side * 0.34).round().clamp(46.0, 68.0);
-        let icon_sz = (icon_box_sz * 0.48).round().clamp(22.0, 32.0);
+        let tile_side = ((content_width - 4.0 * gap) / 5.0).floor().max(84.0);
+        let icon_box_sz = (tile_side * 0.36).round().clamp(36.0, 68.0);
+        let icon_sz = (icon_box_sz * 0.48).round().clamp(18.0, 32.0);
+        let label_sz = if tile_side < 105.0 { 11.0 } else { 12.5 };
 
         let mut grid = Column::new().spacing(gap).width(Length::Fill);
         if filtered.is_empty() {
@@ -2360,9 +2525,9 @@ impl ImageWorkspace {
                     let inner = container(
                         column![
                             icon_box,
-                            text(tile_label).size(12.5).color(p.text).center(),
+                            text(tile_label).size(label_sz).color(p.text).center(),
                         ]
-                        .spacing(10)
+                        .spacing(8)
                         .align_x(Alignment::Center),
                     )
                     .width(Length::Fill)
@@ -2395,7 +2560,7 @@ impl ImageWorkspace {
 
         column![
             search_bar,
-            pills,
+            pills.wrap().vertical_spacing(6),
             scrollable(grid)
                 .height(Length::Fill)
                 .direction(theme::hidden_scroll_dir())
@@ -2459,10 +2624,21 @@ impl ImageWorkspace {
 
         if let Some(err) = &self.error {
             body = body.push(
-                container(text(err.as_str()).size(11.5).color(p.error_fg))
-                    .padding(Padding::from([8, 12]))
-                    .width(Length::Fill)
-                    .style(theme::error_box_style(p)),
+                container(
+                    row![
+                        icons::alert(14.0, p.error_fg),
+                        text(err.as_str()).size(11.5).color(p.error_fg).width(Length::Fill),
+                        button(icons::close(11.0, p.error_fg))
+                            .on_press(ImageMessage::DismissError)
+                            .padding(Padding::from([2, 4]))
+                            .style(theme::ghost_btn_style(p)),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                )
+                .padding(Padding::from([8, 12]))
+                .width(Length::Fill)
+                .style(theme::error_box_style(p)),
             );
         }
 
@@ -2721,20 +2897,10 @@ impl ImageWorkspace {
                 ),
                 _ => (handle.clone(), pw, ph, CanvasMode::Preview),
             };
-            let interactive = matches!(
-                id,
-                ToolId::Crop | ToolId::BlurRedact | ToolId::ColorPicker | ToolId::Compare
-            );
             return container(
                 column![
-                    image_canvas::interactive_canvas(
-                        canvas_handle,
-                        cw,
-                        ch,
-                        mode,
-                        dark,
-                        interactive.then_some(ImageMessage::Canvas),
-                    ),
+                    image_canvas::interactive_canvas(canvas_handle, cw, ch, mode, dark)
+                        .map(ImageMessage::Canvas),
                     row![
                         text(if let Some(pages) = self.pdf_page_count {
                             format!(
@@ -2893,8 +3059,16 @@ impl ImageWorkspace {
                 let cx_px = (self.crop_rect[0] * ow as f32).round() as u32;
                 let cy_px = (self.crop_rect[1] * oh as f32).round() as u32;
                 c = c
-                    .push(text("Drag corners/edges to resize, inside to move, or outside to draw a new box.").size(11.5).color(p.muted))
+                    .push(text("Drag corners/edges to resize, inside to move, outside to redraw, or enter exact pixels below.").size(11.5).color(p.muted))
                     .push(text(format!("Selection: {} × {} px ({}, {})", cw_px, ch_px, cx_px, cy_px)).size(12.0).color(p.text))
+                    .push(row![
+                        column![text("X (px)").size(10.5).color(p.muted), text_input("0", &self.crop_x_str).on_input(|v| ImageMessage::CropInputChanged { field: 'x', value: v }).size(12.0).padding(Padding::from([5, 8])).style(theme::input_style(p))].spacing(3).width(Length::Fill),
+                        column![text("Y (px)").size(10.5).color(p.muted), text_input("0", &self.crop_y_str).on_input(|v| ImageMessage::CropInputChanged { field: 'y', value: v }).size(12.0).padding(Padding::from([5, 8])).style(theme::input_style(p))].spacing(3).width(Length::Fill),
+                    ].spacing(8))
+                    .push(row![
+                        column![text("W (px)").size(10.5).color(p.muted), text_input("1", &self.crop_w_str).on_input(|v| ImageMessage::CropInputChanged { field: 'w', value: v }).size(12.0).padding(Padding::from([5, 8])).style(theme::input_style(p))].spacing(3).width(Length::Fill),
+                        column![text("H (px)").size(10.5).color(p.muted), text_input("1", &self.crop_h_str).on_input(|v| ImageMessage::CropInputChanged { field: 'h', value: v }).size(12.0).padding(Padding::from([5, 8])).style(theme::input_style(p))].spacing(3).width(Length::Fill),
+                    ].spacing(8))
                     .push(pick_list(aspects, Some(self.crop_aspect.clone()), ImageMessage::CropAspectChanged).text_size(12.0).padding(Padding::from([6, 10])).width(Length::Fill).style(theme::pick_style(p)).menu_style(theme::menu_style(p)))
                     .push(checkbox(self.crop_circle).label("Circle crop (transparent PNG)").on_toggle(ImageMessage::CropCircleToggled).style(theme::checkbox_style(p)).text_size(12.0));
                 if !self.crop_circle {
@@ -3060,7 +3234,7 @@ impl ImageWorkspace {
             }
             ToolId::QrCode => {
                 c = c
-                    .push(text_input("https://...", &self.qr_text).on_input(ImageMessage::QrTextChanged).size(12.0).padding(Padding::from([7, 10])).style(theme::input_style(p)))
+                    .push(text_input("https://...", &self.qr_text).on_input(ImageMessage::QrTextChanged).on_submit(ImageMessage::Run).size(12.0).padding(Padding::from([7, 10])).style(theme::input_style(p)))
                     .push(row![
                         column![text("Foreground").size(11.0).color(p.muted), text_input("#111111", &self.qr_fg).on_input(ImageMessage::QrFgChanged).size(12.0).padding(Padding::from([6, 8])).style(theme::input_style(p))].spacing(4).width(Length::Fill),
                         column![text("Background").size(11.0).color(p.muted), text_input("#FFFFFF", &self.qr_bg).on_input(ImageMessage::QrBgChanged).size(12.0).padding(Padding::from([6, 8])).style(theme::input_style(p))].spacing(4).width(Length::Fill),
@@ -3166,7 +3340,7 @@ impl ImageWorkspace {
             }
             ToolId::UrlToImage => {
                 c = c
-                    .push(text_input("https://example.com", &self.url_input).on_input(ImageMessage::UrlInputChanged).size(12.0).padding(Padding::from([7, 10])).style(theme::input_style(p)))
+                    .push(text_input("https://example.com", &self.url_input).on_input(ImageMessage::UrlInputChanged).on_submit(ImageMessage::Run).size(12.0).padding(Padding::from([7, 10])).style(theme::input_style(p)))
                     .push(row![
                         column![text("Width").size(11.0).color(p.muted), text_input("1280", &self.url_w).on_input(ImageMessage::UrlWChanged).size(12.0).padding(Padding::from([6, 8])).style(theme::input_style(p))].spacing(4).width(Length::Fill),
                         column![text("Height").size(11.0).color(p.muted), text_input("800", &self.url_h).on_input(ImageMessage::UrlHChanged).size(12.0).padding(Padding::from([6, 8])).style(theme::input_style(p))].spacing(4).width(Length::Fill),
@@ -3189,7 +3363,10 @@ impl ImageWorkspace {
                 c = c
                     .push(checkbox(self.rembg_solid).label("Solid background color (unchecked = transparent)").on_toggle(ImageMessage::RemoveBgSolidToggled).style(theme::checkbox_style(p)).text_size(12.0));
                 if self.rembg_solid {
-                    c = c.push(text_input("#FFFFFF", &self.rembg_hex).on_input(ImageMessage::RemoveBgHexChanged).size(12.0).padding(Padding::from([6, 8])).style(theme::input_style(p)));
+                    c = c
+                        .push(text_input("#FFFFFF", &self.rembg_hex).on_input(ImageMessage::RemoveBgHexChanged).size(12.0).padding(Padding::from([6, 8])).style(theme::input_style(p)))
+                        .push(text("Output format").size(11.0).color(p.muted))
+                        .push(fmt_picker(vec!["png", "jpg", "webp"], &self.opt_format));
                 }
             }
             ToolId::Upscale => {

@@ -300,7 +300,7 @@ struct BaseImageProgram {
     dark: bool,
 }
 
-impl canvas::Program<crate::image_ui::ImageMessage> for BaseImageProgram {
+impl canvas::Program<CanvasEvent> for BaseImageProgram {
     type State = ();
 
     fn draw(
@@ -372,10 +372,9 @@ struct OverlayProgram {
     img_h: u32,
     mode: CanvasMode,
     dark: bool,
-    on_event: Option<fn(CanvasEvent) -> crate::image_ui::ImageMessage>,
 }
 
-impl canvas::Program<crate::image_ui::ImageMessage> for OverlayProgram {
+impl canvas::Program<CanvasEvent> for OverlayProgram {
     type State = InteractiveState;
 
     fn update(
@@ -384,8 +383,7 @@ impl canvas::Program<crate::image_ui::ImageMessage> for OverlayProgram {
         event: &Event,
         bounds: Rectangle,
         cursor: mouse::Cursor,
-    ) -> Option<canvas::Action<crate::image_ui::ImageMessage>> {
-        let on_event = self.on_event?;
+    ) -> Option<canvas::Action<CanvasEvent>> {
         let fitted = fit_rect(bounds, self.img_w, self.img_h);
 
         match &self.mode {
@@ -395,7 +393,7 @@ impl canvas::Program<crate::image_ui::ImageMessage> for OverlayProgram {
                     let pos = cursor.position_in(bounds)?;
                     if fitted.contains(pos) {
                         let norm = to_norm(pos, fitted);
-                        return Some(canvas::Action::publish(on_event(CanvasEvent::ColorPicked(norm))));
+                        return Some(canvas::Action::publish(CanvasEvent::ColorPicked(norm)));
                     }
                     None
                 }
@@ -407,18 +405,14 @@ impl canvas::Program<crate::image_ui::ImageMessage> for OverlayProgram {
                     if fitted.contains(pos) {
                         state.dragging = true;
                         let n = to_norm(pos, fitted);
-                        return Some(canvas::Action::publish(on_event(
-                            CanvasEvent::CompareSplitChanged(n[0]),
-                        )));
+                        return Some(canvas::Action::publish(CanvasEvent::CompareSplitChanged(n[0])));
                     }
                     None
                 }
                 Event::Mouse(mouse::Event::CursorMoved { .. }) if state.dragging => {
                     let pos = cursor.position_in(bounds)?;
                     let n = to_norm(pos, fitted);
-                    Some(canvas::Action::publish(on_event(
-                        CanvasEvent::CompareSplitChanged(n[0]),
-                    )))
+                    Some(canvas::Action::publish(CanvasEvent::CompareSplitChanged(n[0])))
                 }
                 Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) if state.dragging => {
                     state.dragging = false;
@@ -448,7 +442,7 @@ impl canvas::Program<crate::image_ui::ImageMessage> for OverlayProgram {
                     state.drag_curr = Some(n);
                     if let (Some(h), Some(s)) = (state.crop_handle, state.drag_start) {
                         let next = apply_crop_drag(h, state.orig_rect, s, n, *aspect, self.img_w, self.img_h);
-                        return Some(canvas::Action::publish(on_event(CanvasEvent::CropChanged(next))));
+                        return Some(canvas::Action::publish(CanvasEvent::CropChanged(next)));
                     }
                     Some(canvas::Action::request_redraw())
                 }
@@ -459,7 +453,7 @@ impl canvas::Program<crate::image_ui::ImageMessage> for OverlayProgram {
                         .zip(state.drag_start)
                         .zip(state.drag_curr)
                         .map(|((h, s), c)| {
-                            on_event(CanvasEvent::CropChanged(apply_crop_drag(
+                            CanvasEvent::CropChanged(apply_crop_drag(
                                 h,
                                 state.orig_rect,
                                 s,
@@ -467,7 +461,7 @@ impl canvas::Program<crate::image_ui::ImageMessage> for OverlayProgram {
                                 *aspect,
                                 self.img_w,
                                 self.img_h,
-                            )))
+                            ))
                         });
                     state.crop_handle = None;
                     state.drag_start = None;
@@ -500,7 +494,7 @@ impl canvas::Program<crate::image_ui::ImageMessage> for OverlayProgram {
                     let out = state.drag_start.zip(state.drag_curr).and_then(|(s, c)| {
                         let b = normalize_box(s, c, None, self.img_w, self.img_h);
                         (b[2] >= 0.015 && b[3] >= 0.015)
-                            .then(|| on_event(CanvasEvent::RedactBoxAdded(b)))
+                            .then_some(CanvasEvent::RedactBoxAdded(b))
                     });
                     state.drag_start = None;
                     state.drag_curr = None;
@@ -771,8 +765,7 @@ pub fn interactive_canvas<'a>(
     img_h: u32,
     mode: CanvasMode,
     dark: bool,
-    on_event: Option<fn(CanvasEvent) -> crate::image_ui::ImageMessage>,
-) -> Element<'a, crate::image_ui::ImageMessage> {
+) -> Element<'a, CanvasEvent> {
     let (compare_other, compare_split) = match &mode {
         CanvasMode::Compare { other, split } => (other.clone(), *split),
         _ => (None, 0.5),
@@ -793,7 +786,6 @@ pub fn interactive_canvas<'a>(
         img_h,
         mode,
         dark,
-        on_event,
     })
     .width(Length::Fill)
     .height(Length::Fill);

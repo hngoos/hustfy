@@ -124,6 +124,9 @@ pub enum Message {
 
     SelectRoute(Route),
     ToggleTheme,
+    EscapePressed,
+    DismissDlError,
+    DismissConvError,
 
     // Downloads (2-step: inspect -> confirm)
     DownloadUrlChanged(String),
@@ -309,7 +312,7 @@ impl App {
             .cloned()
             .expect("AppCore must be initialized before iced::daemon");
 
-        let cfg = core.config.lock().unwrap().clone();
+        let cfg = hustfy_lib::state::lock_unpoison(&core.config).clone();
         let persisted_downloads = downloader::list_downloads(&core);
         let start_hidden = INIT_START_HIDDEN.load(Ordering::Acquire);
         let route = Route::from_str(&cfg.last_route);
@@ -405,6 +408,10 @@ impl App {
                 "3" => Some(Message::SelectRoute(Route::Image)),
                 _ => None,
             },
+            keyboard::Event::KeyPressed {
+                key: keyboard::Key::Named(keyboard::key::Named::Escape),
+                ..
+            } => Some(Message::EscapePressed),
             _ => None,
         });
         let core_sub = Subscription::run(core_event_stream).map(Message::Core);
@@ -412,7 +419,7 @@ impl App {
     }
 
     fn save_config(&self) {
-        let mut cfg = self.core.config.lock().unwrap();
+        let mut cfg = hustfy_lib::state::lock_unpoison(&self.core.config);
         cfg.theme = if self.dark { "dark" } else { "light" }.into();
         cfg.last_route = self.route.as_str().into();
         cfg.download_dir = self.download_dir.clone();
@@ -605,6 +612,24 @@ impl App {
             Message::ToggleTheme => {
                 self.dark = !self.dark;
                 self.save_config();
+                Task::none()
+            }
+            Message::EscapePressed => {
+                if self.route == Route::Image && self.image_ws.has_active_tool() {
+                    return self.image_ws.update(ImageMessage::BackToHub).map(Message::Image);
+                }
+                if self.route == Route::Downloads && self.dl_preview.is_some() {
+                    self.dl_preview = None;
+                    self.dl_error = None;
+                }
+                Task::none()
+            }
+            Message::DismissDlError => {
+                self.dl_error = None;
+                Task::none()
+            }
+            Message::DismissConvError => {
+                self.conv_error = None;
                 Task::none()
             }
 
@@ -1298,10 +1323,21 @@ impl App {
 
         if let Some(err) = &self.dl_error {
             content = content.push(
-                container(text(err.as_str()).size(12.0).color(p.error_fg))
-                    .padding(Padding::from([8, 12]))
-                    .width(Length::Fill)
-                    .style(theme::error_box_style(p)),
+                container(
+                    row![
+                        icons::alert(14.0, p.error_fg),
+                        text(err.as_str()).size(12.0).color(p.error_fg).width(Length::Fill),
+                        button(icons::close(11.0, p.error_fg))
+                            .on_press(Message::DismissDlError)
+                            .padding(Padding::from([2, 4]))
+                            .style(theme::ghost_btn_style(p)),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                )
+                .padding(Padding::from([8, 12]))
+                .width(Length::Fill)
+                .style(theme::error_box_style(p)),
             );
         }
 
@@ -1748,10 +1784,21 @@ impl App {
 
         if let Some(err) = &self.conv_error {
             content = content.push(
-                container(text(err.as_str()).size(12.0).color(p.error_fg))
-                    .padding(Padding::from([8, 12]))
-                    .width(Length::Fill)
-                    .style(theme::error_box_style(p)),
+                container(
+                    row![
+                        icons::alert(14.0, p.error_fg),
+                        text(err.as_str()).size(12.0).color(p.error_fg).width(Length::Fill),
+                        button(icons::close(11.0, p.error_fg))
+                            .on_press(Message::DismissConvError)
+                            .padding(Padding::from([2, 4]))
+                            .style(theme::ghost_btn_style(p)),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                )
+                .padding(Padding::from([8, 12]))
+                .width(Length::Fill)
+                .style(theme::error_box_style(p)),
             );
         }
 

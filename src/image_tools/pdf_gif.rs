@@ -135,7 +135,7 @@ unsafe impl Send for PdfiumApi {}
 static PDFIUM_API: Mutex<Option<PdfiumApi>> = Mutex::new(None);
 
 pub fn find_pdfium_dll() -> Option<PathBuf> {
-    if let Some(p) = crate::converter::find_binary("pdfium") {
+    if let Some(p) = crate::state::find_binary("pdfium") {
         return Some(p);
     }
     let data_dir = crate::state::resolve_data_dir();
@@ -329,13 +329,20 @@ pub fn pdf_to_images(
     out_ext: &str,
     zip_output: bool,
 ) -> Result<Vec<PathBuf>, String> {
+    use std::io::Write;
+    use zip::write::SimpleFileOptions;
+    use zip::ZipWriter;
+
     let pdf_bytes = fs::read(input).map_err(|e| format!("Failed to read PDF: {}", e))?;
     let scale = (dpi.clamp(72, 600) as f64) / 72.0;
     let ext = out_ext.trim_start_matches('.').to_ascii_lowercase();
     let stem = source_stem(input);
 
-    let mut rendered: Vec<(String, Vec<u8>)> = Vec::new();
-    with_pdfium(|api| unsafe {
+    fs::create_dir_all(out_dir).map_err(|e| e.to_string())?;
+    let mut outs: Vec<PathBuf> = Vec::new();
+    let mut zip_writer: Option<(PathBuf, ZipWriter<File>)> = None;
+
+    let res = with_pdfium(|api| unsafe {
         let doc = (api.load_mem_doc)(
             pdf_bytes.as_ptr() as *const c_void,
             pdf_bytes.len() as c_int,
@@ -351,6 +358,21 @@ pub fn pdf_to_images(
             (api.close_doc)(doc);
             return Err("No valid PDF pages matched the page range".into());
         }
+
+        if zip_output && pages.len() > 1 {
+            let out_zip = image_output_path(out_dir, &stem, "pages", "zip");
+            let file = match File::create(&out_zip) {
+                Ok(f) => f,
+                Err(e) => {
+                    (api.close_doc)(doc);
+                    return Err(format!("Failed to create ZIP: {}", e));
+                }
+            };
+            zip_writer = Some((out_zip, ZipWriter::new(file)));
+        }
+
+        let zip_opts = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+        let mut rendered_count = 0usize;
 
         for page_idx in pages {
             let page = (api.load_page)(doc, page_idx as c_int);
@@ -386,40 +408,58 @@ pub fn pdf_to_images(
                     }
                 }
                 (api.bitmap_destroy)(bitmap);
-                let img = DynamicImage::ImageRgba8(
-                    RgbaImage::from_raw(px_w as u32, px_h as u32, rgba)
-                        .ok_or_else(|| "Bitmap buffer mismatch".to_string())?,
-                );
+                let Some(rgba_img) = RgbaImage::from_raw(px_w as u32, px_h as u32, rgba) else {
+                    (api.close_page)(page);
+                    (api.close_doc)(doc);
+                    return Err("Bitmap buffer mismatch".to_string());
+                };
+                let img = DynamicImage::ImageRgba8(rgba_img);
                 let encoded = encode_image_bytes(&img, &ext, 95)?;
-                rendered.push((format!("{}_page_{:03}.{}", stem, page_idx + 1, ext), encoded));
+                if let Some((_, zw)) = zip_writer.as_mut() {
+                    let entry_name = format!("{}_page_{:03}.{}", stem, page_idx + 1, ext);
+                    if let Err(e) = zw
+                        .start_file(entry_name, zip_opts)
+                        .map_err(|e| e.to_string())
+                        .and_then(|_| zw.write_all(&encoded).map_err(|e| e.to_string()))
+                    {
+                        (api.close_page)(page);
+                        (api.close_doc)(doc);
+                        return Err(e.to_string());
+                    }
+                } else {
+                    let page_stem = format!("{}_page_{:03}", stem, page_idx + 1);
+                    let path = image_output_path(out_dir, &page_stem, "", &ext);
+                    if let Err(e) = fs::write(&path, encoded) {
+                        (api.close_page)(page);
+                        (api.close_doc)(doc);
+                        return Err(e.to_string());
+                    }
+                    outs.push(path);
+                }
+                rendered_count += 1;
             }
             (api.close_page)(page);
         }
         (api.close_doc)(doc);
-        Ok(())
-    })?;
-
-    if rendered.is_empty() {
-        return Err("PDFium rendered no pages".into());
-    }
-    fs::create_dir_all(out_dir).map_err(|e| e.to_string())?;
-    if zip_output && rendered.len() > 1 {
-        let out_zip = image_output_path(out_dir, &stem, "pages", "zip");
-        create_zip_from_entries(&out_zip, rendered)?;
-        Ok(vec![out_zip])
-    } else {
-        let mut outs = Vec::with_capacity(rendered.len());
-        for (name, bytes) in rendered {
-            let p_stem = Path::new(&name)
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("page");
-            let path = image_output_path(out_dir, p_stem, "", &ext);
-            fs::write(&path, bytes).map_err(|e| e.to_string())?;
-            outs.push(path);
+        if rendered_count == 0 {
+            return Err("PDFium rendered no pages".into());
         }
-        Ok(outs)
+        Ok(())
+    });
+
+    if let Err(e) = res {
+        if let Some((zip_path, zw)) = zip_writer.take() {
+            drop(zw);
+            let _ = fs::remove_file(zip_path);
+        }
+        return Err(e);
     }
+
+    if let Some((zip_path, zw)) = zip_writer {
+        zw.finish().map_err(|e| e.to_string())?;
+        return Ok(vec![zip_path]);
+    }
+    Ok(outs)
 }
 
 pub fn extract_images_from_pdf(input: &Path, out_dir: &Path) -> Result<PathBuf, String> {
@@ -564,7 +604,7 @@ pub fn make_gif(
     fs::create_dir_all(out_dir).map_err(|e| e.to_string())?;
 
     if inputs.len() == 1 && is_video_ext(&inputs[0]) {
-        let ffmpeg = crate::converter::find_binary("ffmpeg")
+        let ffmpeg = crate::state::find_binary("ffmpeg")
             .ok_or_else(|| "FFmpeg is required to turn video into GIF".to_string())?;
         let vf = format!(
             "fps={},scale={}:-1:flags=lanczos,split[s0][s1];[s0]palettegen[p];[s1][p]paletteuse",
@@ -576,11 +616,12 @@ pub fn make_gif(
         cmd.args(["-y", "-i"])
             .arg(&inputs[0])
             .args(["-vf", &vf])
-            .arg(&out_path)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::piped());
-        let out = cmd.output().map_err(|e| e.to_string())?;
+            .arg(&out_path);
+        let out = crate::state::run_command_with_timeout(
+            &mut cmd,
+            std::time::Duration::from_secs(180),
+            "FFmpeg GIF",
+        )?;
         if !out.status.success() || !out_path.is_file() {
             return Err("FFmpeg failed to convert video into GIF".into());
         }
@@ -624,24 +665,42 @@ pub fn extract_gif_frames(
     out_dir: &Path,
     frame_ext: &str,
 ) -> Result<PathBuf, String> {
+    use std::io::Write;
+    use zip::write::SimpleFileOptions;
+    use zip::ZipWriter;
+
     let file = File::open(input).map_err(|e| format!("Failed to open GIF: {}", e))?;
     let decoder = GifDecoder::new(BufReader::new(file))
         .map_err(|e| format!("Invalid GIF file: {}", e))?;
-    let frames = decoder
-        .into_frames()
-        .collect_frames()
-        .map_err(|e| format!("Failed to decode GIF frames: {}", e))?;
-    if frames.is_empty() {
-        return Err("GIF contains no frames".into());
-    }
     let ext = frame_ext.trim_start_matches('.').to_ascii_lowercase();
-    let mut entries = Vec::with_capacity(frames.len());
-    for (i, frame) in frames.into_iter().enumerate() {
-        let img = DynamicImage::ImageRgba8(frame.into_buffer());
-        let bytes = encode_image_bytes(&img, &ext, 95)?;
-        entries.push((format!("frame_{:04}.{}", i + 1, ext), bytes));
-    }
     let out_zip = image_output_path(out_dir, &source_stem(input), "frames", "zip");
-    create_zip_from_entries(&out_zip, entries)?;
+    fs::create_dir_all(out_dir).map_err(|e| e.to_string())?;
+    let zip_file = File::create(&out_zip).map_err(|e| format!("Failed to create ZIP: {}", e))?;
+    let mut zip = ZipWriter::new(zip_file);
+    let opts = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+
+    let mut count = 0usize;
+    let stream_res = (|| -> Result<(), String> {
+        for frame_res in decoder.into_frames() {
+            let frame = frame_res.map_err(|e| format!("Failed to decode GIF frame: {}", e))?;
+            let img = DynamicImage::ImageRgba8(frame.into_buffer());
+            let bytes = encode_image_bytes(&img, &ext, 95)?;
+            count += 1;
+            zip.start_file(format!("frame_{:04}.{}", count, ext), opts)
+                .map_err(|e| e.to_string())?;
+            zip.write_all(&bytes).map_err(|e| e.to_string())?;
+        }
+        if count == 0 {
+            return Err("GIF contains no frames".into());
+        }
+        Ok(())
+    })();
+
+    if let Err(e) = stream_res {
+        drop(zip);
+        let _ = fs::remove_file(&out_zip);
+        return Err(e);
+    }
+    zip.finish().map_err(|e| e.to_string())?;
     Ok(out_zip)
 }

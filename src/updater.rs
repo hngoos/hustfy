@@ -3,7 +3,7 @@ use crate::state::AppCore;
 use futures_util::StreamExt;
 use serde::Deserialize;
 use std::fs::{self, File};
-use std::io::{self, Read};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -23,6 +23,7 @@ pub struct UpdateInfo {
     pub asset_size: u64,
     pub release_notes: String,
     pub html_url: String,
+    pub sha256: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -42,6 +43,8 @@ struct GhAsset {
     browser_download_url: String,
     #[serde(default)]
     size: u64,
+    #[serde(default)]
+    digest: Option<String>,
 }
 
 pub fn parse_semver(raw: &str) -> Option<(u64, u64, u64)> {
@@ -195,6 +198,11 @@ pub async fn check_for_update_from_url_with_mode(
         asset_size: asset.size,
         release_notes: release.body,
         html_url: release.html_url,
+        sha256: asset
+            .digest
+            .as_deref()
+            .filter(|d| d.trim().to_ascii_lowercase().starts_with("sha256:"))
+            .map(|d| d.trim().to_string()),
     }))
 }
 
@@ -214,11 +222,17 @@ pub async fn check_for_update(client: reqwest::Client) -> Result<Option<UpdateIn
 }
 
 fn extract_zip_safely(zip_path: &Path, dst_dir: &Path) -> Result<PathBuf, String> {
+    const MAX_ENTRIES: usize = 2_000;
+    const MAX_UNCOMPRESSED: u64 = 512 * 1024 * 1024;
     let file = File::open(zip_path).map_err(|e| format!("Failed to open update archive: {}", e))?;
     let mut archive = zip::ZipArchive::new(file)
         .map_err(|e| format!("Invalid portable update archive: {}", e))?;
+    if archive.len() > MAX_ENTRIES {
+        return Err("Portable archive contains too many entries".into());
+    }
     fs::create_dir_all(dst_dir).map_err(|e| format!("Failed to create extract dir: {}", e))?;
 
+    let mut remaining = MAX_UNCOMPRESSED;
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i).map_err(|e| e.to_string())?;
         let Some(rel) = entry.enclosed_name().map(|p| p.to_path_buf()) else {
@@ -232,7 +246,7 @@ fn extract_zip_safely(zip_path: &Path, dst_dir: &Path) -> Result<PathBuf, String
                 fs::create_dir_all(parent).map_err(|e| e.to_string())?;
             }
             let mut out = File::create(&out_path).map_err(|e| e.to_string())?;
-            io::copy(&mut entry, &mut out).map_err(|e| e.to_string())?;
+            crate::state::copy_bounded(&mut entry, &mut out, &mut remaining, "512 MB")?;
         }
     }
 
@@ -327,6 +341,20 @@ pub async fn download_and_launch_update(
         });
     }
     drop(check_f);
+
+    if let Some(ref digest) = info.sha256 {
+        let tmp_check = tmp_path.clone();
+        let digest_c = digest.clone();
+        let verify_res = tokio::task::spawn_blocking(move || {
+            crate::state::verify_sha256_file(&tmp_check, &digest_c)
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+        if let Err(e) = verify_res {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("Update integrity check failed: {}", e));
+        }
+    }
 
     if final_path.exists() {
         let _ = fs::remove_file(&final_path);
@@ -457,10 +485,7 @@ pub async fn check_and_update_ytdlp(core: Arc<AppCore>) -> Result<Option<String>
     if !ytdlp_path.is_file() {
         return Ok(None);
     }
-    let ytdlp_busy = core
-        .downloads
-        .lock()
-        .unwrap()
+    let ytdlp_busy = crate::state::lock_unpoison(&core.downloads)
         .iter()
         .any(|d| d.status == "active" && d.engine.starts_with("yt-dlp"));
     if ytdlp_busy {
@@ -571,6 +596,22 @@ pub async fn check_and_update_ytdlp(core: Arc<AppCore>) -> Result<Option<String>
         return Err("Downloaded yt-dlp.exe failed validation".into());
     }
 
+    if let Some(ref digest) = asset.digest {
+        if digest.trim().to_ascii_lowercase().starts_with("sha256:") {
+            let new_c = new_path.clone();
+            let digest_c = digest.clone();
+            let verify_res = tokio::task::spawn_blocking(move || {
+                crate::state::verify_sha256_file(&new_c, &digest_c)
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+            if let Err(e) = verify_res {
+                let _ = fs::remove_file(&new_path);
+                return Err(format!("yt-dlp integrity check failed: {}", e));
+            }
+        }
+    }
+
     let _ = fs::remove_file(&bak_path);
     fs::rename(&ytdlp_path, &bak_path)
         .map_err(|e| format!("Failed to replace yt-dlp.exe: {}", e))?;
@@ -589,12 +630,25 @@ pub fn cleanup_stale_temp_dir(temp_root: &Path, now: std::time::SystemTime) {
     };
     let stale_age = Duration::from_secs(12 * 3600);
     for entry in entries.flatten() {
+        let p = entry.path();
+        // Never recurse into symlinks or junctions inside %TEMP%.
+        if fs::symlink_metadata(&p)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(true)
+        {
+            continue;
+        }
         let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
         let remove = if name.starts_with("hustfy-update-") {
             true
-        } else if name.starts_with("hustfy-arch-") || name.starts_with("hustfy-lo-") {
-            entry
-                .metadata()
+        } else if name.starts_with("hustfy-arch-")
+            || name.starts_with("hustfy-lo-")
+            || name.starts_with("hustfy-ocr-")
+            || name.starts_with("hustfy-up-")
+            || name.starts_with("hustfy-shot-")
+            || name.starts_with("hustfy-qr-")
+        {
+            fs::symlink_metadata(&p)
                 .ok()
                 .and_then(|m| m.modified().ok())
                 .and_then(|mtime| now.duration_since(mtime).ok())
@@ -604,7 +658,6 @@ pub fn cleanup_stale_temp_dir(temp_root: &Path, now: std::time::SystemTime) {
             false
         };
         if remove {
-            let p = entry.path();
             if p.is_dir() {
                 let _ = fs::remove_dir_all(&p);
             } else {
@@ -673,11 +726,13 @@ mod tests {
                 name: "Hustfy-Setup.exe".into(),
                 browser_download_url: "https://github.com/hngoos/hustfy/releases/download/v1.0.3/Hustfy-Setup.exe".into(),
                 size: 100,
+                digest: None,
             },
             GhAsset {
                 name: "Hustfy-Portable.zip".into(),
                 browser_download_url: "https://github.com/hngoos/hustfy/releases/download/v1.0.3/Hustfy-Portable.zip".into(),
                 size: 100,
+                digest: None,
             },
         ];
         assert_eq!(select_release_asset(&both, true).unwrap().name, "Hustfy-Portable.zip");
@@ -716,7 +771,7 @@ mod tests {
             "html_url": "https://github.com/hngoos/hustfy/releases/tag/v1.2.0",
             "assets": [
                 {"name": "checksums.txt", "browser_download_url": "https://github.com/hngoos/hustfy/releases/download/v1.2.0/checksums.txt", "size": 100},
-                {"name": "Hustfy-Setup.exe", "browser_download_url": "https://github.com/hngoos/hustfy/releases/download/v1.2.0/Hustfy-Setup.exe", "size": 61000000}
+                {"name": "Hustfy-Setup.exe", "browser_download_url": "https://github.com/hngoos/hustfy/releases/download/v1.2.0/Hustfy-Setup.exe", "size": 61000000, "digest": "sha256:2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"}
             ]
         }"#.to_string();
         let url_newer = spawn_mock_api("200 OK", newer_body).await;
@@ -727,6 +782,10 @@ mod tests {
         assert_eq!(info.tag_name, "v1.2.0");
         assert_eq!(info.latest_version, "1.2.0");
         assert_eq!(info.asset_name, "Hustfy-Setup.exe");
+        assert_eq!(
+            info.sha256.as_deref(),
+            Some("sha256:2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824")
+        );
 
         let same_body = r#"{"tag_name": "v1.0.0", "assets": []}"#.to_string();
         let url_same = spawn_mock_api("200 OK", same_body).await;
@@ -746,14 +805,21 @@ mod tests {
     fn cleans_stale_update_temp_dirs_without_touching_unrelated_files() {
         let dir = tempfile::tempdir().unwrap();
         let upd = dir.path().join("hustfy-update-v1.0.3");
+        let ocr = dir.path().join("hustfy-ocr-abc.png");
+        let shot = dir.path().join("hustfy-shot-prof-1");
         let keep = dir.path().join("other-app-temp");
         fs::create_dir_all(&upd).unwrap();
         fs::write(upd.join("Hustfy-Setup.exe"), b"MZ").unwrap();
+        fs::write(&ocr, b"png").unwrap();
+        fs::create_dir_all(&shot).unwrap();
         fs::create_dir_all(&keep).unwrap();
         fs::write(keep.join("keep.txt"), b"ok").unwrap();
 
-        cleanup_stale_temp_dir(dir.path(), std::time::SystemTime::now());
+        let future = std::time::SystemTime::now() + Duration::from_secs(13 * 3600);
+        cleanup_stale_temp_dir(dir.path(), future);
         assert!(!upd.exists());
+        assert!(!ocr.exists());
+        assert!(!shot.exists());
         assert!(keep.join("keep.txt").is_file());
     }
 }
