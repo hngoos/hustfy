@@ -11,7 +11,7 @@ use ort::value::TensorRef;
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
 use uuid::Uuid;
@@ -272,25 +272,37 @@ pub async fn install_ai_rembg(core: Arc<AppCore>) -> Result<String, String> {
         }
         let zip_c = zip_tmp.clone();
         let dll_c = dll_dst.clone();
+        let ai_dir_c = ai_dir.clone();
         let extract_res = tokio::task::spawn_blocking(move || -> Result<(), String> {
             let f = File::open(&zip_c).map_err(|e| e.to_string())?;
             let mut archive = ZipArchive::new(f).map_err(|e| e.to_string())?;
-            let mut idx_found = None;
+            let mut idx_main = None;
+            let mut idx_shared = None;
             for i in 0..archive.len() {
                 let entry = archive.by_index(i).map_err(|e| e.to_string())?;
                 let norm = entry.name().replace('\\', "/").to_ascii_lowercase();
                 if norm.ends_with("/lib/onnxruntime.dll") {
-                    idx_found = Some(i);
-                    break;
+                    idx_main = Some(i);
+                } else if norm.ends_with("/lib/onnxruntime_providers_shared.dll") {
+                    idx_shared = Some(i);
                 }
             }
-            let Some(i) = idx_found else {
+            let Some(i) = idx_main else {
                 return Err("onnxruntime.dll not found inside archive".into());
             };
-            let mut entry = archive.by_index(i).map_err(|e| e.to_string())?;
-            let mut out = File::create(&dll_c).map_err(|e| e.to_string())?;
-            io::copy(&mut entry, &mut out).map_err(|e| e.to_string())?;
-            out.flush().map_err(|e| e.to_string())?;
+            {
+                let mut entry = archive.by_index(i).map_err(|e| e.to_string())?;
+                let mut out = File::create(&dll_c).map_err(|e| e.to_string())?;
+                io::copy(&mut entry, &mut out).map_err(|e| e.to_string())?;
+                out.flush().map_err(|e| e.to_string())?;
+            }
+            if let Some(si) = idx_shared {
+                let mut sentry = archive.by_index(si).map_err(|e| e.to_string())?;
+                let mut sout = File::create(ai_dir_c.join("onnxruntime_providers_shared.dll"))
+                    .map_err(|e| e.to_string())?;
+                io::copy(&mut sentry, &mut sout).map_err(|e| e.to_string())?;
+                sout.flush().map_err(|e| e.to_string())?;
+            }
             Ok(())
         })
         .await
@@ -382,11 +394,14 @@ pub async fn install_ai_upscale(core: Arc<AppCore>) -> Result<String, String> {
     Ok("Real-ESRGAN installed in tools\\ai\\realesrgan".into())
 }
 
-static REMBG_SESSION: OnceLock<Result<(ort::environment::Environment, Mutex<Session>), String>> =
-    OnceLock::new();
+static REMBG_SESSION: Mutex<Option<(ort::environment::Environment, Session)>> = Mutex::new(None);
 
-fn get_rembg_session(app_data_dir: &Path) -> Result<&'static Mutex<Session>, String> {
-    let res = REMBG_SESSION.get_or_init(|| {
+fn with_rembg_session<R>(
+    app_data_dir: &Path,
+    f: impl FnOnce(&mut Session) -> Result<R, String>,
+) -> Result<R, String> {
+    let mut guard = REMBG_SESSION.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.is_none() {
         let (dll, model) = rembg_paths(app_data_dir);
         if !dll.is_file() || !model.is_file() {
             return Err("Background remover model is not installed yet".into());
@@ -399,9 +414,10 @@ fn get_rembg_session(app_data_dir: &Path) -> Result<&'static Mutex<Session>, Str
             .map_err(|e| format!("ONNX session builder error: {}", e))?
             .commit_from_file(&model)
             .map_err(|e| format!("Failed to load silueta.onnx: {}", e))?;
-        Ok((env, Mutex::new(session)))
-    });
-    res.as_ref().map(|(_, s)| s).map_err(|e| e.clone())
+        *guard = Some((env, session));
+    }
+    let (_, session) = guard.as_mut().unwrap();
+    f(session)
 }
 
 pub fn remove_background_ai(
@@ -432,37 +448,36 @@ pub fn remove_background_ai(
         }
     }
 
-    let session_mutex = get_rembg_session(app_data_dir)?;
-    let mut session = session_mutex.lock().unwrap_or_else(|e| e.into_inner());
-    let input_tensor = TensorRef::from_array_view(([1usize, 3, model_in, model_in], tensor.as_slice()))
-        .map_err(|e| format!("Tensor error: {}", e))?;
-    let input_name = session.inputs()[0].name().to_string();
-    let outputs = session
-        .run(ort::inputs![input_name => input_tensor])
-        .map_err(|e| format!("ONNX inference error: {}", e))?;
-    let (_, mask_slice) = outputs[0]
-        .try_extract_tensor::<f32>()
-        .map_err(|e| format!("Output tensor error: {}", e))?;
-    if mask_slice.len() < plane {
-        return Err("Unexpected mask output size".into());
-    }
+    let mask_img = with_rembg_session(app_data_dir, |session| {
+        let input_tensor = TensorRef::from_array_view(([1usize, 3, model_in, model_in], tensor.as_slice()))
+            .map_err(|e| format!("Tensor error: {}", e))?;
+        let input_name = session.inputs()[0].name().to_string();
+        let outputs = session
+            .run(ort::inputs![input_name => input_tensor])
+            .map_err(|e| format!("ONNX inference error: {}", e))?;
+        let (_, mask_slice) = outputs[0]
+            .try_extract_tensor::<f32>()
+            .map_err(|e| format!("Output tensor error: {}", e))?;
+        if mask_slice.len() < plane {
+            return Err("Unexpected mask output size".into());
+        }
 
-    let mut min_v = f32::INFINITY;
-    let mut max_v = f32::NEG_INFINITY;
-    for &v in &mask_slice[..plane] {
-        min_v = min_v.min(v);
-        max_v = max_v.max(v);
-    }
-    let span = (max_v - min_v).max(1e-6);
-    let mut mask_img = image::GrayImage::new(model_in as u32, model_in as u32);
-    for (i, &v) in mask_slice[..plane].iter().enumerate() {
-        let norm = ((v - min_v) / span).clamp(0.0, 1.0);
-        let x = (i % model_in) as u32;
-        let y = (i / model_in) as u32;
-        mask_img.put_pixel(x, y, image::Luma([(norm * 255.0).round() as u8]));
-    }
-    drop(outputs);
-    drop(session);
+        let mut min_v = f32::INFINITY;
+        let mut max_v = f32::NEG_INFINITY;
+        for &v in &mask_slice[..plane] {
+            min_v = min_v.min(v);
+            max_v = max_v.max(v);
+        }
+        let span = (max_v - min_v).max(1e-6);
+        let mut mask_img = image::GrayImage::new(model_in as u32, model_in as u32);
+        for (i, &v) in mask_slice[..plane].iter().enumerate() {
+            let norm = ((v - min_v) / span).clamp(0.0, 1.0);
+            let x = (i % model_in) as u32;
+            let y = (i / model_in) as u32;
+            mask_img.put_pixel(x, y, image::Luma([(norm * 255.0).round() as u8]));
+        }
+        Ok(mask_img)
+    })?;
 
     let full_mask = image::imageops::resize(&mask_img, ow, oh, FilterType::Lanczos3);
     let mut out_rgba: RgbaImage = img.to_rgba8();

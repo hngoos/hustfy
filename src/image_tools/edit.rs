@@ -502,21 +502,29 @@ fn format_date_from_exif_or_mtime(path: &Path, style: DateStampStyle) -> String 
     }
 }
 
-pub fn add_date_stamp(
-    input: &Path,
-    out_dir: &Path,
+pub fn apply_date_stamp_img(
+    img: &DynamicImage,
+    input_path: Option<&Path>,
     custom_text: Option<&str>,
     style: DateStampStyle,
     pos: WatermarkPos,
-    out_ext: &str,
-) -> Result<PathBuf, String> {
-    let img = load_image_oriented(input)?;
+) -> DynamicImage {
     let mut canvas = img.to_rgba8();
     let (iw, ih) = canvas.dimensions();
     let stamp = custom_text
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| format_date_from_exif_or_mtime(input, style));
+        .unwrap_or_else(|| {
+            input_path
+                .map(|p| format_date_from_exif_or_mtime(p, style))
+                .unwrap_or_else(|| {
+                    if style == DateStampStyle::Film90s {
+                        "'26 12 28".into()
+                    } else {
+                        "2026-12-28".into()
+                    }
+                })
+        });
     let px_size = (iw.min(ih) as f32 * 0.045).clamp(16.0, 72.0);
     let margin = ((iw.min(ih) as f32) * 0.04).round().max(14.0) as i32;
     let (tw, th) = measure_text(&stamp, px_size);
@@ -524,7 +532,6 @@ pub fn add_date_stamp(
 
     match style {
         DateStampStyle::Film90s => {
-            // Subtle warm amber glow like classic 35mm film cameras.
             draw_text_rgba(&mut canvas, &stamp, x + 1, y + 1, px_size, [255, 80, 10, 110], false, None);
             draw_text_rgba(&mut canvas, &stamp, x - 1, y - 1, px_size, [255, 80, 10, 90], false, None);
             draw_text_rgba(&mut canvas, &stamp, x, y, px_size, [255, 162, 58, 245], false, None);
@@ -542,9 +549,21 @@ pub fn add_date_stamp(
             );
         }
     }
+    DynamicImage::ImageRgba8(canvas)
+}
 
+pub fn add_date_stamp(
+    input: &Path,
+    out_dir: &Path,
+    custom_text: Option<&str>,
+    style: DateStampStyle,
+    pos: WatermarkPos,
+    out_ext: &str,
+) -> Result<PathBuf, String> {
+    let img = load_image_oriented(input)?;
+    let out = apply_date_stamp_img(&img, Some(input), custom_text, style, pos);
     let out_path = image_output_path(out_dir, &source_stem(input), "dated", out_ext);
-    save_image_format(&DynamicImage::ImageRgba8(canvas), &out_path, out_ext, 95)?;
+    save_image_format(&out, &out_path, out_ext, 95)?;
     Ok(out_path)
 }
 

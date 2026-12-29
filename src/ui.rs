@@ -491,6 +491,7 @@ impl App {
                     self.main_window = None;
                 }
                 self.drag_hover = false;
+                self.image_ws.release_memory();
                 self.save_config();
                 let close_task = window::close(id);
                 tray::trim_working_set();
@@ -561,11 +562,14 @@ impl App {
                     progress,
                     stage,
                 } => {
-                    self.image_ws
-                        .on_tool_install_progress(name.clone(), progress, stage.clone());
-                    self.installing_tool = Some(name);
-                    self.tool_install_progress = progress;
-                    self.tool_install_stage = stage;
+                    if matches!(name.as_str(), "Remove Background" | "Upscale AI") {
+                        self.image_ws
+                            .on_tool_install_progress(name, progress, stage);
+                    } else {
+                        self.installing_tool = Some(name);
+                        self.tool_install_progress = progress;
+                        self.tool_install_stage = stage;
+                    }
                     Task::none()
                 }
                 CoreEvent::TrayShowWindow => {

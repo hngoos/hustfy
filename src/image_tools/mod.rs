@@ -862,12 +862,69 @@ mod tests {
         assert_eq!(fza.len(), 2);
 
         if pdf_gif::find_pdfium_dll().is_some() {
+            let (pages, bmp) = pdf_gif::pdf_preview_page1(&pdf).unwrap();
+            assert_eq!(pages, 2);
+            assert!(bmp.width > 50 && bmp.height > 50 && !bmp.rgba.is_empty());
+
             let rendered = pdf_gif::pdf_to_images(&pdf, &out, "1-2", 100, "png", false).unwrap();
             assert_eq!(rendered.len(), 2);
             for rp in rendered {
                 let im = image::open(&rp).unwrap();
                 assert!(im.width() > 50 && im.height() > 50);
             }
+        }
+    }
+
+    #[test]
+    fn rotate_flip_handles_svg_original_and_qr_preview_and_url_capture() {
+        let dir = tempdir().unwrap();
+        let out = dir.path().join("out");
+
+        let svg_in = dir.path().join("shape.svg");
+        fs::write(
+            &svg_in,
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="80" height="40"><rect width="80" height="40" fill="#111111"/></svg>"##,
+        )
+        .unwrap();
+        let rot = geometry::rotate_flip_image(&svg_in, &out, 90, false, false, Some("original")).unwrap();
+        assert_eq!(rot.extension().and_then(|s| s.to_str()), Some("png"));
+        let ri = image::open(&rot).unwrap();
+        assert!(ri.height() > ri.width(), "90° rotation should swap orientation");
+
+        let qr_bmp = utilities::render_qr_preview("hustfy-v113", "#111111", "#FFFFFF").unwrap();
+        assert!(qr_bmp.width >= 300 && !qr_bmp.rgba.is_empty());
+
+        if utilities::find_chromium_browser().is_some() {
+            use std::io::Write;
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            std::thread::spawn(move || {
+                for stream in listener.incoming().flatten().take(8) {
+                    let mut stream = stream;
+                    let mut buf = [0u8; 2048];
+                    let n = std::io::Read::read(&mut stream, &mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    if req.starts_with("GET /favicon.ico") {
+                        let _ = stream.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n");
+                    } else {
+                        let html = "<!doctype html><html><body style='margin:0;min-height:1200px;background:#111;color:#fff'><h1>Hustfy</h1></body></html>";
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            html.len(),
+                            html
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                    }
+                }
+            });
+            let url = format!("http://{}/", addr);
+            let shot = utilities::capture_url_to_image(&url, &out, 640, 480, true, "png").unwrap();
+            let si = image::open(&shot).unwrap();
+            assert_eq!(si.width(), 640, "expected viewport width 640");
+            assert!(si.height() >= 1000, "expected full-page height >= 1000, got {}", si.height());
+
+            let pdf = utilities::capture_url_to_image(&url, &out, 640, 480, false, "pdf").unwrap();
+            assert!(fs::read(&pdf).unwrap().starts_with(b"%PDF-"));
         }
     }
 

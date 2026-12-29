@@ -13,8 +13,11 @@ use image::{DynamicImage, Rgba, RgbaImage};
 use qrcode::render::svg;
 use qrcode::QrCode;
 use std::fs;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+use serde_json::json;
 use url::Url;
 use uuid::Uuid;
 
@@ -128,6 +131,27 @@ pub fn raster_to_svg(
     fs::create_dir_all(out_dir).map_err(|e| e.to_string())?;
     fs::write(&out_path, svg_str).map_err(|e| e.to_string())?;
     Ok(out_path)
+}
+
+pub fn render_qr_preview(content: &str, fg_hex: &str, bg_hex: &str) -> Result<PreviewBitmap, String> {
+    let data = content.trim();
+    if data.is_empty() {
+        return Err("Enter text or a URL for the QR code".into());
+    }
+    let code = QrCode::new(data.as_bytes()).map_err(|e| format!("QR encoding failed: {}", e))?;
+    let fg = parse_hex_color(fg_hex, [17, 17, 17]);
+    let bg = parse_hex_color(bg_hex, [255, 255, 255]);
+    let fg_str = format!("#{:02x}{:02x}{:02x}", fg[0], fg[1], fg[2]);
+    let bg_str = format!("#{:02x}{:02x}{:02x}", bg[0], bg[1], bg[2]);
+    let svg_markup = code
+        .render::<svg::Color<'_>>()
+        .min_dimensions(384, 384)
+        .dark_color(svg::Color(&fg_str))
+        .light_color(svg::Color(&bg_str))
+        .quiet_zone(true)
+        .build();
+    let raster = rasterize_svg_to_image(svg_markup.as_bytes(), 384)?;
+    Ok(make_preview(&raster, 512))
 }
 
 pub fn generate_qr_code(
@@ -504,6 +528,303 @@ pub fn find_chromium_browser() -> Option<PathBuf> {
     candidates.into_iter().find(|p| p.is_file())
 }
 
+struct BrowserGuard {
+    child: std::process::Child,
+    profile: PathBuf,
+}
+
+impl Drop for BrowserGuard {
+    fn drop(&mut self) {
+        let wait_until = Instant::now() + Duration::from_millis(2500);
+        let mut exited = false;
+        while Instant::now() < wait_until {
+            match self.child.try_wait() {
+                Ok(Some(_)) => {
+                    exited = true;
+                    break;
+                }
+                Ok(None) => std::thread::sleep(Duration::from_millis(100)),
+                Err(_) => break,
+            }
+        }
+        if !exited {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+        for _ in 0..4 {
+            if fs::remove_dir_all(&self.profile).is_ok() || !self.profile.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(150));
+        }
+    }
+}
+
+fn discover_cdp_page_path(
+    port: u16,
+    child: &mut std::process::Child,
+    deadline: Instant,
+) -> Result<String, String> {
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    while Instant::now() < deadline {
+        if let Ok(Some(st)) = child.try_wait() {
+            return Err(format!("Headless browser exited early ({})", st));
+        }
+        if let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_secs(1)) {
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
+            let req = format!(
+                "GET /json/list HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+                port
+            );
+            if stream.write_all(req.as_bytes()).is_ok() {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let mut header_end: Option<usize> = None;
+                let mut content_len: Option<usize> = None;
+                loop {
+                    match stream.read(&mut chunk) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            buf.extend_from_slice(&chunk[..n]);
+                            if header_end.is_none() {
+                                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                    let hdr_txt = String::from_utf8_lossy(&buf[..pos]);
+                                    for line in hdr_txt.lines() {
+                                        if let Some((k, v)) = line.split_once(':') {
+                                            if k.trim().eq_ignore_ascii_case("content-length") {
+                                                content_len = v.trim().parse::<usize>().ok();
+                                            }
+                                        }
+                                    }
+                                    header_end = Some(pos + 4);
+                                }
+                            }
+                            if let (Some(h_end), Some(cl)) = (header_end, content_len) {
+                                if buf.len() >= h_end + cl {
+                                    break;
+                                }
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                if let Some(h_end) = header_end {
+                    let body = if let Some(cl) = content_len {
+                        let end = (h_end + cl).min(buf.len());
+                        &buf[h_end..end]
+                    } else {
+                        &buf[h_end..]
+                    };
+                    if let Ok(serde_json::Value::Array(items)) = serde_json::from_slice(body) {
+                        for item in items {
+                            if item.get("type").and_then(|v| v.as_str()) != Some("page") {
+                                continue;
+                            }
+                            if let Some(ws_url) =
+                                item.get("webSocketDebuggerUrl").and_then(|v| v.as_str())
+                            {
+                                if let Some(idx) = ws_url.find("/devtools/") {
+                                    return Ok(ws_url[idx..].to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    Err("Timed out waiting for headless browser DevTools port".into())
+}
+
+struct CdpClient {
+    stream: TcpStream,
+    next_id: u64,
+}
+
+impl CdpClient {
+    fn connect(port: u16, path: &str) -> Result<Self, String> {
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2))
+            .map_err(|e| format!("Failed to connect to CDP socket: {}", e))?;
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+        let req = format!(
+            "GET {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+            path, port
+        );
+        stream
+            .write_all(req.as_bytes())
+            .map_err(|e| format!("CDP handshake write failed: {}", e))?;
+
+        let mut hdr = Vec::with_capacity(512);
+        let mut b = [0u8; 1];
+        loop {
+            stream
+                .read_exact(&mut b)
+                .map_err(|e| format!("CDP handshake read failed: {}", e))?;
+            hdr.push(b[0]);
+            if hdr.len() >= 4 && &hdr[hdr.len() - 4..] == b"\r\n\r\n" {
+                break;
+            }
+            if hdr.len() > 16 * 1024 {
+                return Err("CDP handshake header too large".into());
+            }
+        }
+        let status_line = String::from_utf8_lossy(&hdr)
+            .lines()
+            .next()
+            .unwrap_or("")
+            .to_string();
+        if !status_line.contains("101") {
+            return Err(format!("CDP WebSocket upgrade failed: {}", status_line));
+        }
+        Ok(Self { stream, next_id: 0 })
+    }
+
+    fn send_frame(&mut self, opcode: u8, payload: &[u8]) -> Result<(), String> {
+        let mut frame = Vec::with_capacity(14 + payload.len());
+        frame.push(0x80 | opcode);
+        let len = payload.len();
+        if len <= 125 {
+            frame.push(0x80 | len as u8);
+        } else if len <= u16::MAX as usize {
+            frame.push(0x80 | 126);
+            frame.extend_from_slice(&(len as u16).to_be_bytes());
+        } else {
+            frame.push(0x80 | 127);
+            frame.extend_from_slice(&(len as u64).to_be_bytes());
+        }
+        let mask = [0x37u8, 0xFA, 0x21, 0x3D];
+        frame.extend_from_slice(&mask);
+        for (i, byte) in payload.iter().enumerate() {
+            frame.push(byte ^ mask[i & 3]);
+        }
+        self.stream
+            .write_all(&frame)
+            .map_err(|e| format!("CDP frame send failed: {}", e))?;
+        self.stream
+            .flush()
+            .map_err(|e| format!("CDP frame flush failed: {}", e))
+    }
+
+    fn recv_text(&mut self, deadline: Instant) -> Result<String, String> {
+        let mut accum = Vec::new();
+        loop {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return Err("Headless browser capture timed out".into());
+            }
+            let _ = self.stream.set_read_timeout(Some(rem));
+
+            let mut hdr = [0u8; 2];
+            self.stream
+                .read_exact(&mut hdr)
+                .map_err(|e| format!("CDP frame read failed: {}", e))?;
+            let fin = (hdr[0] & 0x80) != 0;
+            let opcode = hdr[0] & 0x0F;
+            let masked = (hdr[1] & 0x80) != 0;
+            let len7 = (hdr[1] & 0x7F) as u64;
+
+            let payload_len = match len7 {
+                0..=125 => len7,
+                126 => {
+                    let mut ext = [0u8; 2];
+                    self.stream
+                        .read_exact(&mut ext)
+                        .map_err(|e| format!("CDP len16 read failed: {}", e))?;
+                    u16::from_be_bytes(ext) as u64
+                }
+                _ => {
+                    let mut ext = [0u8; 8];
+                    self.stream
+                        .read_exact(&mut ext)
+                        .map_err(|e| format!("CDP len64 read failed: {}", e))?;
+                    u64::from_be_bytes(ext)
+                }
+            };
+            if payload_len > 64 * 1024 * 1024 {
+                return Err("CDP frame exceeds 64 MB limit".into());
+            }
+            let mask_key = if masked {
+                let mut m = [0u8; 4];
+                self.stream
+                    .read_exact(&mut m)
+                    .map_err(|e| format!("CDP mask read failed: {}", e))?;
+                Some(m)
+            } else {
+                None
+            };
+            let mut payload = vec![0u8; payload_len as usize];
+            if !payload.is_empty() {
+                self.stream
+                    .read_exact(&mut payload)
+                    .map_err(|e| format!("CDP payload read failed: {}", e))?;
+            }
+            if let Some(m) = mask_key {
+                for (i, byte) in payload.iter_mut().enumerate() {
+                    *byte ^= m[i & 3];
+                }
+            }
+
+            match opcode {
+                0x8 => return Err("CDP WebSocket closed by browser".into()),
+                0x9 => {
+                    self.send_frame(0xA, &payload)?;
+                }
+                0xA => {}
+                0x1 | 0x0 => {
+                    accum.extend_from_slice(&payload);
+                    if fin {
+                        return String::from_utf8(accum)
+                            .map_err(|e| format!("CDP text decode failed: {}", e));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn call(
+        &mut self,
+        method: &str,
+        params: serde_json::Value,
+        deadline: Instant,
+    ) -> Result<serde_json::Value, String> {
+        self.next_id += 1;
+        let id = self.next_id;
+        let req = json!({ "id": id, "method": method, "params": params }).to_string();
+        self.send_frame(0x1, req.as_bytes())?;
+        loop {
+            let txt = self.recv_text(deadline)?;
+            let Ok(msg) = serde_json::from_str::<serde_json::Value>(&txt) else {
+                continue;
+            };
+            if msg.get("id").and_then(|v| v.as_u64()) != Some(id) {
+                continue;
+            }
+            if let Some(err) = msg.get("error") {
+                return Err(format!("CDP {} error: {}", method, err));
+            }
+            return Ok(msg.get("result").cloned().unwrap_or(serde_json::Value::Null));
+        }
+    }
+
+    fn wait_for_load(&mut self, deadline: Instant) {
+        while Instant::now() < deadline {
+            let Ok(txt) = self.recv_text(deadline) else {
+                break;
+            };
+            if let Ok(msg) = serde_json::from_str::<serde_json::Value>(&txt) {
+                if msg.get("method").and_then(|v| v.as_str()) == Some("Page.loadEventFired") {
+                    break;
+                }
+            }
+        }
+    }
+}
+
 pub fn capture_url_to_image(
     raw_url: &str,
     out_dir: &Path,
@@ -526,11 +847,7 @@ pub fn capture_url_to_image(
         .ok_or_else(|| "No Chromium browser (Edge, Chrome, or Brave) found on this PC".to_string())?;
 
     let w = width.clamp(320, 3840);
-    let h = if full_page {
-        height.clamp(240, 4096).max(2400)
-    } else {
-        height.clamp(240, 2160)
-    };
+    let h = height.clamp(240, 2160);
     let ext = out_ext.trim_start_matches('.').to_ascii_lowercase();
     let host_stem: String = parsed
         .host_str()
@@ -539,80 +856,143 @@ pub fn capture_url_to_image(
         .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '.' { c } else { '_' })
         .collect();
     let tmp_profile = std::env::temp_dir().join(format!("hustfy-shot-prof-{}", Uuid::new_v4()));
-    let tmp_png = std::env::temp_dir().join(format!("hustfy-shot-{}.png", Uuid::new_v4()));
     let _ = fs::create_dir_all(&tmp_profile);
 
     let out_path = image_output_path(out_dir, &host_stem, "capture", &ext);
     fs::create_dir_all(out_dir).map_err(|e| e.to_string())?;
+
+    let port = {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .map_err(|e| format!("Failed to reserve local CDP port: {}", e))?;
+        listener
+            .local_addr()
+            .map_err(|e| format!("Failed to read CDP port: {}", e))?
+            .port()
+    };
 
     let mut cmd = std::process::Command::new(&browser);
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
     cmd.args([
         "--headless=new",
-        "--disable-gpu",
         "--no-first-run",
         "--no-default-browser-check",
+        "--disable-extensions",
+        "--disable-background-networking",
+        "--disable-sync",
         "--hide-scrollbars",
+        "--mute-audio",
     ])
+    .arg(format!("--remote-debugging-port={}", port))
     .arg(format!("--user-data-dir={}", tmp_profile.display()))
-    .arg(format!("--window-size={},{}", w, h));
-    if ext == "pdf" {
-        cmd.arg(format!("--print-to-pdf={}", out_path.display()));
-    } else {
-        cmd.arg(format!("--screenshot={}", tmp_png.display()));
-    }
-    cmd.arg(parsed.as_str())
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
+    .arg(format!("--window-size={},{}", w, h))
+    .arg("about:blank")
+    .stdin(std::process::Stdio::null())
+    .stdout(std::process::Stdio::null())
+    .stderr(std::process::Stdio::null());
 
-    let mut child = cmd
+    let child = cmd
         .spawn()
         .map_err(|e| format!("Failed to start headless browser: {}", e))?;
-    let deadline = Instant::now() + Duration::from_secs(35);
-    let ok = loop {
-        match child.try_wait() {
-            Ok(Some(st)) => break st.success(),
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break false;
+    let mut guard = BrowserGuard {
+        child,
+        profile: tmp_profile,
+    };
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let discover_deadline = (Instant::now() + Duration::from_secs(10)).min(deadline);
+    let ws_path = discover_cdp_page_path(port, &mut guard.child, discover_deadline)?;
+    let mut cdp = CdpClient::connect(port, &ws_path)?;
+
+    cdp.call("Page.enable", json!({}), deadline)?;
+    cdp.call(
+        "Emulation.setDeviceMetricsOverride",
+        json!({
+            "width": w,
+            "height": h,
+            "deviceScaleFactor": 1,
+            "mobile": false
+        }),
+        deadline,
+    )?;
+    let nav = cdp.call("Page.navigate", json!({ "url": parsed.as_str() }), deadline)?;
+    if let Some(err_text) = nav.get("errorText").and_then(|v| v.as_str()) {
+        if !err_text.is_empty() {
+            let _ = cdp.call(
+                "Browser.close",
+                json!({}),
+                Instant::now() + Duration::from_secs(2),
+            );
+            return Err(format!("Page load failed: {}", err_text));
+        }
+    }
+
+    let load_deadline = (Instant::now() + Duration::from_secs(15)).min(deadline);
+    cdp.wait_for_load(load_deadline);
+    std::thread::sleep(Duration::from_millis(350));
+
+    let capture_res: Result<(), String> = if ext == "pdf" {
+        let res = cdp.call(
+            "Page.printToPDF",
+            json!({ "printBackground": true, "preferCSSPageSize": true }),
+            deadline,
+        )?;
+        let data_b64 = res
+            .get("data")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| "Browser did not return PDF data".to_string())?;
+        let pdf_bytes = B64_STD
+            .decode(data_b64.as_bytes())
+            .map_err(|e| format!("Failed to decode PDF bytes: {}", e))?;
+        fs::write(&out_path, &pdf_bytes).map_err(|e| e.to_string())
+    } else {
+        let shot_params = if full_page {
+            let metrics = cdp.call("Page.getLayoutMetrics", json!({}), deadline)?;
+            let height_val = metrics
+                .pointer("/cssContentSize/height")
+                .or_else(|| metrics.pointer("/contentSize/height"))
+                .and_then(|v| v.as_f64())
+                .unwrap_or(h as f64);
+            let full_h = (height_val.ceil() as u32).clamp(h, 16384);
+            json!({
+                "format": "png",
+                "captureBeyondViewport": true,
+                "clip": {
+                    "x": 0,
+                    "y": 0,
+                    "width": w,
+                    "height": full_h,
+                    "scale": 1
                 }
-                std::thread::sleep(Duration::from_millis(150));
-            }
-            Err(_) => break false,
+            })
+        } else {
+            json!({ "format": "png" })
+        };
+        let res = cdp.call("Page.captureScreenshot", shot_params, deadline)?;
+        let data_b64 = res
+            .get("data")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| "Browser did not return screenshot data".to_string())?;
+        let png_bytes = B64_STD
+            .decode(data_b64.as_bytes())
+            .map_err(|e| format!("Failed to decode screenshot bytes: {}", e))?;
+        if ext == "png" {
+            fs::write(&out_path, &png_bytes).map_err(|e| e.to_string())
+        } else {
+            let img = image::load_from_memory(&png_bytes)
+                .map_err(|e| format!("Failed to decode screenshot image: {}", e))?;
+            save_image_format(&img, &out_path, &ext, 95)
         }
     };
 
-    let _ = fs::remove_dir_all(&tmp_profile);
-    if !ok {
-        let _ = fs::remove_file(&tmp_png);
-        return Err("Headless browser capture failed or timed out".into());
-    }
+    let _ = cdp.call(
+        "Browser.close",
+        json!({}),
+        Instant::now() + Duration::from_secs(2),
+    );
+    drop(cdp);
+    drop(guard);
 
-    if ext == "pdf" {
-        let _ = fs::remove_file(&tmp_png);
-        if out_path.is_file() {
-            return Ok(out_path);
-        }
-        return Err("Browser did not write a PDF output".into());
-    }
-    if !tmp_png.is_file() {
-        return Err("Browser did not capture a screenshot".into());
-    }
-    if ext == "png" {
-        let move_res = fs::rename(&tmp_png, &out_path).or_else(|_| {
-            fs::copy(&tmp_png, &out_path).map(|_| {
-                let _ = fs::remove_file(&tmp_png);
-            })
-        });
-        move_res.map_err(|e| e.to_string())?;
-    } else {
-        let img = load_image_oriented(&tmp_png)?;
-        save_image_format(&img, &out_path, &ext, 95)?;
-        let _ = fs::remove_file(&tmp_png);
-    }
+    capture_res?;
     Ok(out_path)
 }

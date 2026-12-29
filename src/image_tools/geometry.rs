@@ -224,10 +224,14 @@ pub fn rotate_flip_image(
         .and_then(|s| s.to_str())
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_else(|| "png".into());
-    let final_ext = out_ext
-        .filter(|e| !e.is_empty() && *e != "original")
-        .map(|s| s.to_ascii_lowercase())
-        .unwrap_or(src_ext);
+    let final_ext = match out_ext {
+        Some(e) if !e.is_empty() && e != "original" => e.to_ascii_lowercase(),
+        _ => match src_ext.as_str() {
+            "jpg" | "jpeg" => "jpg".into(),
+            "png" | "webp" | "gif" | "bmp" | "tiff" => src_ext.clone(),
+            _ => "png".into(),
+        },
+    };
     let out_path = image_output_path(out_dir, &source_stem(input), "rotated", &final_ext);
     save_image_format(&img, &out_path, &final_ext, 95)?;
     Ok(out_path)

@@ -1,6 +1,6 @@
 use super::{
     create_zip_from_entries, encode_image_bytes, flatten_to_rgb, image_output_path,
-    load_image_oriented, source_stem, CREATE_NO_WINDOW,
+    load_image_oriented, make_preview, source_stem, PreviewBitmap, CREATE_NO_WINDOW,
 };
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -19,7 +19,7 @@ use std::ffi::{c_char, c_int, c_void};
 use std::fs::{self, File};
 use std::io::{BufReader, Cursor};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PdfPageMode {
@@ -132,7 +132,7 @@ struct PdfiumApi {
 
 unsafe impl Send for PdfiumApi {}
 
-static PDFIUM_API: OnceLock<Result<Mutex<PdfiumApi>, String>> = OnceLock::new();
+static PDFIUM_API: Mutex<Option<PdfiumApi>> = Mutex::new(None);
 
 pub fn find_pdfium_dll() -> Option<PathBuf> {
     if let Some(p) = crate::converter::find_binary("pdfium") {
@@ -158,74 +158,137 @@ pub fn find_pdfium_dll() -> Option<PathBuf> {
     dev_cache.is_file().then_some(dev_cache)
 }
 
-fn load_pdfium() -> Result<&'static Mutex<PdfiumApi>, String> {
-    let res = PDFIUM_API.get_or_init(|| unsafe {
+fn with_pdfium<R>(f: impl FnOnce(&PdfiumApi) -> Result<R, String>) -> Result<R, String> {
+    let mut guard = PDFIUM_API.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.is_none() {
         let dll = find_pdfium_dll()
             .ok_or_else(|| "pdfium.dll not found in Hustfy tools\\pdfium folder".to_string())?;
-        let lib = Library::new(&dll)
-            .map_err(|e| format!("Failed to load pdfium.dll ({}): {}", dll.display(), e))?;
-        let init: unsafe extern "C" fn() = *lib
-            .get::<unsafe extern "C" fn()>(b"FPDF_InitLibrary\0")
-            .map_err(|e| format!("Missing FPDF_InitLibrary: {}", e))?;
-        let load_mem_doc = *lib
-            .get(b"FPDF_LoadMemDocument\0")
-            .map_err(|e| format!("Missing FPDF_LoadMemDocument: {}", e))?;
-        let close_doc = *lib
-            .get(b"FPDF_CloseDocument\0")
-            .map_err(|e| format!("Missing FPDF_CloseDocument: {}", e))?;
-        let get_page_count = *lib
-            .get(b"FPDF_GetPageCount\0")
-            .map_err(|e| format!("Missing FPDF_GetPageCount: {}", e))?;
-        let load_page = *lib
-            .get(b"FPDF_LoadPage\0")
-            .map_err(|e| format!("Missing FPDF_LoadPage: {}", e))?;
-        let close_page = *lib
-            .get(b"FPDF_ClosePage\0")
-            .map_err(|e| format!("Missing FPDF_ClosePage: {}", e))?;
-        let get_page_width = *lib
-            .get(b"FPDF_GetPageWidth\0")
-            .map_err(|e| format!("Missing FPDF_GetPageWidth: {}", e))?;
-        let get_page_height = *lib
-            .get(b"FPDF_GetPageHeight\0")
-            .map_err(|e| format!("Missing FPDF_GetPageHeight: {}", e))?;
-        let bitmap_create = *lib
-            .get(b"FPDFBitmap_Create\0")
-            .map_err(|e| format!("Missing FPDFBitmap_Create: {}", e))?;
-        let bitmap_fill_rect = *lib
-            .get(b"FPDFBitmap_FillRect\0")
-            .map_err(|e| format!("Missing FPDFBitmap_FillRect: {}", e))?;
-        let render_page_bitmap = *lib
-            .get(b"FPDF_RenderPageBitmap\0")
-            .map_err(|e| format!("Missing FPDF_RenderPageBitmap: {}", e))?;
-        let bitmap_get_buffer = *lib
-            .get(b"FPDFBitmap_GetBuffer\0")
-            .map_err(|e| format!("Missing FPDFBitmap_GetBuffer: {}", e))?;
-        let bitmap_get_stride = *lib
-            .get(b"FPDFBitmap_GetStride\0")
-            .map_err(|e| format!("Missing FPDFBitmap_GetStride: {}", e))?;
-        let bitmap_destroy = *lib
-            .get(b"FPDFBitmap_Destroy\0")
-            .map_err(|e| format!("Missing FPDFBitmap_Destroy: {}", e))?;
+        let api = unsafe {
+            let lib = Library::new(&dll)
+                .map_err(|e| format!("Failed to load pdfium.dll ({}): {}", dll.display(), e))?;
+            let init: unsafe extern "C" fn() = *lib
+                .get::<unsafe extern "C" fn()>(b"FPDF_InitLibrary\0")
+                .map_err(|e| format!("Missing FPDF_InitLibrary: {}", e))?;
+            let load_mem_doc = *lib
+                .get(b"FPDF_LoadMemDocument\0")
+                .map_err(|e| format!("Missing FPDF_LoadMemDocument: {}", e))?;
+            let close_doc = *lib
+                .get(b"FPDF_CloseDocument\0")
+                .map_err(|e| format!("Missing FPDF_CloseDocument: {}", e))?;
+            let get_page_count = *lib
+                .get(b"FPDF_GetPageCount\0")
+                .map_err(|e| format!("Missing FPDF_GetPageCount: {}", e))?;
+            let load_page = *lib
+                .get(b"FPDF_LoadPage\0")
+                .map_err(|e| format!("Missing FPDF_LoadPage: {}", e))?;
+            let close_page = *lib
+                .get(b"FPDF_ClosePage\0")
+                .map_err(|e| format!("Missing FPDF_ClosePage: {}", e))?;
+            let get_page_width = *lib
+                .get(b"FPDF_GetPageWidth\0")
+                .map_err(|e| format!("Missing FPDF_GetPageWidth: {}", e))?;
+            let get_page_height = *lib
+                .get(b"FPDF_GetPageHeight\0")
+                .map_err(|e| format!("Missing FPDF_GetPageHeight: {}", e))?;
+            let bitmap_create = *lib
+                .get(b"FPDFBitmap_Create\0")
+                .map_err(|e| format!("Missing FPDFBitmap_Create: {}", e))?;
+            let bitmap_fill_rect = *lib
+                .get(b"FPDFBitmap_FillRect\0")
+                .map_err(|e| format!("Missing FPDFBitmap_FillRect: {}", e))?;
+            let render_page_bitmap = *lib
+                .get(b"FPDF_RenderPageBitmap\0")
+                .map_err(|e| format!("Missing FPDF_RenderPageBitmap: {}", e))?;
+            let bitmap_get_buffer = *lib
+                .get(b"FPDFBitmap_GetBuffer\0")
+                .map_err(|e| format!("Missing FPDFBitmap_GetBuffer: {}", e))?;
+            let bitmap_get_stride = *lib
+                .get(b"FPDFBitmap_GetStride\0")
+                .map_err(|e| format!("Missing FPDFBitmap_GetStride: {}", e))?;
+            let bitmap_destroy = *lib
+                .get(b"FPDFBitmap_Destroy\0")
+                .map_err(|e| format!("Missing FPDFBitmap_Destroy: {}", e))?;
+            init();
+            PdfiumApi {
+                _lib: lib,
+                load_mem_doc,
+                close_doc,
+                get_page_count,
+                load_page,
+                close_page,
+                get_page_width,
+                get_page_height,
+                bitmap_create,
+                bitmap_fill_rect,
+                render_page_bitmap,
+                bitmap_get_buffer,
+                bitmap_get_stride,
+                bitmap_destroy,
+            }
+        };
+        *guard = Some(api);
+    }
+    f(guard.as_ref().unwrap())
+}
 
-        init();
-        Ok(Mutex::new(PdfiumApi {
-            _lib: lib,
-            load_mem_doc,
-            close_doc,
-            get_page_count,
-            load_page,
-            close_page,
-            get_page_width,
-            get_page_height,
-            bitmap_create,
-            bitmap_fill_rect,
-            render_page_bitmap,
-            bitmap_get_buffer,
-            bitmap_get_stride,
-            bitmap_destroy,
-        }))
-    });
-    res.as_ref().map_err(|e| e.clone())
+pub fn pdf_preview_page1(input: &Path) -> Result<(usize, PreviewBitmap), String> {
+    let pdf_bytes = fs::read(input).map_err(|e| format!("Failed to read PDF: {}", e))?;
+    with_pdfium(|api| unsafe {
+        let doc = (api.load_mem_doc)(
+            pdf_bytes.as_ptr() as *const c_void,
+            pdf_bytes.len() as c_int,
+            std::ptr::null(),
+        );
+        if doc.is_null() {
+            return Err("Failed to open PDF (file may be corrupted or password-protected)".into());
+        }
+        let total = (api.get_page_count)(doc).max(0) as usize;
+        if total == 0 {
+            (api.close_doc)(doc);
+            return Err("PDF contains no pages".into());
+        }
+        let page = (api.load_page)(doc, 0);
+        if page.is_null() {
+            (api.close_doc)(doc);
+            return Err("Failed to load first PDF page".into());
+        }
+        let pw = (api.get_page_width)(page).max(1.0);
+        let ph = (api.get_page_height)(page).max(1.0);
+        let scale = (760.0 / pw.max(ph)).clamp(0.25, 3.0);
+        let px_w = (pw * scale).round().clamp(1.0, 1200.0) as c_int;
+        let px_h = (ph * scale).round().clamp(1.0, 1200.0) as c_int;
+
+        let bitmap = (api.bitmap_create)(px_w, px_h, 0);
+        let rendered_res = if !bitmap.is_null() {
+            (api.bitmap_fill_rect)(bitmap, 0, 0, px_w, px_h, 0xFFFF_FFFF);
+            (api.render_page_bitmap)(bitmap, page, 0, 0, px_w, px_h, 0, 0x01 | 0x800);
+            let buf = (api.bitmap_get_buffer)(bitmap) as *const u8;
+            let stride = (api.bitmap_get_stride)(bitmap) as usize;
+            let w = px_w as usize;
+            let h = px_h as usize;
+            let mut rgba = vec![255u8; w * h * 4];
+            for y in 0..h {
+                let row = std::slice::from_raw_parts(buf.add(y * stride), w * 4);
+                let dst_row = &mut rgba[y * w * 4..(y + 1) * w * 4];
+                for x in 0..w {
+                    let si = x * 4;
+                    dst_row[si] = row[si + 2];
+                    dst_row[si + 1] = row[si + 1];
+                    dst_row[si + 2] = row[si];
+                    dst_row[si + 3] = 255;
+                }
+            }
+            (api.bitmap_destroy)(bitmap);
+            RgbaImage::from_raw(px_w as u32, px_h as u32, rgba)
+                .map(|im| make_preview(&DynamicImage::ImageRgba8(im), 760))
+                .ok_or_else(|| "Bitmap buffer mismatch".to_string())
+        } else {
+            Err("Failed to allocate PDF preview bitmap".into())
+        };
+        (api.close_page)(page);
+        (api.close_doc)(doc);
+        Ok((total, rendered_res?))
+    })
 }
 
 pub fn parse_page_spec(spec: &str, total_pages: usize) -> Vec<usize> {
@@ -267,14 +330,12 @@ pub fn pdf_to_images(
     zip_output: bool,
 ) -> Result<Vec<PathBuf>, String> {
     let pdf_bytes = fs::read(input).map_err(|e| format!("Failed to read PDF: {}", e))?;
-    let api_mutex = load_pdfium()?;
-    let api = api_mutex.lock().unwrap_or_else(|e| e.into_inner());
     let scale = (dpi.clamp(72, 600) as f64) / 72.0;
     let ext = out_ext.trim_start_matches('.').to_ascii_lowercase();
     let stem = source_stem(input);
 
     let mut rendered: Vec<(String, Vec<u8>)> = Vec::new();
-    unsafe {
+    with_pdfium(|api| unsafe {
         let doc = (api.load_mem_doc)(
             pdf_bytes.as_ptr() as *const c_void,
             pdf_bytes.len() as c_int,
@@ -335,7 +396,8 @@ pub fn pdf_to_images(
             (api.close_page)(page);
         }
         (api.close_doc)(doc);
-    }
+        Ok(())
+    })?;
 
     if rendered.is_empty() {
         return Err("PDFium rendered no pages".into());
