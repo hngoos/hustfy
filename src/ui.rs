@@ -146,6 +146,7 @@ pub enum Message {
     InspectDownloadUrl,
     LinkInspected(Result<LinkPreview, String>),
     PreviewFormatChanged(String),
+    PreviewOutputChanged(String),
     DownloadThreadsChanged(String),
     TogglePlaylist,
     ClearPreview,
@@ -219,6 +220,7 @@ pub struct App {
     dl_inspecting: bool,
     dl_preview: Option<LinkPreview>,
     dl_preview_format: String,
+    dl_preview_output: String,
     dl_threads: u8,
     dl_playlist: bool,
     dl_filter: DownloadFilter,
@@ -379,6 +381,7 @@ impl App {
             dl_inspecting: false,
             dl_preview: None,
             dl_preview_format: String::new(),
+            dl_preview_output: String::new(),
             dl_threads: cfg.dl_threads,
             dl_playlist: false,
             dl_filter: DownloadFilter::All,
@@ -801,6 +804,7 @@ impl App {
                 }
                 if self.route == Route::Downloads && self.dl_preview.is_some() {
                     self.dl_preview = None;
+                    self.dl_preview_output.clear();
                     self.dl_playlist = false;
                     self.dl_error = None;
                 }
@@ -855,16 +859,21 @@ impl App {
                     Ok(preview) => {
                         self.dl_error = None;
                         self.dl_playlist = downloader::is_pure_playlist_url(&preview.url);
-                        self.dl_preview_format = match &preview.kind {
-                            LinkKind::DirectFile { .. } => "Direct HTTP".into(),
-                            LinkKind::Media { formats, .. } => {
-                                formats.first().cloned().unwrap_or_else(|| "Video · Best MP4".into())
-                            }
-                        };
+                        let primary_opts = downloader::primary_options_for_preview(&preview.kind);
+                        self.dl_preview_format = primary_opts
+                            .into_iter()
+                            .next()
+                            .unwrap_or_else(|| "Direct HTTP".into());
+                        let out_opts = downloader::output_options_for_preview(
+                            &preview.kind,
+                            &self.dl_preview_format,
+                        );
+                        self.dl_preview_output = out_opts.into_iter().next().unwrap_or_default();
                         self.dl_preview = Some(preview);
                     }
                     Err(e) => {
                         self.dl_preview = None;
+                        self.dl_preview_output.clear();
                         self.dl_error = Some(e);
                     }
                 }
@@ -872,6 +881,21 @@ impl App {
             }
             Message::PreviewFormatChanged(fmt) => {
                 self.dl_preview_format = fmt;
+                if let Some(ref preview) = self.dl_preview {
+                    let opts = downloader::output_options_for_preview(
+                        &preview.kind,
+                        &self.dl_preview_format,
+                    );
+                    if !opts.contains(&self.dl_preview_output) {
+                        self.dl_preview_output = opts.into_iter().next().unwrap_or_default();
+                    }
+                } else {
+                    self.dl_preview_output.clear();
+                }
+                Task::none()
+            }
+            Message::PreviewOutputChanged(out) => {
+                self.dl_preview_output = out;
                 Task::none()
             }
             Message::DownloadThreadsChanged(label) => {
@@ -885,6 +909,7 @@ impl App {
             }
             Message::ClearPreview => {
                 self.dl_preview = None;
+                self.dl_preview_output.clear();
                 self.dl_playlist = false;
                 Task::none()
             }
@@ -893,7 +918,11 @@ impl App {
                     return Task::none();
                 };
                 self.dl_error = None;
-                let fmt = self.dl_preview_format.clone();
+                let fmt = downloader::compose_preview_format(
+                    &preview.kind,
+                    &self.dl_preview_format,
+                    &self.dl_preview_output,
+                );
                 let playlist = self.dl_playlist;
                 let threads = self.dl_threads;
                 let core = Arc::clone(&self.core);
@@ -906,6 +935,7 @@ impl App {
                 Ok(item) => {
                     self.dl_url.clear();
                     self.dl_preview = None;
+                    self.dl_preview_output.clear();
                     self.dl_playlist = false;
                     self.dl_error = None;
                     let already_finished = self
@@ -1776,132 +1806,148 @@ impl App {
     ) -> Element<'a, Message> {
         let threads: Vec<String> = THREAD_OPTIONS.iter().map(|s| s.to_string()).collect();
 
-        let body = match &preview.kind {
+        let primary_opts = downloader::primary_options_for_preview(&preview.kind);
+        let output_opts =
+            downloader::output_options_for_preview(&preview.kind, &self.dl_preview_format);
+
+        let (title, meta, show_threads, show_playlist) = match &preview.kind {
             LinkKind::DirectFile {
                 filename,
                 total_bytes,
+                is_image,
                 ..
             } => {
+                let kind_label = if *is_image { "Image" } else { "Direct file" };
                 let meta = if *total_bytes > 0 {
-                    format!("{} · Direct file", format_bytes(*total_bytes))
+                    format!("{} · {}", format_bytes(*total_bytes), kind_label)
                 } else {
-                    "Direct file".into()
+                    kind_label.into()
                 };
-                row![
-                    column![
-                        text(filename.as_str()).size(13.5).color(p.text),
-                        text(meta).size(11.5).color(p.muted),
-                    ]
-                    .spacing(3)
-                    .width(Length::Fill),
-                    pick_list(
-                        threads,
-                        Some(threads_to_label(self.dl_threads)),
-                        Message::DownloadThreadsChanged
-                    )
-                    .text_size(12.0)
-                    .padding(Padding::from([7, 10]))
-                    .width(86)
-                    .style(theme::pick_style(p))
-                    .menu_style(theme::menu_style(p)),
-                    button(text("Download").size(12.5))
-                        .on_press(Message::ConfirmDownload)
-                        .padding(Padding::from([8, 16]))
-                        .style(theme::primary_btn_style(p)),
-                    button(icons::close(12.0, p.muted))
-                        .on_press(Message::ClearPreview)
-                        .padding(Padding::from([7, 8]))
-                        .style(theme::ghost_btn_style(p)),
-                ]
-                .spacing(10)
-                .align_y(Alignment::Center)
+                (filename.as_str(), meta, true, false)
             }
             LinkKind::Media {
                 title,
                 site,
                 duration_secs,
-                formats,
                 has_playlist,
+                ..
             } => {
                 let meta = match duration_secs {
                     Some(d) if *d > 0 => format!("{} · {}", site, format_duration(*d)),
                     _ => site.clone(),
                 };
-                let mut action_row = row![
-                    pick_list(
-                        formats.clone(),
-                        Some(self.dl_preview_format.clone()),
-                        Message::PreviewFormatChanged
-                    )
-                    .text_size(12.0)
-                    .padding(Padding::from([7, 10]))
-                    .width(152)
-                    .style(theme::pick_style(p))
-                    .menu_style(theme::menu_style(p)),
-                    pick_list(
-                        threads,
-                        Some(threads_to_label(self.dl_threads)),
-                        Message::DownloadThreadsChanged
-                    )
-                    .text_size(12.0)
-                    .padding(Padding::from([7, 10]))
-                    .width(86)
-                    .style(theme::pick_style(p))
-                    .menu_style(theme::menu_style(p)),
-                ]
-                .spacing(8)
-                .align_y(Alignment::Center);
-
-                if *has_playlist {
-                    action_row = action_row.push(
-                        button(text("Playlist").size(12.0))
-                            .on_press(Message::TogglePlaylist)
-                            .padding(Padding::from([7, 11]))
-                            .style(theme::filter_btn_style(p, self.dl_playlist)),
-                    );
-                }
-
-                action_row = action_row
-                    .push(
-                        button(text("Download").size(12.5))
-                            .on_press(Message::ConfirmDownload)
-                            .padding(Padding::from([8, 16]))
-                            .style(theme::primary_btn_style(p)),
-                    )
-                    .push(
-                        button(icons::close(12.0, p.muted))
-                            .on_press(Message::ClearPreview)
-                            .padding(Padding::from([7, 8]))
-                            .style(theme::ghost_btn_style(p)),
-                    );
-
-                let title_col = column![
-                    text(title.as_str())
-                        .size(13.5)
-                        .color(p.text)
-                        .wrapping(text::Wrapping::WordOrGlyph),
-                    text(meta).size(11.5).color(p.muted),
-                ]
-                .spacing(3)
-                .width(Length::Fill);
-
-                let inner: Element<'a, Message> = if self.viewport_width < 980.0 {
-                    column![title_col, action_row]
-                        .spacing(8)
-                        .width(Length::Fill)
-                        .into()
-                } else {
-                    row![title_col, action_row]
-                        .spacing(8)
-                        .align_y(Alignment::Center)
-                        .into()
-                };
-                return container(inner)
-                    .padding(Padding::from([12, 14]))
-                    .width(Length::Fill)
-                    .style(theme::card_style(p))
-                    .into();
+                (title.as_str(), meta, true, *has_playlist)
             }
+            LinkKind::ImageGallery {
+                title,
+                site,
+                images,
+            } => {
+                let n = images.len();
+                let meta = format!(
+                    "{} · {} image{}",
+                    site,
+                    n,
+                    if n == 1 { "" } else { "s" }
+                );
+                (title.as_str(), meta, false, false)
+            }
+            LinkKind::Ugoira {
+                title,
+                site,
+                frames,
+                ..
+            } => {
+                let meta = format!("{} · Animation ({} frames)", site, frames.len());
+                (title.as_str(), meta, false, false)
+            }
+        };
+
+        let mut action_row = row![].spacing(8).align_y(Alignment::Center);
+        if !primary_opts.is_empty() {
+            action_row = action_row.push(
+                pick_list(
+                    primary_opts,
+                    Some(self.dl_preview_format.clone()),
+                    Message::PreviewFormatChanged,
+                )
+                .text_size(12.0)
+                .padding(Padding::from([7, 10]))
+                .width(142)
+                .style(theme::pick_style(p))
+                .menu_style(theme::menu_style(p)),
+            );
+        }
+        if !output_opts.is_empty() {
+            action_row = action_row.push(
+                pick_list(
+                    output_opts,
+                    Some(self.dl_preview_output.clone()),
+                    Message::PreviewOutputChanged,
+                )
+                .text_size(12.0)
+                .padding(Padding::from([7, 10]))
+                .width(126)
+                .style(theme::pick_style(p))
+                .menu_style(theme::menu_style(p)),
+            );
+        }
+        if show_threads {
+            action_row = action_row.push(
+                pick_list(
+                    threads,
+                    Some(threads_to_label(self.dl_threads)),
+                    Message::DownloadThreadsChanged,
+                )
+                .text_size(12.0)
+                .padding(Padding::from([7, 10]))
+                .width(86)
+                .style(theme::pick_style(p))
+                .menu_style(theme::menu_style(p)),
+            );
+        }
+        if show_playlist {
+            action_row = action_row.push(
+                button(text("Playlist").size(12.0))
+                    .on_press(Message::TogglePlaylist)
+                    .padding(Padding::from([7, 11]))
+                    .style(theme::filter_btn_style(p, self.dl_playlist)),
+            );
+        }
+        action_row = action_row
+            .push(
+                button(text("Download").size(12.5))
+                    .on_press(Message::ConfirmDownload)
+                    .padding(Padding::from([8, 16]))
+                    .style(theme::primary_btn_style(p)),
+            )
+            .push(
+                button(icons::close(12.0, p.muted))
+                    .on_press(Message::ClearPreview)
+                    .padding(Padding::from([7, 8]))
+                    .style(theme::ghost_btn_style(p)),
+            );
+
+        let title_col = column![
+            text(title)
+                .size(13.5)
+                .color(p.text)
+                .wrapping(text::Wrapping::WordOrGlyph),
+            text(meta).size(11.5).color(p.muted),
+        ]
+        .spacing(3)
+        .width(Length::Fill);
+
+        let body: Element<'a, Message> = if self.viewport_width < 1040.0 {
+            column![title_col, action_row]
+                .spacing(8)
+                .width(Length::Fill)
+                .into()
+        } else {
+            row![title_col, action_row]
+                .spacing(8)
+                .align_y(Alignment::Center)
+                .into()
         };
 
         container(body)

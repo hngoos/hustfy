@@ -976,6 +976,7 @@ pub fn cleanup_stale_temp_dir(temp_root: &Path, now: std::time::SystemTime) {
             || name.starts_with("hustfy-webp-")
             || name.starts_with("hustfy-heic-")
             || name.starts_with("hustfy-svg-")
+            || name.starts_with("hustfy-ugoira-")
         {
             fs::symlink_metadata(&p)
                 .ok()
