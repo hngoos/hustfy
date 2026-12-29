@@ -44,6 +44,11 @@ extern "system" {
     fn CloseHandle(handle: *mut c_void) -> i32;
     fn GetLastError() -> u32;
 }
+#[cfg(windows)]
+#[link(name = "user32")]
+extern "system" {
+    fn AllowSetForegroundWindow(process_id: u32) -> i32;
+}
 
 #[cfg(windows)]
 fn wide(s: &str) -> Vec<u16> {
@@ -51,7 +56,7 @@ fn wide(s: &str) -> Vec<u16> {
 }
 
 #[cfg(windows)]
-pub fn acquire_or_notify() -> Option<SingleInstanceGuard> {
+pub fn acquire_or_notify(notify_existing: bool) -> Option<SingleInstanceGuard> {
     let mutex_name = wide("Local\\HustfyDesktopSingleInstanceMutex");
     let event_name = wide("Local\\HustfyDesktopShowWindowEvent");
 
@@ -68,10 +73,14 @@ pub fn acquire_or_notify() -> Option<SingleInstanceGuard> {
         }
 
         if GetLastError() == ERROR_ALREADY_EXISTS {
-            let ev = OpenEventW(EVENT_MODIFY_STATE, 0, event_name.as_ptr());
-            if !ev.is_null() {
-                let _ = SetEvent(ev);
-                let _ = CloseHandle(ev);
+            if notify_existing {
+                // Allow the running instance to claim foreground focus when woken.
+                let _ = AllowSetForegroundWindow(0xFFFF_FFFF);
+                let ev = OpenEventW(EVENT_MODIFY_STATE, 0, event_name.as_ptr());
+                if !ev.is_null() {
+                    let _ = SetEvent(ev);
+                    let _ = CloseHandle(ev);
+                }
             }
             let _ = CloseHandle(mutex);
             return None;
@@ -141,7 +150,7 @@ impl Drop for SingleInstanceGuard {
 pub struct SingleInstanceGuard;
 
 #[cfg(not(windows))]
-pub fn acquire_or_notify() -> Option<SingleInstanceGuard> {
+pub fn acquire_or_notify(_notify_existing: bool) -> Option<SingleInstanceGuard> {
     Some(SingleInstanceGuard)
 }
 

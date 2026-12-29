@@ -66,6 +66,8 @@ pub struct ToolResultSummary {
     pub path: String,
 }
 
+pub type ColorFullLoad = (Arc<image::DynamicImage>, SampledColor, Vec<[u8; 3]>);
+
 #[derive(Debug, Clone)]
 pub enum ImageMessage {
     // Hub navigation
@@ -108,8 +110,12 @@ pub enum ImageMessage {
         seq: u64,
         res: Result<PreviewBitmap, String>,
     },
-    ResultPreviewLoaded(Result<PreviewBitmap, String>),
+    ResultPreviewLoaded {
+        session: u64,
+        res: Result<PreviewBitmap, String>,
+    },
     CompareDiffLoaded {
+        session: u64,
         res: Result<(PreviewBitmap, f32), String>,
     },
     Canvas(CanvasEvent),
@@ -120,7 +126,10 @@ pub enum ImageMessage {
     TargetKbChanged(String),
     GifColorsChanged(String),
     GifScaleChanged(u8),
-    ExifLoaded(Result<Vec<(String, String)>, String>),
+    ExifLoaded {
+        session: u64,
+        res: Result<Vec<(String, String)>, String>,
+    },
     CopyText(String),
 
     // Geometry controls
@@ -197,7 +206,20 @@ pub enum ImageMessage {
     Base64Pasted(Option<String>),
     FaviconPackToggled(bool),
     CompareViewChanged(String),
-    ColorSampled(Result<(SampledColor, Vec<[u8; 3]>), String>),
+    CompareOpacityChanged(f32),
+    ColorSampled {
+        session: u64,
+        res: Result<(SampledColor, Vec<[u8; 3]>), String>,
+    },
+    ColorFullLoaded {
+        session: u64,
+        path: PathBuf,
+        res: Result<ColorFullLoad, String>,
+    },
+    WmLogoLoaded {
+        path: PathBuf,
+        res: Result<Arc<image::DynamicImage>, String>,
+    },
     SvgColorModeToggled(bool),
     SvgDetailChanged(u8),
     UrlInputChanged(String),
@@ -220,8 +242,14 @@ pub enum ImageMessage {
 
     // Execute & Results
     Run,
-    TaskDone(Result<Vec<ToolResultSummary>, String>),
-    TextOutputReady(Result<String, String>),
+    TaskDone {
+        session: u64,
+        res: Result<Vec<ToolResultSummary>, String>,
+    },
+    TextOutputReady {
+        session: u64,
+        res: Result<String, String>,
+    },
     SaveOcrTxt,
     OpenPath(String),
     DismissError,
@@ -239,9 +267,12 @@ pub struct ImageWorkspace {
     logo_file: Option<PathBuf>,
 
     preview_seq: u64,
+    tool_session_seq: u64,
     preview_in_flight: bool,
     preview_dirty: bool,
     cached_working: Option<(PathBuf, Arc<image::DynamicImage>, u32, u32)>,
+    color_full_rgba: Option<(PathBuf, Arc<image::DynamicImage>)>,
+    cached_wm_logo: Option<(PathBuf, Arc<image::DynamicImage>)>,
     preview_handle: Option<iced_image::Handle>,
     preview_size: (u32, u32),
     orig_size: (u32, u32),
@@ -249,6 +280,7 @@ pub struct ImageWorkspace {
     second_preview_seq: u64,
     second_handle: Option<iced_image::Handle>,
     second_size: (u32, u32),
+    second_orig_size: (u32, u32),
 
     busy: bool,
     error: Option<String>,
@@ -341,6 +373,7 @@ pub struct ImageWorkspace {
     palette: Vec<[u8; 3]>,
     compare_view: String,
     compare_split: f32,
+    compare_opacity: f32,
     compare_diff: Option<(iced_image::Handle, u32, u32)>,
     compare_similarity: Option<f32>,
     svg_color_mode: bool,
@@ -527,9 +560,12 @@ impl ImageWorkspace {
             second_file: None,
             logo_file: None,
             preview_seq: 0,
+            tool_session_seq: 0,
             preview_in_flight: false,
             preview_dirty: false,
             cached_working: None,
+            color_full_rgba: None,
+            cached_wm_logo: None,
             preview_handle: None,
             preview_size: (0, 0),
             orig_size: (0, 0),
@@ -537,6 +573,7 @@ impl ImageWorkspace {
             second_preview_seq: 0,
             second_handle: None,
             second_size: (0, 0),
+            second_orig_size: (0, 0),
             busy: false,
             error: None,
             results: Vec::new(),
@@ -623,6 +660,7 @@ impl ImageWorkspace {
             palette: Vec::new(),
             compare_view: "Split".into(),
             compare_split: 0.5,
+            compare_opacity: 0.5,
             compare_diff: None,
             compare_similarity: None,
             svg_color_mode: true,
@@ -650,10 +688,27 @@ impl ImageWorkspace {
         self.active_tool.is_some()
     }
 
+    pub fn is_installing_ai(&self) -> bool {
+        self.ai_installing.is_some()
+    }
+
+    pub fn reload_active_previews(&mut self) -> Task<ImageMessage> {
+        let Some(tool) = self.active_tool else {
+            return Task::none();
+        };
+        if tool == ToolId::QrCode || !self.files.is_empty() {
+            self.run_tool_loaders(tool)
+        } else {
+            Task::none()
+        }
+    }
+
     pub fn release_memory(&mut self) {
         self.preview_in_flight = false;
         self.preview_dirty = false;
         self.cached_working = None;
+        self.color_full_rgba = None;
+        self.cached_wm_logo = None;
         self.preview_handle = None;
         self.second_handle = None;
         self.compare_diff = None;
@@ -698,6 +753,8 @@ impl ImageWorkspace {
                 _ => ToolId::Compress,
             };
             self.active_tool = Some(target);
+            self.tool_session_seq = self.tool_session_seq.wrapping_add(1);
+            self.opt_format = default_format_for_tool(target).into();
         }
         self.ingest_files(vec![path])
     }
@@ -789,6 +846,8 @@ impl ImageWorkspace {
         }
         self.error = None;
         self.results.clear();
+        self.text_output.clear();
+        self.color_full_rgba = None;
         self.redact_boxes.clear();
         self.picked_point = None;
         self.picked_color = None;
@@ -802,6 +861,7 @@ impl ImageWorkspace {
 
     fn run_tool_loaders(&mut self, tool: ToolId) -> Task<ImageMessage> {
         let mut tasks = Vec::new();
+        let session = self.tool_session_seq;
         if tool == ToolId::QrCode {
             tasks.push(self.refresh_qr_preview());
             return Task::batch(tasks);
@@ -813,11 +873,12 @@ impl ImageWorkspace {
             let f = first.clone();
             tasks.push(Task::perform(
                 async move {
-                    tokio::task::spawn_blocking(move || optimize::read_exif_metadata(&f))
+                    let res = tokio::task::spawn_blocking(move || optimize::read_exif_metadata(&f))
                         .await
-                        .unwrap_or_else(|e| Err(e.to_string()))
+                        .unwrap_or_else(|e| Err(e.to_string()));
+                    (session, res)
                 },
-                ImageMessage::ExifLoaded,
+                |(session, res)| ImageMessage::ExifLoaded { session, res },
             ));
         }
         if tool == ToolId::Base64 && self.b64_mode == "Encode" {
@@ -825,11 +886,12 @@ impl ImageWorkspace {
             let fmt = parse_b64_fmt(&self.b64_fmt);
             tasks.push(Task::perform(
                 async move {
-                    tokio::task::spawn_blocking(move || utilities::encode_image_base64(&f, fmt))
+                    let res = tokio::task::spawn_blocking(move || utilities::encode_image_base64(&f, fmt))
                         .await
-                        .unwrap_or_else(|e| Err(e.to_string()))
+                        .unwrap_or_else(|e| Err(e.to_string()));
+                    (session, res)
                 },
-                ImageMessage::TextOutputReady,
+                |(session, res)| ImageMessage::TextOutputReady { session, res },
             ));
         }
         if matches!(tool, ToolId::PdfToImages | ToolId::ExtractPdfImages) {
@@ -852,22 +914,29 @@ impl ImageWorkspace {
         }
         if tool == ToolId::ColorPicker {
             let f = first.clone();
+            let f_full = first.clone();
             tasks.push(Task::perform(
                 async move {
-                    tokio::task::spawn_blocking(move || {
+                    let res = tokio::task::spawn_blocking(move || {
                         let img = image_tools::load_image_oriented(&f)?;
                         let sample = utilities::sample_color_at(&img, 0.5, 0.5);
                         let pal = utilities::extract_dominant_palette(&img, 8);
-                        Ok((sample, pal))
+                        Ok((Arc::new(img), sample, pal))
                     })
                     .await
-                    .unwrap_or_else(|e| Err(e.to_string()))
+                    .unwrap_or_else(|e| Err(e.to_string()));
+                    (session, f_full, res)
                 },
-                ImageMessage::ColorSampled,
+                |(session, path, res)| ImageMessage::ColorFullLoaded { session, path, res },
             ));
         }
-        if tool == ToolId::Compare && self.second_file.is_some() {
-            tasks.push(self.refresh_compare_diff());
+        if tool == ToolId::Compare {
+            if let Some(b_path) = self.second_file.clone() {
+                if self.second_handle.is_none() {
+                    tasks.push(self.load_second_preview(b_path));
+                }
+                tasks.push(self.refresh_compare_diff());
+            }
         }
         Task::batch(tasks)
     }
@@ -983,6 +1052,14 @@ impl ImageWorkspace {
         let wm_kind = self.wm_kind.clone();
         let wm_text = self.wm_text.clone();
         let wm_logo = self.logo_file.clone();
+        let wm_logo_img = wm_logo
+            .as_ref()
+            .and_then(|lp| {
+                self.cached_wm_logo
+                    .as_ref()
+                    .filter(|(p, _)| p == lp)
+                    .map(|(_, im)| Arc::clone(im))
+            });
         let wm_opacity = self.wm_opacity;
         let wm_scale = self.wm_scale;
         let wm_pos = parse_pos(&self.wm_pos);
@@ -1029,19 +1106,31 @@ impl ImageWorkspace {
                             im
                         }
                         ToolId::BlurRedact => edit::apply_redactions_img(working, &redact_boxes),
-                        ToolId::ScreenshotBeautifier => edit::apply_beautify_img(
-                            working,
-                            (beautify_pad / 2).max(12),
-                            beautify_radius / 2 + 2,
-                            beautify_shadow,
-                            beautify_dots,
-                            beautify_bg,
-                        ),
+                        ToolId::ScreenshotBeautifier => {
+                            let scale = working.width() as f32 / orig_w.max(1) as f32;
+                            let p_pad = ((beautify_pad as f32 * scale).round() as u32).max(12);
+                            let p_rad = if beautify_radius == 0 {
+                                0
+                            } else {
+                                ((beautify_radius as f32 * scale).round() as u32).max(1)
+                            };
+                            edit::apply_beautify_img(
+                                working,
+                                p_pad,
+                                p_rad,
+                                beautify_shadow,
+                                beautify_dots,
+                                beautify_bg,
+                            )
+                        }
                         ToolId::Watermark => {
                             let mode = if wm_kind == "Logo" {
-                                match wm_logo {
-                                    Some(lp) => WatermarkMode::Logo(lp),
-                                    None => return Ok(make_preview(working, 760)),
+                                if let Some(arc_im) = wm_logo_img {
+                                    WatermarkMode::LogoImage(arc_im)
+                                } else if let Some(lp) = wm_logo {
+                                    WatermarkMode::Logo(lp)
+                                } else {
+                                    return Ok(make_preview(working, 760));
                                 }
                             } else {
                                 WatermarkMode::Text(wm_text)
@@ -1049,7 +1138,7 @@ impl ImageWorkspace {
                             edit::apply_watermark_img(working, &mode, wm_opacity, wm_scale, wm_pos, wm_color)?
                         }
                         ToolId::AddText => {
-                            let scaled_px = (add_text_size * (working.width() as f32 / orig_w.max(1) as f32)).max(12.0);
+                            let scaled_px = (add_text_size * (working.width() as f32 / orig_w.max(1) as f32)).max(4.0);
                             edit::apply_add_text_img(
                                 working,
                                 &add_text_val,
@@ -1065,14 +1154,16 @@ impl ImageWorkspace {
                             edit::apply_date_stamp_img(working, Some(&first), custom, date_style, wm_pos)
                         }
                         ToolId::PixelArt => {
+                            let scale = working.width() as f32 / orig_w.max(1) as f32;
+                            let p_block = ((pixel_block as f32 * scale).round() as u32).max(2);
                             let (small, sw, sh) = edit::apply_pixel_art_img(
                                 working,
-                                (pixel_block / 2).max(2),
+                                p_block,
                                 pixel_colors,
                             );
                             image::DynamicImage::ImageRgba8(small).resize_exact(
-                                sw * (pixel_block / 2).max(2),
-                                sh * (pixel_block / 2).max(2),
+                                sw * p_block,
+                                sh * p_block,
                                 image::imageops::FilterType::Nearest,
                             )
                         }
@@ -1095,17 +1186,19 @@ impl ImageWorkspace {
         let (Some(a), Some(b)) = (self.files.first().cloned(), self.second_file.clone()) else {
             return Task::none();
         };
+        let session = self.tool_session_seq;
         Task::perform(
             async move {
-                tokio::task::spawn_blocking(move || {
+                let res = tokio::task::spawn_blocking(move || {
                     let ia = image_tools::load_image_oriented(&a)?;
                     let ib = image_tools::load_image_oriented(&b)?;
                     Ok(utilities::compare_images_diff(&ia, &ib))
                 })
                 .await
-                .unwrap_or_else(|e| Err(e.to_string()))
+                .unwrap_or_else(|e| Err(e.to_string()));
+                (session, res)
             },
-            |res| ImageMessage::CompareDiffLoaded { res },
+            |(session, res)| ImageMessage::CompareDiffLoaded { session, res },
         )
     }
 
@@ -1134,6 +1227,8 @@ impl ImageWorkspace {
                 Task::none()
             }
             ImageMessage::OpenTool(id) => {
+                self.tool_session_seq = self.tool_session_seq.wrapping_add(1);
+                self.busy = false;
                 self.active_tool = Some(id);
                 self.error = None;
                 self.results.clear();
@@ -1145,6 +1240,9 @@ impl ImageWorkspace {
                 self.compare_diff = None;
                 self.compare_similarity = None;
                 self.pdf_page_count = None;
+                if id == ToolId::DateStamp && self.wm_pos == WatermarkPos::Tiled.label() {
+                    self.wm_pos = WatermarkPos::BottomRight.label().into();
+                }
                 if id == ToolId::Crop {
                     self.sync_crop_inputs();
                 }
@@ -1185,6 +1283,8 @@ impl ImageWorkspace {
                 Task::batch(tasks)
             }
             ImageMessage::BackToHub => {
+                self.tool_session_seq = self.tool_session_seq.wrapping_add(1);
+                self.busy = false;
                 self.active_tool = None;
                 self.error = None;
                 self.results.clear();
@@ -1272,8 +1372,33 @@ impl ImageWorkspace {
             }
             ImageMessage::SecondFilePicked(None) => Task::none(),
             ImageMessage::LogoFilePicked(opt) => {
-                self.logo_file = opt;
+                self.logo_file = opt.clone();
+                self.cached_wm_logo = None;
+                if let Some(lp) = opt {
+                    return Task::perform(
+                        async move {
+                            let lp_ret = lp.clone();
+                            let res = tokio::task::spawn_blocking(move || {
+                                image_tools::load_image_oriented(&lp).map(Arc::new)
+                            })
+                            .await
+                            .unwrap_or_else(|e| Err(e.to_string()));
+                            (lp_ret, res)
+                        },
+                        |(path, res)| ImageMessage::WmLogoLoaded { path, res },
+                    );
+                }
                 self.refresh_preview()
+            }
+            ImageMessage::WmLogoLoaded { path, res } => {
+                if self.logo_file.as_ref() == Some(&path) {
+                    match res {
+                        Ok(im) => self.cached_wm_logo = Some((path, im)),
+                        Err(e) => self.error = Some(e),
+                    }
+                    return self.refresh_preview();
+                }
+                Task::none()
             }
             ImageMessage::MoveFileUp(idx) => {
                 if idx > 0 && idx < self.files.len() {
@@ -1299,11 +1424,15 @@ impl ImageWorkspace {
                 self.refresh_preview()
             }
             ImageMessage::ClearFiles => {
+                self.tool_session_seq = self.tool_session_seq.wrapping_add(1);
+                self.busy = false;
                 self.files.clear();
                 self.second_file = None;
+                self.second_orig_size = (0, 0);
                 self.pdf_page_count = None;
                 self.exif_rows.clear();
                 self.results.clear();
+                self.text_output.clear();
                 self.redact_boxes.clear();
                 self.error = None;
                 self.release_memory();
@@ -1316,6 +1445,16 @@ impl ImageWorkspace {
                     match res {
                         Ok((img, ow, oh)) => {
                             self.orig_size = (ow, oh);
+                            if self.active_tool == Some(ToolId::Crop) {
+                                if let Some(ratio) = self.crop_aspect_ratio() {
+                                    self.crop_rect = image_canvas::snap_crop_to_aspect(
+                                        self.crop_rect,
+                                        ratio,
+                                        ow.max(1),
+                                        oh.max(1),
+                                    );
+                                }
+                            }
                             self.sync_crop_inputs();
                             self.cached_working = Some((path, img, ow, oh));
                             return self.refresh_preview();
@@ -1362,7 +1501,13 @@ impl ImageWorkspace {
                                 bmp.rgba,
                             ));
                         }
-                        Err(e) => self.error = Some(e),
+                        Err(e) => {
+                            let suppress = self.active_tool == Some(ToolId::ExtractPdfImages)
+                                && e.to_ascii_lowercase().contains("pdfium.dll");
+                            if !suppress {
+                                self.error = Some(e);
+                            }
+                        }
                     }
                     if self.preview_dirty {
                         self.preview_dirty = false;
@@ -1374,14 +1519,18 @@ impl ImageWorkspace {
             ImageMessage::QrPreviewLoaded { seq, res } => {
                 if seq == self.preview_seq {
                     self.preview_in_flight = false;
-                    if let Ok(bmp) = res {
-                        self.preview_size = (bmp.width, bmp.height);
-                        self.orig_size = (bmp.orig_width, bmp.orig_height);
-                        self.preview_handle = Some(iced_image::Handle::from_rgba(
-                            bmp.width,
-                            bmp.height,
-                            bmp.rgba,
-                        ));
+                    match res {
+                        Ok(bmp) => {
+                            self.error = None;
+                            self.preview_size = (bmp.width, bmp.height);
+                            self.orig_size = (bmp.orig_width, bmp.orig_height);
+                            self.preview_handle = Some(iced_image::Handle::from_rgba(
+                                bmp.width,
+                                bmp.height,
+                                bmp.rgba,
+                            ));
+                        }
+                        Err(e) => self.error = Some(e),
                     }
                     if self.preview_dirty {
                         self.preview_dirty = false;
@@ -1390,7 +1539,10 @@ impl ImageWorkspace {
                 }
                 Task::none()
             }
-            ImageMessage::ResultPreviewLoaded(res) => {
+            ImageMessage::ResultPreviewLoaded { session, res } => {
+                if session != self.tool_session_seq || self.active_tool == Some(ToolId::Crop) {
+                    return Task::none();
+                }
                 if let Ok(bmp) = res {
                     self.preview_size = (bmp.width, bmp.height);
                     self.orig_size = (bmp.orig_width, bmp.orig_height);
@@ -1406,6 +1558,7 @@ impl ImageWorkspace {
                 if seq == self.second_preview_seq {
                     if let Ok(bmp) = res {
                         self.second_size = (bmp.width, bmp.height);
+                        self.second_orig_size = (bmp.orig_width, bmp.orig_height);
                         self.second_handle = Some(iced_image::Handle::from_rgba(
                             bmp.width,
                             bmp.height,
@@ -1415,7 +1568,10 @@ impl ImageWorkspace {
                 }
                 Task::none()
             }
-            ImageMessage::CompareDiffLoaded { res } => {
+            ImageMessage::CompareDiffLoaded { session, res } => {
+                if session != self.tool_session_seq {
+                    return Task::none();
+                }
                 match res {
                     Ok((bmp, sim)) => {
                         self.compare_similarity = Some(sim);
@@ -1454,6 +1610,15 @@ impl ImageWorkspace {
                 CanvasEvent::ColorPicked(pt) => {
                     self.picked_point = Some(pt);
                     if let Some(first) = self.files.first() {
+                        if let Some((_, full_img)) = self
+                            .color_full_rgba
+                            .as_ref()
+                            .filter(|(p, _)| p == first)
+                        {
+                            self.picked_color =
+                                Some(utilities::sample_color_at(full_img.as_ref(), pt[0], pt[1]));
+                            return Task::none();
+                        }
                         if let Some((_, working, _, _)) = self
                             .cached_working
                             .as_ref()
@@ -1464,18 +1629,20 @@ impl ImageWorkspace {
                             return Task::none();
                         }
                         let f = first.clone();
+                        let session = self.tool_session_seq;
                         return Task::perform(
                             async move {
-                                tokio::task::spawn_blocking(move || {
+                                let res = tokio::task::spawn_blocking(move || {
                                     let img = image_tools::load_image_oriented(&f)?;
                                     let c = utilities::sample_color_at(&img, pt[0], pt[1]);
                                     let p = utilities::extract_dominant_palette(&img, 8);
                                     Ok((c, p))
                                 })
                                 .await
-                                .unwrap_or_else(|e| Err(e.to_string()))
+                                .unwrap_or_else(|e| Err(e.to_string()));
+                                (session, res)
                             },
-                            ImageMessage::ColorSampled,
+                            |(session, res)| ImageMessage::ColorSampled { session, res },
                         );
                     }
                     Task::none()
@@ -1507,7 +1674,10 @@ impl ImageWorkspace {
                 self.gif_scale = v;
                 Task::none()
             }
-            ImageMessage::ExifLoaded(res) => {
+            ImageMessage::ExifLoaded { session, res } => {
+                if session != self.tool_session_seq {
+                    return Task::none();
+                }
                 match res {
                     Ok(rows) => self.exif_rows = rows,
                     Err(e) => self.error = Some(e),
@@ -1626,14 +1796,14 @@ impl ImageWorkspace {
                 let h = (self.crop_rect[3] * ih).max(8.0);
                 match field {
                     'x' => {
-                        let nx = val.min(ow.saturating_sub(8)) as f32;
-                        let nw = w.min(iw - nx).max(8.0);
-                        self.crop_rect = [nx / iw, y / ih, nw / iw, h / ih];
+                        let nx = (val as f32).clamp(0.0, (iw - w).max(0.0));
+                        self.crop_rect = [nx / iw, y / ih, w / iw, h / ih];
+                        self.crop_x_str = (nx.round() as u32).to_string();
                     }
                     'y' => {
-                        let ny = val.min(oh.saturating_sub(8)) as f32;
-                        let nh = h.min(ih - ny).max(8.0);
-                        self.crop_rect = [x / iw, ny / ih, w / iw, nh / ih];
+                        let ny = (val as f32).clamp(0.0, (ih - h).max(0.0));
+                        self.crop_rect = [x / iw, ny / ih, w / iw, h / ih];
+                        self.crop_y_str = (ny.round() as u32).to_string();
                     }
                     'w' => {
                         let mut nw = (val.max(8) as f32).min(iw - x);
@@ -1900,15 +2070,17 @@ impl ImageWorkspace {
                 if let Some(first) = self.files.first().cloned() {
                     if self.b64_mode == "Encode" {
                         let fmt = parse_b64_fmt(&self.b64_fmt);
+                        let session = self.tool_session_seq;
                         return Task::perform(
                             async move {
-                                tokio::task::spawn_blocking(move || {
+                                let res = tokio::task::spawn_blocking(move || {
                                     utilities::encode_image_base64(&first, fmt)
                                 })
                                 .await
-                                .unwrap_or_else(|e| Err(e.to_string()))
+                                .unwrap_or_else(|e| Err(e.to_string()));
+                                (session, res)
                             },
-                            ImageMessage::TextOutputReady,
+                            |(session, res)| ImageMessage::TextOutputReady { session, res },
                         );
                     }
                 }
@@ -1929,13 +2101,33 @@ impl ImageWorkspace {
                 }
                 Task::none()
             }
-            ImageMessage::ColorSampled(res) => {
+            ImageMessage::CompareOpacityChanged(v) => {
+                self.compare_opacity = v.clamp(0.0, 1.0);
+                Task::none()
+            }
+            ImageMessage::ColorSampled { session, res } => {
+                if session != self.tool_session_seq {
+                    return Task::none();
+                }
                 match res {
                     Ok((c, pal)) => {
                         self.picked_color = Some(c);
                         self.palette = pal;
                     }
                     Err(e) => self.error = Some(e),
+                }
+                Task::none()
+            }
+            ImageMessage::ColorFullLoaded { session, path, res } => {
+                if session == self.tool_session_seq {
+                    match res {
+                        Ok((img, c, pal)) => {
+                            self.color_full_rgba = Some((path, img));
+                            self.picked_color = Some(c);
+                            self.palette = pal;
+                        }
+                        Err(e) => self.error = Some(e),
+                    }
                 }
                 Task::none()
             }
@@ -2047,7 +2239,10 @@ impl ImageWorkspace {
             }
 
             ImageMessage::Run => self.run_tool_override(None),
-            ImageMessage::TaskDone(res) => {
+            ImageMessage::TaskDone { session, res } => {
+                if session != self.tool_session_seq {
+                    return Task::none();
+                }
                 self.busy = false;
                 match res {
                     Ok(items) => {
@@ -2059,7 +2254,6 @@ impl ImageWorkspace {
                                     | ToolId::Upscale
                                     | ToolId::UrlToImage
                                     | ToolId::Combine
-                                    | ToolId::Crop
                             )
                         ) || (self.active_tool == Some(ToolId::Base64)
                             && self.b64_mode == "Decode")
@@ -2079,14 +2273,15 @@ impl ImageWorkspace {
                         if let Some(pp) = preview_path {
                             return Task::perform(
                                 async move {
-                                    tokio::task::spawn_blocking(move || {
+                                    let res = tokio::task::spawn_blocking(move || {
                                         let img = image_tools::load_image_oriented(&pp)?;
                                         Ok(make_preview(&img, 760))
                                     })
                                     .await
-                                    .unwrap_or_else(|e| Err(e.to_string()))
+                                    .unwrap_or_else(|e| Err(e.to_string()));
+                                    (session, res)
                                 },
-                                ImageMessage::ResultPreviewLoaded,
+                                |(session, res)| ImageMessage::ResultPreviewLoaded { session, res },
                             );
                         }
                     }
@@ -2094,12 +2289,20 @@ impl ImageWorkspace {
                 }
                 Task::none()
             }
-            ImageMessage::TextOutputReady(res) => {
+            ImageMessage::TextOutputReady { session, res } => {
+                if session != self.tool_session_seq {
+                    return Task::none();
+                }
                 self.busy = false;
                 match res {
                     Ok(txt) => {
-                        self.error = None;
-                        self.text_output = txt;
+                        if self.active_tool == Some(ToolId::Ocr) && txt.trim().is_empty() {
+                            self.error = Some("No text detected in this image.".into());
+                            self.text_output.clear();
+                        } else {
+                            self.error = None;
+                            self.text_output = txt;
+                        }
                     }
                     Err(e) => self.error = Some(e),
                 }
@@ -2166,19 +2369,21 @@ impl ImageWorkspace {
         self.busy = true;
         self.error = None;
         self.results.clear();
+        let session = self.tool_session_seq;
 
         if tool == ToolId::Ocr {
             let first = files[0].clone();
             let lang = (self.ocr_lang != "auto").then(|| self.ocr_lang.clone());
             return Task::perform(
                 async move {
-                    tokio::task::spawn_blocking(move || {
+                    let res = tokio::task::spawn_blocking(move || {
                         ai_ocr::run_windows_ocr(&first, lang.as_deref())
                     })
                     .await
-                    .unwrap_or_else(|e| Err(e.to_string()))
+                    .unwrap_or_else(|e| Err(e.to_string()));
+                    (session, res)
                 },
-                ImageMessage::TextOutputReady,
+                |(session, res)| ImageMessage::TextOutputReady { session, res },
             );
         }
 
@@ -2187,11 +2392,12 @@ impl ImageWorkspace {
             let fmt = parse_b64_fmt(&self.b64_fmt);
             return Task::perform(
                 async move {
-                    tokio::task::spawn_blocking(move || utilities::encode_image_base64(&first, fmt))
+                    let res = tokio::task::spawn_blocking(move || utilities::encode_image_base64(&first, fmt))
                         .await
-                        .unwrap_or_else(|e| Err(e.to_string()))
+                        .unwrap_or_else(|e| Err(e.to_string()));
+                    (session, res)
                 },
-                ImageMessage::TextOutputReady,
+                |(session, res)| ImageMessage::TextOutputReady { session, res },
             );
         }
 
@@ -2224,6 +2430,14 @@ impl ImageWorkspace {
         let wm_kind = self.wm_kind.clone();
         let wm_text = self.wm_text.clone();
         let wm_logo = self.logo_file.clone();
+        let wm_logo_img = wm_logo
+            .as_ref()
+            .and_then(|lp| {
+                self.cached_wm_logo
+                    .as_ref()
+                    .filter(|(p, _)| p == lp)
+                    .map(|(_, im)| Arc::clone(im))
+            });
         let wm_opacity = self.wm_opacity;
         let wm_scale = self.wm_scale;
         let wm_pos = parse_pos(&self.wm_pos);
@@ -2287,7 +2501,7 @@ impl ImageWorkspace {
 
         Task::perform(
             async move {
-                tokio::task::spawn_blocking(move || -> Result<Vec<ToolResultSummary>, String> {
+                let res = tokio::task::spawn_blocking(move || -> Result<Vec<ToolResultSummary>, String> {
                     let mut out = Vec::new();
                     let push_path = |out: &mut Vec<ToolResultSummary>, p: PathBuf, detail: String| {
                         let title = p
@@ -2394,7 +2608,14 @@ impl ImageWorkspace {
                         }
                         ToolId::Watermark => {
                             let mode = if wm_kind == "Logo" {
-                                WatermarkMode::Logo(wm_logo.ok_or_else(|| "Choose a logo image first".to_string())?)
+                                if let Some(arc_im) = wm_logo_img {
+                                    WatermarkMode::LogoImage(arc_im)
+                                } else {
+                                    WatermarkMode::Logo(
+                                        wm_logo
+                                            .ok_or_else(|| "Choose a logo image first".to_string())?,
+                                    )
+                                }
                             } else {
                                 if wm_text.trim().is_empty() {
                                     return Err("Enter watermark text first".into());
@@ -2491,7 +2712,22 @@ impl ImageWorkspace {
                             push_path(&mut out, p, "Background removed".into());
                         }
                         ToolId::Upscale => {
-                            let in_dims = image::image_dimensions(&files[0]).ok();
+                            let in_dims = image::ImageReader::open(&files[0])
+                                .ok()
+                                .and_then(|r| r.with_guessed_format().ok())
+                                .and_then(|r| r.into_decoder().ok())
+                                .map(|mut d| {
+                                    use image::ImageDecoder;
+                                    let (w, h) = d.dimensions();
+                                    let o = d.orientation().unwrap_or(image::metadata::Orientation::NoTransforms);
+                                    match o {
+                                        image::metadata::Orientation::Rotate90
+                                        | image::metadata::Orientation::Rotate270
+                                        | image::metadata::Orientation::Rotate90FlipH
+                                        | image::metadata::Orientation::Rotate270FlipH => (h, w),
+                                        _ => (w, h),
+                                    }
+                                });
                             let p = ai_ocr::upscale_image_ai(&data_dir, &files[0], &out_dir, upscale_scale, upscale_anime, &single_ext)?;
                             let detail = match (in_dims, image::image_dimensions(&p).ok()) {
                                 (Some((iw, ih)), Some((ow, oh))) => {
@@ -2506,9 +2742,10 @@ impl ImageWorkspace {
                     Ok(out)
                 })
                 .await
-                .unwrap_or_else(|e| Err(e.to_string()))
+                .unwrap_or_else(|e| Err(e.to_string()));
+                (session, res)
             },
-            ImageMessage::TaskDone,
+            |(session, res)| ImageMessage::TaskDone { session, res },
         )
     }
 
@@ -2809,7 +3046,16 @@ impl ImageWorkspace {
                     .style(theme::card_style(p)),
                 );
             }
-            body = body.push(res_col);
+            if self.results.len() > 2 {
+                body = body.push(
+                    scrollable(res_col)
+                        .height(Length::Fixed(160.0))
+                        .direction(theme::hidden_scroll_dir())
+                        .style(theme::scroll_style(p)),
+                );
+            } else {
+                body = body.push(res_col);
+            }
         }
 
         body.into()
@@ -2841,13 +3087,21 @@ impl ImageWorkspace {
         }
 
         if matches!(id, ToolId::Ocr | ToolId::Base64) && !self.text_output.is_empty() {
-            return container(
-                scrollable(
-                    text(self.text_output.as_str()).size(12.0).color(p.text),
+            let display_str = if id == ToolId::Base64 && self.text_output.len() > 2_048 {
+                let total_chars = self.text_output.chars().count();
+                let preview: String = self.text_output.chars().take(2_048).collect();
+                format!(
+                    "{}…\n\n[Showing first 2,048 of {} characters — click Copy Output for full text]",
+                    preview, total_chars
                 )
-                .height(Length::Fill)
-                .direction(theme::hidden_scroll_dir())
-                .style(theme::scroll_style(p)),
+            } else {
+                self.text_output.clone()
+            };
+            return container(
+                scrollable(text(display_str).size(12.0).color(p.text))
+                    .height(Length::Fill)
+                    .direction(theme::hidden_scroll_dir())
+                    .style(theme::scroll_style(p)),
             )
             .padding(12)
             .width(Length::Fill)
@@ -2856,7 +3110,10 @@ impl ImageWorkspace {
             .into();
         }
 
-        if matches!(id, ToolId::Combine | ToolId::ImagesToPdf | ToolId::GifMaker) && !self.files.is_empty() {
+        if matches!(id, ToolId::Combine | ToolId::ImagesToPdf | ToolId::GifMaker)
+            && !self.files.is_empty()
+            && !(id == ToolId::Combine && !self.results.is_empty() && self.preview_handle.is_some())
+        {
             let mut list = Column::new().spacing(6).width(Length::Fill);
             for (idx, f) in self.files.iter().enumerate() {
                 let name = f.file_name().and_then(|s| s.to_str()).unwrap_or("file");
@@ -2953,6 +3210,8 @@ impl ImageWorkspace {
                             .clone()
                             .map(|h| (h, self.second_size.0, self.second_size.1)),
                         split: self.compare_split,
+                        overlay_opacity: (self.compare_view == "Overlay")
+                            .then_some(self.compare_opacity),
                     },
                 ),
                 _ => (handle.clone(), pw, ph, CanvasMode::Preview),
@@ -3090,11 +3349,25 @@ impl ImageWorkspace {
                 }
             }
             ToolId::Resize => {
+                let live_dims = (self.orig_size.0 > 0 && self.orig_size.1 > 0).then(|| {
+                    geometry::compute_resized_dims(
+                        self.orig_size.0,
+                        self.orig_size.1,
+                        parse_u32(&self.resize_w),
+                        parse_u32(&self.resize_h),
+                        self.resize_keep_aspect,
+                        self.resize_pct.trim().parse::<f32>().ok().filter(|v| *v > 0.0),
+                    )
+                });
                 c = c
                     .push(row![
                         column![text("Width (px)").size(11.0).color(p.muted), text_input("auto", &self.resize_w).on_input(ImageMessage::ResizeWChanged).size(12.0).padding(Padding::from([6, 8])).style(theme::input_style(p))].spacing(4).width(Length::Fill),
                         column![text("Height (px)").size(11.0).color(p.muted), text_input("auto", &self.resize_h).on_input(ImageMessage::ResizeHChanged).size(12.0).padding(Padding::from([6, 8])).style(theme::input_style(p))].spacing(4).width(Length::Fill),
-                    ].spacing(8))
+                    ].spacing(8));
+                if let Some((lw, lh)) = live_dims {
+                    c = c.push(text(format!("Output: {} × {} px", lw, lh)).size(11.5).color(p.muted));
+                }
+                c = c
                     .push(checkbox(self.resize_keep_aspect).label("Keep aspect ratio").on_toggle(ImageMessage::KeepAspectToggled).style(theme::checkbox_style(p)).text_size(12.0))
                     .push(text("Or scale by % (overrides W/H)").size(11.0).color(p.muted))
                     .push(text_input("e.g. 50", &self.resize_pct).on_input(ImageMessage::ResizePctChanged).size(12.0).padding(Padding::from([6, 8])).style(theme::input_style(p)))
@@ -3128,9 +3401,13 @@ impl ImageWorkspace {
                     .push(row![
                         column![text("W (px)").size(10.5).color(p.muted), text_input("1", &self.crop_w_str).on_input(|v| ImageMessage::CropInputChanged { field: 'w', value: v }).size(12.0).padding(Padding::from([5, 8])).style(theme::input_style(p))].spacing(3).width(Length::Fill),
                         column![text("H (px)").size(10.5).color(p.muted), text_input("1", &self.crop_h_str).on_input(|v| ImageMessage::CropInputChanged { field: 'h', value: v }).size(12.0).padding(Padding::from([5, 8])).style(theme::input_style(p))].spacing(3).width(Length::Fill),
-                    ].spacing(8))
-                    .push(pick_list(aspects, Some(self.crop_aspect.clone()), ImageMessage::CropAspectChanged).text_size(12.0).padding(Padding::from([6, 10])).width(Length::Fill).style(theme::pick_style(p)).menu_style(theme::menu_style(p)))
-                    .push(checkbox(self.crop_circle).label("Circle crop (transparent PNG)").on_toggle(ImageMessage::CropCircleToggled).style(theme::checkbox_style(p)).text_size(12.0));
+                    ].spacing(8));
+                if self.crop_circle {
+                    c = c.push(text("Aspect ratio: 1:1 (locked by circle crop)").size(11.5).color(p.muted));
+                } else {
+                    c = c.push(pick_list(aspects, Some(self.crop_aspect.clone()), ImageMessage::CropAspectChanged).text_size(12.0).padding(Padding::from([6, 10])).width(Length::Fill).style(theme::pick_style(p)).menu_style(theme::menu_style(p)));
+                }
+                c = c.push(checkbox(self.crop_circle).label("Circle crop (transparent PNG)").on_toggle(ImageMessage::CropCircleToggled).style(theme::checkbox_style(p)).text_size(12.0));
                 if !self.crop_circle {
                     c = c
                         .push(text("Output format").size(11.0).color(p.muted))
@@ -3194,7 +3471,11 @@ impl ImageWorkspace {
                     .push(text(format!("Opacity: {:.0}%", self.wm_opacity * 100.0)).size(11.5).color(p.text))
                     .push(slider(0.1..=1.0, self.wm_opacity, ImageMessage::WatermarkOpacityChanged).step(0.05_f32).style(theme::slider_style(p)))
                     .push(text(format!("Scale: {:.0}%", self.wm_scale)).size(11.5).color(p.text))
-                    .push(slider(2.0..=30.0, self.wm_scale, ImageMessage::WatermarkScaleChanged).step(1.0_f32).style(theme::slider_style(p)))
+                    .push(if self.wm_kind == "Logo" {
+                        slider(5.0..=60.0, self.wm_scale.clamp(5.0, 60.0), ImageMessage::WatermarkScaleChanged).step(1.0_f32).style(theme::slider_style(p))
+                    } else {
+                        slider(2.0..=30.0, self.wm_scale.clamp(2.0, 30.0), ImageMessage::WatermarkScaleChanged).step(1.0_f32).style(theme::slider_style(p))
+                    })
                     .push(pick_list(positions, Some(self.wm_pos.clone()), ImageMessage::WatermarkPosChanged).text_size(12.0).padding(Padding::from([6, 10])).width(Length::Fill).style(theme::pick_style(p)).menu_style(theme::menu_style(p)))
                     .push(text("Output format").size(11.0).color(p.muted))
                     .push(fmt_picker(vec!["png", "jpg", "webp"], &self.opt_format));
@@ -3215,7 +3496,11 @@ impl ImageWorkspace {
             }
             ToolId::DateStamp => {
                 let styles: Vec<String> = ["90s Film", "Clean Minimal"].iter().map(|s| s.to_string()).collect();
-                let positions: Vec<String> = WatermarkPos::ALL.iter().map(|p| p.label().to_string()).collect();
+                let positions: Vec<String> = WatermarkPos::ALL
+                    .iter()
+                    .filter(|pos| **pos != WatermarkPos::Tiled)
+                    .map(|p| p.label().to_string())
+                    .collect();
                 c = c
                     .push(text("Custom date (blank = EXIF / file date)").size(11.0).color(p.muted))
                     .push(text_input("e.g. '26 12 28", &self.date_custom).on_input(ImageMessage::DateCustomChanged).size(12.0).padding(Padding::from([6, 8])).style(theme::input_style(p)))
@@ -3382,7 +3667,7 @@ impl ImageWorkspace {
                 return container(c).padding(12).style(theme::card_style(p)).into();
             }
             ToolId::Compare => {
-                let views: Vec<String> = ["Split", "Heatmap"].iter().map(|s| s.to_string()).collect();
+                let views: Vec<String> = ["Split", "Overlay", "Heatmap"].iter().map(|s| s.to_string()).collect();
                 let name_a = self
                     .files
                     .first()
@@ -3401,10 +3686,21 @@ impl ImageWorkspace {
                     .push(text("Image B (right)").size(11.0).color(p.muted))
                     .push(button(text(name_b).size(12.0)).on_press(ImageMessage::PickSecondFile).padding(Padding::from([7, 12])).width(Length::Fill).style(theme::secondary_btn_style(p)))
                     .push(pick_list(views, Some(self.compare_view.clone()), ImageMessage::CompareViewChanged).text_size(12.0).padding(Padding::from([6, 10])).width(Length::Fill).style(theme::pick_style(p)).menu_style(theme::menu_style(p)));
+                if self.compare_view == "Overlay" {
+                    c = c
+                        .push(text(format!("Overlay opacity: {:.0}%", self.compare_opacity * 100.0)).size(11.5).color(p.text))
+                        .push(slider(0.0..=1.0, self.compare_opacity, ImageMessage::CompareOpacityChanged).step(0.05_f32).style(theme::slider_style(p)));
+                }
+                if self.orig_size.0 > 0 && self.second_orig_size.0 > 0 && self.orig_size != self.second_orig_size {
+                    c = c.push(text(format!(
+                        "Size mismatch: A is {}×{}, B is {}×{}.",
+                        self.orig_size.0, self.orig_size.1, self.second_orig_size.0, self.second_orig_size.1
+                    )).size(11.0).color(p.muted));
+                }
                 if let Some(sim) = self.compare_similarity {
                     c = c.push(text(format!("Similarity: {:.2}%", sim)).size(13.0).color(p.text));
                 }
-                c = c.push(text("Drag the vertical line on Split view, or switch to Heatmap to highlight pixel differences.").size(11.0).color(p.muted));
+                c = c.push(text("Drag the vertical line on Split, blend with Overlay, or inspect pixel differences in Heatmap.").size(11.0).color(p.muted));
                 return container(c).padding(12).style(theme::card_style(p)).into();
             }
             ToolId::ImageToSvg => {

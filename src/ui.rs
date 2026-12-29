@@ -26,11 +26,18 @@ use tokio::sync::mpsc::UnboundedReceiver;
 static INIT_RX: OnceLock<Mutex<Option<UnboundedReceiver<CoreEvent>>>> = OnceLock::new();
 static INIT_CORE: OnceLock<Arc<AppCore>> = OnceLock::new();
 static INIT_START_HIDDEN: AtomicBool = AtomicBool::new(false);
+static INIT_TRAY_READY: AtomicBool = AtomicBool::new(true);
 
-pub fn set_bootstrap(core: Arc<AppCore>, rx: UnboundedReceiver<CoreEvent>, start_hidden: bool) {
+pub fn set_bootstrap(
+    core: Arc<AppCore>,
+    rx: UnboundedReceiver<CoreEvent>,
+    start_hidden: bool,
+    tray_ready: bool,
+) {
     let _ = INIT_CORE.set(core);
     let _ = INIT_RX.set(Mutex::new(Some(rx)));
     INIT_START_HIDDEN.store(start_hidden, Ordering::Release);
+    INIT_TRAY_READY.store(tray_ready, Ordering::Release);
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -115,8 +122,10 @@ pub enum Message {
     WindowOpened(window::Id),
     WindowRawHandle(u64),
     WindowResized(Size),
+    WindowMaximizedChecked(bool, Size),
     FlushWindowSize(u64),
     WindowCloseRequested(window::Id),
+    FinishExit,
     FileHovered,
     FileHoverLeft,
     FileDropped(PathBuf),
@@ -176,21 +185,27 @@ pub enum Message {
     // Auto-updater
     StartDeferredUpdateCheck,
     CheckForUpdate,
-    UpdateChecked(Result<Option<UpdateInfo>, String>),
+    UpdateChecked(Result<updater::UpdateCheckResult, String>),
     YtDlpChecked {
-        res: Result<Option<String>, String>,
+        res: Result<updater::YtDlpUpdateResult, String>,
         manual: bool,
     },
     ClearUpdateFlash(u64),
+    DismissUpdate,
+    DismissUpdateError,
     InstallUpdate,
+    ConfirmInstallUpdate,
+    CancelInstallUpdate,
     UpdateLaunched(Result<PathBuf, String>),
 }
 
 pub struct App {
     core: Arc<AppCore>,
     main_window: Option<window::Id>,
+    tray_ready: bool,
     win_width: f32,
     win_height: f32,
+    window_maximized: bool,
     resize_save_seq: u64,
     route: Route,
     dark: bool,
@@ -227,8 +242,13 @@ pub struct App {
     update_checking: bool,
     update_manual: bool,
     update_available: Option<UpdateInfo>,
+    update_dismissed_tag: Option<String>,
+    update_confirm_active: bool,
     update_installing: Option<f32>,
     update_error: Option<String>,
+    update_etag: Option<String>,
+    ytdlp_etag: Option<String>,
+    last_update_check_epoch: u64,
     update_flash: Option<(String, u64)>,
     update_flash_seq: u64,
 }
@@ -240,16 +260,31 @@ fn load_window_icon() -> Option<window::Icon> {
     window::icon::from_rgba(img.into_raw(), w, h).ok()
 }
 
-fn open_main_window(width: f32, height: f32) -> Task<Message> {
+fn clamp_to_work_area(width: f32, height: f32) -> (f32, f32) {
+    let (max_w, max_h) = hustfy_lib::state::primary_work_area()
+        .map(|(wa_w, wa_h)| (wa_w.max(820.0), wa_h.max(520.0)))
+        .unwrap_or((3840.0, 2160.0));
+    (width.clamp(820.0, max_w), height.clamp(520.0, max_h))
+}
+
+fn open_main_window(width: f32, height: f32) -> (window::Id, Task<Message>) {
+    let (w, h) = clamp_to_work_area(width, height);
     let settings = window::Settings {
-        size: Size::new(width.clamp(820.0, 3840.0), height.clamp(520.0, 2160.0)),
+        size: Size::new(w, h),
         min_size: Some(Size::new(820.0, 520.0)),
         exit_on_close_request: false,
         icon: load_window_icon(),
         ..Default::default()
     };
-    let (_id, task) = window::open(settings);
-    task.map(Message::WindowOpened)
+    let (id, task) = window::open(settings);
+    (id, task.map(Message::WindowOpened))
+}
+
+fn now_epoch_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 fn format_bytes(bytes: u64) -> String {
@@ -318,17 +353,19 @@ impl App {
         let cfg = hustfy_lib::state::lock_unpoison(&core.config).clone();
         let persisted_downloads = downloader::list_downloads(&core);
         let start_hidden = INIT_START_HIDDEN.load(Ordering::Acquire);
+        let tray_ready = INIT_TRAY_READY.load(Ordering::Acquire);
         let route = Route::from_str(&cfg.last_route);
 
-        let init_w = cfg.window_width;
-        let init_h = cfg.window_height;
+        let (init_w, init_h) = clamp_to_work_area(cfg.window_width, cfg.window_height);
 
         let image_ws = ImageWorkspace::new(Arc::clone(&core));
-        let app = Self {
+        let mut app = Self {
             core,
             main_window: None,
+            tray_ready,
             win_width: init_w,
             win_height: init_h,
+            window_maximized: cfg.window_maximized,
             resize_save_seq: 0,
             route,
             dark: cfg.theme != "light",
@@ -355,17 +392,24 @@ impl App {
             update_checking: false,
             update_manual: false,
             update_available: None,
+            update_dismissed_tag: None,
+            update_confirm_active: false,
             update_installing: None,
             update_error: None,
+            update_etag: cfg.update_etag,
+            ytdlp_etag: cfg.ytdlp_etag,
+            last_update_check_epoch: cfg.last_update_check_epoch,
             update_flash: None,
             update_flash_seq: 0,
         };
 
         let mut tasks: Vec<Task<Message>> = Vec::new();
-        if start_hidden {
+        if start_hidden && tray_ready {
             tray::trim_working_set();
         } else {
-            tasks.push(open_main_window(init_w, init_h));
+            let (id, open_task) = open_main_window(init_w, init_h);
+            app.main_window = Some(id);
+            tasks.push(open_task);
             if route == Route::Converter {
                 tasks.push(Task::perform(
                     converter::detect_engines(),
@@ -429,7 +473,30 @@ impl App {
         cfg.dl_threads = self.dl_threads;
         cfg.window_width = self.win_width;
         cfg.window_height = self.win_height;
+        cfg.window_maximized = self.window_maximized;
+        cfg.update_etag = self.update_etag.clone();
+        cfg.ytdlp_etag = self.ytdlp_etag.clone();
+        cfg.last_update_check_epoch = self.last_update_check_epoch;
         let _ = self.core.save_config(&cfg);
+    }
+
+    fn begin_graceful_exit(&self) -> Task<Message> {
+        self.save_config();
+        downloader::cancel_all_downloads(&self.core);
+        converter::cancel_all_conversions(&self.core);
+        Task::perform(
+            async {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            },
+            |_| Message::FinishExit,
+        )
+    }
+
+    fn has_active_work(&self) -> bool {
+        self.installing_tool.is_some()
+            || self.image_ws.is_installing_ai()
+            || self.downloads.iter().any(|d| d.status == "active")
+            || self.jobs.iter().any(|j| j.status == "converting")
     }
 
     fn office_ready(&self) -> bool {
@@ -464,29 +531,56 @@ impl App {
         match message {
             Message::WindowOpened(id) => {
                 self.main_window = Some(id);
-                window::raw_id::<Message>(id).map(Message::WindowRawHandle)
+                let mut tasks = vec![
+                    window::raw_id::<Message>(id).map(Message::WindowRawHandle),
+                    window::gain_focus(id),
+                ];
+                if self.window_maximized {
+                    tasks.push(window::maximize(id, true));
+                }
+                if self.route == Route::Converter && self.engines.is_empty() {
+                    tasks.push(Task::perform(
+                        converter::detect_engines(),
+                        Message::EnginesDetected,
+                    ));
+                }
+                if self.image_ws.has_active_tool() {
+                    tasks.push(self.image_ws.reload_active_previews().map(Message::Image));
+                }
+                Task::batch(tasks)
             }
             Message::WindowRawHandle(raw) => {
                 tray::apply_window_taskbar_icon(raw);
                 Task::none()
             }
             Message::WindowResized(size) => {
-                if size.width >= 820.0 && size.height >= 520.0 {
-                    let nw = size.width.clamp(820.0, 3840.0);
-                    let nh = size.height.clamp(520.0, 2160.0);
+                if let Some(id) = self.main_window {
+                    return window::is_maximized(id)
+                        .map(move |is_max| Message::WindowMaximizedChecked(is_max, size));
+                }
+                Task::none()
+            }
+            Message::WindowMaximizedChecked(is_max, size) => {
+                let mut dirty = self.window_maximized != is_max;
+                self.window_maximized = is_max;
+                if !is_max && size.width >= 820.0 && size.height >= 520.0 {
+                    let (nw, nh) = clamp_to_work_area(size.width, size.height);
                     if (self.win_width - nw).abs() > 1.0 || (self.win_height - nh).abs() > 1.0 {
                         self.win_width = nw;
                         self.win_height = nh;
-                        self.resize_save_seq = self.resize_save_seq.wrapping_add(1);
-                        let seq = self.resize_save_seq;
-                        return Task::perform(
-                            async move {
-                                tokio::time::sleep(Duration::from_millis(500)).await;
-                                seq
-                            },
-                            Message::FlushWindowSize,
-                        );
+                        dirty = true;
                     }
+                }
+                if dirty {
+                    self.resize_save_seq = self.resize_save_seq.wrapping_add(1);
+                    let seq = self.resize_save_seq;
+                    return Task::perform(
+                        async move {
+                            tokio::time::sleep(Duration::from_millis(500)).await;
+                            seq
+                        },
+                        Message::FlushWindowSize,
+                    );
                 }
                 Task::none()
             }
@@ -497,6 +591,9 @@ impl App {
                 Task::none()
             }
             Message::WindowCloseRequested(id) => {
+                if !self.tray_ready {
+                    return self.begin_graceful_exit();
+                }
                 if self.main_window == Some(id) {
                     self.main_window = None;
                 }
@@ -507,6 +604,7 @@ impl App {
                 tray::trim_working_set();
                 close_task
             }
+            Message::FinishExit => iced::exit(),
             Message::FileHovered => {
                 self.drag_hover = true;
                 Task::none()
@@ -524,13 +622,27 @@ impl App {
                 self.save_config();
                 let core = Arc::clone(&self.core);
                 let paths = vec![path.to_string_lossy().to_string()];
-                Task::perform(
+                let add_task = Task::perform(
                     converter::add_converter_files(core, paths),
                     Message::ConverterFilesAdded,
-                )
+                );
+                if self.engines.is_empty() {
+                    Task::batch([
+                        add_task,
+                        Task::perform(converter::detect_engines(), Message::EnginesDetected),
+                    ])
+                } else {
+                    add_task
+                }
             }
             Message::Core(ev) => match ev {
                 CoreEvent::DownloadUpdated(item) => {
+                    let exists = hustfy_lib::state::lock_unpoison(&self.core.downloads)
+                        .iter()
+                        .any(|d| d.id == item.id);
+                    if !exists {
+                        return Task::none();
+                    }
                     let prev_status = self
                         .downloads
                         .iter()
@@ -547,6 +659,12 @@ impl App {
                     Task::none()
                 }
                 CoreEvent::ConverterUpdated(job) => {
+                    let exists = hustfy_lib::state::lock_unpoison(&self.core.converter_jobs)
+                        .iter()
+                        .any(|j| j.id == job.id);
+                    if !exists {
+                        return Task::none();
+                    }
                     let prev_status = self
                         .jobs
                         .iter()
@@ -584,9 +702,11 @@ impl App {
                 }
                 CoreEvent::TrayShowWindow => {
                     if let Some(id) = self.main_window {
-                        Task::batch([window::minimize(id, false), window::gain_focus(id)])
+                        window::minimize(id, false).chain(window::gain_focus(id))
                     } else {
-                        open_main_window(self.win_width, self.win_height)
+                        let (id, open_task) = open_main_window(self.win_width, self.win_height);
+                        self.main_window = Some(id);
+                        open_task
                     }
                 }
                 CoreEvent::TrayOpenFolder => {
@@ -597,12 +717,7 @@ impl App {
                     Task::none()
                 }
                 CoreEvent::TrayToggleStartup(_enabled) => Task::none(),
-                CoreEvent::TrayQuit => {
-                    self.save_config();
-                    downloader::cancel_all_downloads(&self.core);
-                    converter::cancel_all_conversions(&self.core);
-                    iced::exit()
-                }
+                CoreEvent::TrayQuit => self.begin_graceful_exit(),
             },
 
             Message::SelectRoute(route) => {
@@ -711,14 +826,13 @@ impl App {
                 Task::none()
             }
             Message::ConfirmDownload => {
-                let Some(preview) = self.dl_preview.take() else {
+                let Some(preview) = self.dl_preview.clone() else {
                     return Task::none();
                 };
                 self.dl_error = None;
                 let fmt = self.dl_preview_format.clone();
                 let playlist = self.dl_playlist;
                 let threads = self.dl_threads;
-                self.dl_playlist = false;
                 let core = Arc::clone(&self.core);
                 Task::perform(
                     downloader::start_download_from_preview(core, preview, fmt, playlist, threads),
@@ -728,8 +842,17 @@ impl App {
             Message::DownloadStarted(res) => match res {
                 Ok(item) => {
                     self.dl_url.clear();
+                    self.dl_preview = None;
+                    self.dl_playlist = false;
                     self.dl_error = None;
-                    self.upsert_download(item);
+                    let already_finished = self
+                        .downloads
+                        .iter()
+                        .find(|d| d.id == item.id)
+                        .is_some_and(|d| matches!(d.status.as_str(), "done" | "error"));
+                    if !already_finished {
+                        self.upsert_download(item);
+                    }
                     Task::none()
                 }
                 Err(e) => {
@@ -826,13 +949,19 @@ impl App {
             Message::EnginesDetected(res) => match res {
                 Ok(list) => {
                     self.engines = list;
+                    let office = converter::detect_ms_office();
+                    let has_lo = hustfy_lib::state::find_binary("soffice").is_some();
+                    let has_ff = self
+                        .engines
+                        .iter()
+                        .any(|e| e.name == "FFmpeg" && e.ready);
                     for job in &mut self.jobs {
-                        job.engine_ready = self
-                            .engines
-                            .iter()
-                            .find(|e| e.name == job.engine)
-                            .map(|e| e.ready)
-                            .unwrap_or(job.engine == "Rust Native");
+                        job.engine_ready = match job.engine.as_str() {
+                            "Rust Native" => true,
+                            "FFmpeg" => has_ff,
+                            "Office" => has_lo || converter::office_ready_for_ext(&office, &job.from_ext),
+                            _ => false,
+                        };
                     }
                     Task::none()
                 }
@@ -952,10 +1081,20 @@ impl App {
                 {
                     return Task::none();
                 }
+                let now = now_epoch_secs();
+                if self.last_update_check_epoch > 0
+                    && now.saturating_sub(self.last_update_check_epoch) < 6 * 3600
+                {
+                    return Task::none();
+                }
                 self.update_checking = true;
                 self.update_manual = false;
                 let client = self.core.http_client.clone();
-                Task::perform(updater::check_for_update(client), Message::UpdateChecked)
+                let etag = self.update_etag.clone();
+                Task::perform(
+                    updater::check_for_update_cached(client, etag),
+                    Message::UpdateChecked,
+                )
             }
             Message::CheckForUpdate => {
                 if self.update_checking || self.update_installing.is_some() {
@@ -963,31 +1102,49 @@ impl App {
                 }
                 self.update_checking = true;
                 self.update_manual = true;
+                self.update_dismissed_tag = None;
+                self.update_confirm_active = false;
                 self.update_error = None;
                 self.update_flash = None;
                 let client = self.core.http_client.clone();
-                Task::perform(updater::check_for_update(client), Message::UpdateChecked)
+                let etag = self.update_etag.clone();
+                Task::perform(
+                    updater::check_for_update_cached(client, etag),
+                    Message::UpdateChecked,
+                )
             }
             Message::UpdateChecked(res) => {
                 let manual = self.update_manual;
                 self.update_manual = false;
                 match res {
-                    Ok(Some(info)) => {
-                        self.update_checking = false;
-                        self.update_available = Some(info);
-                        self.update_error = None;
-                        self.update_flash = None;
-                        Task::none()
-                    }
-                    Ok(None) => {
-                        self.update_available = None;
-                        let core = Arc::clone(&self.core);
-                        Task::perform(updater::check_and_update_ytdlp(core), move |yt_res| {
-                            Message::YtDlpChecked {
-                                res: yt_res,
-                                manual,
+                    Ok(chk) => {
+                        self.last_update_check_epoch = now_epoch_secs();
+                        if chk.etag.is_some() {
+                            self.update_etag = chk.etag;
+                        }
+                        self.save_config();
+                        if let Some(info) = chk.info {
+                            self.update_checking = false;
+                            if manual || self.update_dismissed_tag.as_deref() != Some(info.tag_name.as_str()) {
+                                self.update_available = Some(info);
                             }
-                        })
+                            self.update_error = None;
+                            self.update_flash = None;
+                            Task::none()
+                        } else {
+                            if !chk.not_modified {
+                                self.update_available = None;
+                            }
+                            let core = Arc::clone(&self.core);
+                            let yt_etag = self.ytdlp_etag.clone();
+                            Task::perform(
+                                updater::check_and_update_ytdlp_cached(core, yt_etag),
+                                move |yt_res| Message::YtDlpChecked {
+                                    res: yt_res,
+                                    manual,
+                                },
+                            )
+                        }
                     }
                     Err(e) => {
                         self.update_checking = false;
@@ -1000,9 +1157,19 @@ impl App {
             }
             Message::YtDlpChecked { res, manual } => {
                 self.update_checking = false;
+                if let Ok(ref yr) = res {
+                    if yr.etag.is_some() {
+                        self.ytdlp_etag = yr.etag.clone();
+                        self.save_config();
+                    }
+                }
                 if manual {
                     let tip = match res {
-                        Ok(Some(tag)) => format!("Up to date · v{} (yt-dlp {})", updater::CURRENT_VERSION, tag),
+                        Ok(yr) if yr.updated_tag.is_some() => format!(
+                            "Up to date · v{} (yt-dlp {})",
+                            updater::CURRENT_VERSION,
+                            yr.updated_tag.unwrap_or_default()
+                        ),
                         _ => format!("Up to date · v{}", updater::CURRENT_VERSION),
                     };
                     self.update_flash_seq = self.update_flash_seq.wrapping_add(1);
@@ -1024,13 +1191,39 @@ impl App {
                 }
                 Task::none()
             }
+            Message::DismissUpdate => {
+                if let Some(info) = self.update_available.take() {
+                    self.update_dismissed_tag = Some(info.tag_name);
+                }
+                self.update_confirm_active = false;
+                Task::none()
+            }
+            Message::DismissUpdateError => {
+                self.update_error = None;
+                Task::none()
+            }
             Message::InstallUpdate => {
+                if self.update_installing.is_some() || self.update_available.is_none() {
+                    return Task::none();
+                }
+                if self.has_active_work() {
+                    self.update_confirm_active = true;
+                    return Task::none();
+                }
+                self.update(Message::ConfirmInstallUpdate)
+            }
+            Message::CancelInstallUpdate => {
+                self.update_confirm_active = false;
+                Task::none()
+            }
+            Message::ConfirmInstallUpdate => {
                 if self.update_installing.is_some() {
                     return Task::none();
                 }
                 let Some(info) = self.update_available.clone() else {
                     return Task::none();
                 };
+                self.update_confirm_active = false;
                 self.update_installing = Some(0.0);
                 self.update_error = None;
                 let core = Arc::clone(&self.core);
@@ -1044,12 +1237,7 @@ impl App {
                 Task::none()
             }
             Message::UpdateLaunched(res) => match res {
-                Ok(_) => {
-                    self.save_config();
-                    downloader::cancel_all_downloads(&self.core);
-                    converter::cancel_all_conversions(&self.core);
-                    iced::exit()
-                }
+                Ok(_) => self.begin_graceful_exit(),
                 Err(e) => {
                     self.update_installing = None;
                     self.update_error = Some(e);
@@ -1278,15 +1466,80 @@ impl App {
                 .width(Length::Fill),
             );
         } else if let Some(info) = &self.update_available {
+            let notes_snippet: String = info
+                .release_notes
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty() && !l.starts_with('#'))
+                .take(3)
+                .collect::<Vec<_>>()
+                .join("\n");
+            let mut upd_card = Column::new().spacing(6).width(Length::Fill);
+            upd_card = upd_card.push(
+                row![
+                    text(format!("New: {}", info.tag_name))
+                        .size(12.0)
+                        .color(p.text)
+                        .width(Length::Fill),
+                    button(icons::close(10.0, p.muted))
+                        .on_press(Message::DismissUpdate)
+                        .padding(Padding::from([2, 4]))
+                        .style(theme::ghost_btn_style(p)),
+                ]
+                .align_y(Alignment::Center),
+            );
+            if !notes_snippet.is_empty() {
+                upd_card = upd_card.push(text(notes_snippet).size(10.5).color(p.muted));
+            }
+            if self.update_confirm_active {
+                upd_card = upd_card
+                    .push(text("Active tasks will be stopped.").size(10.5).color(p.error_fg))
+                    .push(
+                        row![
+                            button(text("Confirm").size(11.5))
+                                .on_press(Message::ConfirmInstallUpdate)
+                                .padding(Padding::from([6, 10]))
+                                .width(Length::Fill)
+                                .style(theme::primary_btn_style(p)),
+                            button(text("Cancel").size(11.5))
+                                .on_press(Message::CancelInstallUpdate)
+                                .padding(Padding::from([6, 10]))
+                                .style(theme::secondary_btn_style(p)),
+                        ]
+                        .spacing(6),
+                    );
+            } else {
+                upd_card = upd_card.push(
+                    button(text(format!("Update to {}", info.tag_name)).size(12.0))
+                        .on_press(Message::InstallUpdate)
+                        .padding(Padding::from([7, 12]))
+                        .width(Length::Fill)
+                        .style(theme::primary_btn_style(p)),
+                );
+            }
             col = col.push(
-                button(text(format!("Update to {}", info.tag_name)).size(12.0))
-                    .on_press(Message::InstallUpdate)
-                    .padding(Padding::from([8, 12]))
+                container(upd_card)
+                    .padding(Padding::from([10, 10]))
                     .width(Length::Fill)
-                    .style(theme::primary_btn_style(p)),
+                    .style(theme::card_style(p)),
             );
         } else if let Some(err) = &self.update_error {
-            col = col.push(text(err.as_str()).size(10.5).color(p.error_fg));
+            col = col.push(
+                container(
+                    row![
+                        text(err.as_str()).size(10.5).color(p.error_fg).width(Length::Fill),
+                        button(icons::close(10.0, p.error_fg))
+                            .on_press(Message::DismissUpdateError)
+                            .padding(Padding::from([2, 4]))
+                            .style(theme::ghost_btn_style(p)),
+                    ]
+                    .spacing(4)
+                    .align_y(Alignment::Center),
+                )
+                .padding(Padding::from([6, 8]))
+                .width(Length::Fill)
+                .style(theme::error_box_style(p)),
+            );
         }
 
         container(col)
@@ -1298,7 +1551,11 @@ impl App {
 
     fn view_downloads(&self, p: theme::Palette) -> Element<'_, Message> {
         let active_count = self.downloads.iter().filter(|d| d.status == "active").count();
-        let queued_count = self.downloads.iter().filter(|d| d.status == "queued").count();
+        let active_tab_count = self
+            .downloads
+            .iter()
+            .filter(|d| matches!(d.status.as_str(), "active" | "queued" | "paused"))
+            .count();
         let total_speed: f64 = self
             .downloads
             .iter()
@@ -1372,7 +1629,7 @@ impl App {
                     p,
                     self.dl_filter == DownloadFilter::All
                 )),
-            button(text(format!("Active ({})", active_count + queued_count)).size(12.0))
+            button(text(format!("Active ({})", active_tab_count)).size(12.0))
                 .on_press(Message::SetDownloadFilter(DownloadFilter::Active))
                 .padding(Padding::from([5, 11]))
                 .style(theme::filter_btn_style(
@@ -1505,13 +1762,7 @@ impl App {
                     Some(d) if *d > 0 => format!("{} · {}", site, format_duration(*d)),
                     _ => site.clone(),
                 };
-                let mut controls = row![
-                    column![
-                        text(title.as_str()).size(13.5).color(p.text),
-                        text(meta).size(11.5).color(p.muted),
-                    ]
-                    .spacing(3)
-                    .width(Length::Fill),
+                let mut action_row = row![
                     pick_list(
                         formats.clone(),
                         Some(self.dl_preview_format.clone()),
@@ -1537,7 +1788,7 @@ impl App {
                 .align_y(Alignment::Center);
 
                 if *has_playlist {
-                    controls = controls.push(
+                    action_row = action_row.push(
                         button(text("Playlist").size(12.0))
                             .on_press(Message::TogglePlaylist)
                             .padding(Padding::from([7, 11]))
@@ -1545,7 +1796,7 @@ impl App {
                     );
                 }
 
-                controls = controls
+                action_row = action_row
                     .push(
                         button(text("Download").size(12.5))
                             .on_press(Message::ConfirmDownload)
@@ -1558,7 +1809,33 @@ impl App {
                             .padding(Padding::from([7, 8]))
                             .style(theme::ghost_btn_style(p)),
                     );
-                controls
+
+                let title_col = column![
+                    text(title.as_str())
+                        .size(13.5)
+                        .color(p.text)
+                        .wrapping(text::Wrapping::WordOrGlyph),
+                    text(meta).size(11.5).color(p.muted),
+                ]
+                .spacing(3)
+                .width(Length::Fill);
+
+                let inner: Element<'a, Message> = if self.win_width < 980.0 {
+                    column![title_col, action_row]
+                        .spacing(8)
+                        .width(Length::Fill)
+                        .into()
+                } else {
+                    row![title_col, action_row]
+                        .spacing(8)
+                        .align_y(Alignment::Center)
+                        .into()
+                };
+                return container(inner)
+                    .padding(Padding::from([12, 14]))
+                    .width(Length::Fill)
+                    .style(theme::card_style(p))
+                    .into();
             }
         };
 
@@ -1655,7 +1932,10 @@ impl App {
             };
             let done_row = row![
                 column![
-                    text(item.title.as_str()).size(13.5).color(p.text),
+                    text(item.title.as_str())
+                        .size(13.5)
+                        .color(p.text)
+                        .wrapping(text::Wrapping::WordOrGlyph),
                     text(summary).size(11.5).color(p.muted),
                 ]
                 .spacing(3)
@@ -1676,6 +1956,7 @@ impl App {
             text(item.title.as_str())
                 .size(13.5)
                 .color(p.text)
+                .wrapping(text::Wrapping::WordOrGlyph)
                 .width(Length::Fill),
             actions,
         ]
@@ -1842,14 +2123,13 @@ impl App {
             content = content.push(space::vertical().height(Length::Fill));
         }
 
-        // Subtle bottom-right note ONLY when neither MS Office nor LibreOffice is present (or while installing LibreOffice)
-        let installing_lo = self.installing_tool.as_deref() == Some("LibreOffice")
-            || self.installing_tool.as_deref() == Some("Office");
-        if installing_lo {
+        // Show install progress for Office/LibreOffice/FFmpeg; show LibreOffice hint when Office is missing.
+        if let Some(ref tool) = self.installing_tool {
             let note = row![
                 space::horizontal(),
                 text(format!(
-                    "{} {:.0}%",
+                    "{} · {} {:.0}%",
+                    tool,
                     self.tool_install_stage,
                     self.tool_install_progress.clamp(0.0, 100.0)
                 ))
@@ -1964,22 +2244,40 @@ impl App {
         .spacing(8)
         .align_y(Alignment::Center);
 
+        let target_widget: Element<'_, Message> =
+            if matches!(job.status.as_str(), "converting" | "queued") {
+                container(text(job.to_ext.to_uppercase()).size(12.0).color(p.muted))
+                    .padding(Padding::from([6, 10]))
+                    .width(92)
+                    .style(theme::card_style(p))
+                    .into()
+            } else {
+                pick_list(target_options, selected_target, move |upper| {
+                    Message::SetConverterTarget {
+                        id: id_for_pick.clone(),
+                        target: upper.to_ascii_lowercase(),
+                    }
+                })
+                .text_size(12.0)
+                .padding(Padding::from([6, 10]))
+                .width(92)
+                .style(theme::pick_style(p))
+                .menu_style(theme::menu_style(p))
+                .into()
+            };
+
         let main_row = row![
-            column![text(job.name.as_str()).size(13.0).color(p.text), meta_row]
-                .spacing(3)
-                .width(Length::Fill),
+            column![
+                text(job.name.as_str())
+                    .size(13.0)
+                    .color(p.text)
+                    .wrapping(text::Wrapping::WordOrGlyph),
+                meta_row
+            ]
+            .spacing(3)
+            .width(Length::Fill),
             text("to").size(12.0).color(p.muted),
-            pick_list(target_options, selected_target, move |upper| {
-                Message::SetConverterTarget {
-                    id: id_for_pick.clone(),
-                    target: upper.to_ascii_lowercase(),
-                }
-            })
-            .text_size(12.0)
-            .padding(Padding::from([6, 10]))
-            .width(92)
-            .style(theme::pick_style(p))
-            .menu_style(theme::menu_style(p)),
+            target_widget,
             action_btn,
             button(icons::close(12.0, p.muted))
                 .on_press(Message::RemoveConverterJob(job.id.clone()))

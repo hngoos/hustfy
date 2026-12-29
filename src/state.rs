@@ -8,10 +8,240 @@ use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
+
+/// Win32 Job Object with `KILL_ON_JOB_CLOSE` so spawned child process trees die immediately
+/// when dropped (cancel, timeout, or app exit) instead of leaving orphan zombies.
+#[cfg(windows)]
+pub struct ScopedJob(isize);
+
+#[cfg(windows)]
+impl ScopedJob {
+    pub fn new() -> Option<Self> {
+        use std::ffi::c_void;
+
+        #[repr(C)]
+        struct IoCounters {
+            read_op_count: u64,
+            write_op_count: u64,
+            other_op_count: u64,
+            read_transfer_count: u64,
+            write_transfer_count: u64,
+            other_transfer_count: u64,
+        }
+        #[repr(C)]
+        struct JobObjectBasicLimitInformation {
+            per_process_user_time_limit: i64,
+            per_job_user_time_limit: i64,
+            limit_flags: u32,
+            minimum_working_set_size: usize,
+            maximum_working_set_size: usize,
+            active_process_limit: u32,
+            affinity: usize,
+            priority_class: u32,
+            scheduling_class: u32,
+        }
+        #[repr(C)]
+        struct JobObjectExtendedLimitInformation {
+            basic: JobObjectBasicLimitInformation,
+            io_info: IoCounters,
+            process_memory_limit: usize,
+            job_memory_limit: usize,
+            peak_process_memory_used: usize,
+            peak_job_memory_used: usize,
+        }
+
+        const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION: i32 = 9;
+        const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn CreateJobObjectW(attrs: *const c_void, name: *const u16) -> *mut c_void;
+            fn SetInformationJobObject(
+                job: *mut c_void,
+                info_class: i32,
+                info: *const c_void,
+                info_len: u32,
+            ) -> i32;
+            fn CloseHandle(handle: *mut c_void) -> i32;
+        }
+
+        unsafe {
+            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if job.is_null() {
+                return None;
+            }
+            let mut info: JobObjectExtendedLimitInformation = std::mem::zeroed();
+            info.basic.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let ok = SetInformationJobObject(
+                job,
+                JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+                &info as *const _ as *const c_void,
+                std::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
+            );
+            if ok == 0 {
+                let _ = CloseHandle(job);
+                return None;
+            }
+            Some(Self(job as isize))
+        }
+    }
+
+    pub fn assign_handle(&self, raw_handle: isize) -> bool {
+        use std::ffi::c_void;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn AssignProcessToJobObject(job: *mut c_void, process: *mut c_void) -> i32;
+        }
+        unsafe { AssignProcessToJobObject(self.0 as *mut c_void, raw_handle as *mut c_void) != 0 }
+    }
+}
+
+#[cfg(windows)]
+impl Default for ScopedJob {
+    fn default() -> Self {
+        Self::new().unwrap_or(Self(0))
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ScopedJob {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            #[link(name = "kernel32")]
+            extern "system" {
+                fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
+            }
+            unsafe {
+                let _ = CloseHandle(self.0 as *mut std::ffi::c_void);
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub struct ScopedJob;
+
+#[cfg(not(windows))]
+impl ScopedJob {
+    pub fn new() -> Option<Self> {
+        None
+    }
+    pub fn assign_handle(&self, _raw_handle: isize) -> bool {
+        false
+    }
+}
+
+#[cfg(windows)]
+static APP_JOB: OnceLock<Option<ScopedJob>> = OnceLock::new();
+
+#[cfg(windows)]
+pub fn assign_to_app_job(raw_handle: isize) {
+    if let Some(job) = APP_JOB.get_or_init(ScopedJob::new) {
+        if job.0 != 0 {
+            let _ = job.assign_handle(raw_handle);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn assign_to_app_job(_raw_handle: isize) {}
+
+/// Attaches a `std::process::Child` to both the app-wide job and an optional local scoped job.
+pub fn attach_child_jobs(child: &std::process::Child, local: Option<&ScopedJob>) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        let h = child.as_raw_handle() as isize;
+        assign_to_app_job(h);
+        if let Some(j) = local {
+            let _ = j.assign_handle(h);
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (child, local);
+    }
+}
+
+/// Attaches a `tokio::process::Child` to both the app-wide job and an optional local scoped job.
+pub fn attach_tokio_child_jobs(child: &tokio::process::Child, local: Option<&ScopedJob>) {
+    #[cfg(windows)]
+    {
+        if let Some(h) = child.raw_handle() {
+            assign_to_app_job(h as isize);
+            if let Some(j) = local {
+                let _ = j.assign_handle(h as isize);
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (child, local);
+    }
+}
+
+#[cfg(windows)]
+pub fn primary_work_area() -> Option<(f32, f32)> {
+    use std::ffi::c_void;
+    #[repr(C)]
+    struct Rect {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
+    const SPI_GETWORKAREA: u32 = 0x0030;
+    #[link(name = "user32")]
+    extern "system" {
+        fn SystemParametersInfoW(
+            ui_action: u32,
+            ui_param: u32,
+            pv_param: *mut c_void,
+            f_win_ini: u32,
+        ) -> i32;
+    }
+    unsafe {
+        let mut r = Rect {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        if SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut r as *mut _ as *mut c_void, 0) != 0 {
+            let w = (r.right - r.left) as f32;
+            let h = (r.bottom - r.top) as f32;
+            if w >= 640.0 && h >= 480.0 {
+                return Some((w, h));
+            }
+        }
+        None
+    }
+}
+
+#[cfg(not(windows))]
+pub fn primary_work_area() -> Option<(f32, f32)> {
+    None
+}
+
+/// RAII guard tracking active `yt-dlp` subprocesses so the updater never swaps the exe mid-run.
+pub struct YtDlpUseGuard(Arc<AtomicUsize>);
+
+impl YtDlpUseGuard {
+    pub fn enter(counter: &Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self(Arc::clone(counter))
+    }
+}
+
+impl Drop for YtDlpUseGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 /// Acquires a mutex while recovering from poisoned state instead of cascading panics.
 pub fn lock_unpoison<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -89,19 +319,26 @@ pub fn copy_bounded<R: Read, W: Write>(
     Ok(copied)
 }
 
-/// Runs a subprocess with a wall-clock timeout and concurrent stdout/stderr draining.
-pub fn run_command_with_timeout(
+/// Runs a subprocess with a wall-clock timeout, optional cooperative cancel flag,
+/// Win32 Job Object tree cleanup, and concurrent stdout/stderr draining.
+pub fn run_command_with_timeout_cancel(
     cmd: &mut std::process::Command,
     timeout: Duration,
     label: &str,
+    cancel: Option<&Arc<AtomicBool>>,
 ) -> Result<std::process::Output, String> {
+    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        return Err("Cancelled".into());
+    }
     cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
 
+    let local_job = ScopedJob::new();
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("Failed to start {}: {}", label, e))?;
+    attach_child_jobs(&child, local_job.as_ref());
 
     let out_reader = child.stdout.take().map(|mut s| {
         std::thread::spawn(move || {
@@ -120,26 +357,37 @@ pub fn run_command_with_timeout(
 
     let deadline = Instant::now() + timeout;
     let status = loop {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            let _ = child.kill();
+            let _ = child.wait();
+            drop(local_job);
+            drop(out_reader);
+            drop(err_reader);
+            return Err("Cancelled".into());
+        }
         match child.try_wait() {
             Ok(Some(st)) => break st,
             Ok(None) => {
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
+                    drop(local_job);
                     drop(out_reader);
                     drop(err_reader);
                     return Err(format!("{} timed out after {}s", label, timeout.as_secs()));
                 }
-                std::thread::sleep(Duration::from_millis(100));
+                std::thread::sleep(Duration::from_millis(50));
             }
             Err(e) => {
                 let _ = child.kill();
                 let _ = child.wait();
+                drop(local_job);
                 return Err(format!("{} wait error: {}", label, e));
             }
         }
     };
 
+    drop(local_job);
     let stdout = out_reader
         .and_then(|h| h.join().ok())
         .unwrap_or_default();
@@ -151,6 +399,15 @@ pub fn run_command_with_timeout(
         stdout,
         stderr,
     })
+}
+
+/// Runs a subprocess with a wall-clock timeout and concurrent stdout/stderr draining.
+pub fn run_command_with_timeout(
+    cmd: &mut std::process::Command,
+    timeout: Duration,
+    label: &str,
+) -> Result<std::process::Output, String> {
+    run_command_with_timeout_cancel(cmd, timeout, label, None)
 }
 
 fn find_in_path(exe_name: &str) -> Option<PathBuf> {
@@ -336,12 +593,25 @@ pub fn is_dev_target_dir(dir: &Path) -> bool {
     })
 }
 
+fn dir_is_writable(dir: &Path) -> bool {
+    if fs::create_dir_all(dir).is_err() {
+        return false;
+    }
+    let probe = dir.join(format!(".hustfy-write-probe-{}", std::process::id()));
+    let ok = File::create(&probe).is_ok();
+    let _ = fs::remove_file(&probe);
+    ok
+}
+
 pub fn resolve_data_dir() -> PathBuf {
     if let Some(dir) = exe_dir() {
         if !is_dev_target_dir(&dir)
             && (dir.join("data").is_dir() || dir.join("hustfy.portable").is_file())
         {
-            return dir.join("data");
+            let cand = dir.join("data");
+            if dir_is_writable(&cand) {
+                return cand;
+            }
         }
     }
     ProjectDirs::from("com", "hustfy", "desktop")
@@ -353,7 +623,7 @@ pub fn resolve_tools_dir(app_data_dir: &Path) -> PathBuf {
     if let Some(dir) = exe_dir() {
         if !is_dev_target_dir(&dir) {
             let cand = dir.join("tools");
-            if cand.is_dir() || fs::create_dir_all(&cand).is_ok() {
+            if dir_is_writable(&cand) {
                 return cand;
             }
         }
@@ -391,6 +661,14 @@ pub struct AppConfig {
     pub window_width: f32,
     #[serde(default = "AppConfig::default_window_height")]
     pub window_height: f32,
+    #[serde(default)]
+    pub window_maximized: bool,
+    #[serde(default)]
+    pub update_etag: Option<String>,
+    #[serde(default)]
+    pub ytdlp_etag: Option<String>,
+    #[serde(default)]
+    pub last_update_check_epoch: u64,
 }
 
 impl AppConfig {
@@ -463,16 +741,26 @@ impl Default for AppConfig {
             dl_threads: 0,
             window_width: Self::default_window_width(),
             window_height: Self::default_window_height(),
+            window_maximized: false,
+            update_etag: None,
+            ytdlp_etag: None,
+            last_update_check_epoch: 0,
         }
     }
 }
 
+pub type DlCancelMap = Arc<Mutex<HashMap<String, (u64, watch::Sender<bool>)>>>;
+
 pub struct AppCore {
     pub config: Mutex<AppConfig>,
     pub http_client: reqwest::Client,
+    /// Dedicated HTTP client with auto-gzip disabled so `Range`, `Content-Length`, and `.gz` stay exact.
+    pub download_client: reqwest::Client,
     pub downloads: Arc<Mutex<Vec<DownloadItem>>>,
-    pub dl_cancels: Arc<Mutex<HashMap<String, watch::Sender<bool>>>>,
+    pub dl_cancels: DlCancelMap,
     pub dl_runtime: Arc<Mutex<HashMap<String, DownloadRuntime>>>,
+    pub ytdlp_in_use: Arc<AtomicUsize>,
+    pub persist_lock: Arc<Mutex<()>>,
     pub converter_jobs: Arc<Mutex<Vec<ConverterJob>>>,
     pub conv_cancels: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
     pub app_data_dir: PathBuf,
@@ -483,7 +771,12 @@ pub fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    let tmp = PathBuf::from(format!("{}.tmp", path.display()));
+    let tmp = PathBuf::from(format!(
+        "{}.{}.{}.tmp",
+        path.display(),
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    ));
     {
         let mut f = File::create(&tmp).map_err(|e| e.to_string())?;
         f.write_all(bytes).map_err(|e| e.to_string())?;
@@ -544,14 +837,28 @@ impl AppCore {
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
 
+        let download_client = reqwest::Client::builder()
+            .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+            .no_gzip()
+            .tcp_nodelay(true)
+            .pool_max_idle_per_host(32)
+            .pool_idle_timeout(Duration::from_secs(60))
+            .connect_timeout(Duration::from_secs(20))
+            .read_timeout(Duration::from_secs(30))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+
         let (items, runtimes) = load_persisted_downloads(&app_data_dir);
 
         Self {
             config: Mutex::new(config),
             http_client,
+            download_client,
             downloads: Arc::new(Mutex::new(items)),
             dl_cancels: Arc::new(Mutex::new(HashMap::new())),
             dl_runtime: Arc::new(Mutex::new(runtimes)),
+            ytdlp_in_use: Arc::new(AtomicUsize::new(0)),
+            persist_lock: Arc::new(Mutex::new(())),
             converter_jobs: Arc::new(Mutex::new(Vec::new())),
             conv_cancels: Arc::new(Mutex::new(HashMap::new())),
             app_data_dir,
@@ -596,6 +903,7 @@ mod tests {
             dl_threads: 12,
             window_width: f32::NAN,
             window_height: 99999.0,
+            ..Default::default()
         }
         .normalize();
         assert_eq!(cfg.theme, "dark");

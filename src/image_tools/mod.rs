@@ -726,7 +726,18 @@ mod tests {
 
         let src_gif = make_sample_gif(dir.path(), "anim.gif");
         let c_gif = optimize::compress_gif(&src_gif, &out, 64, 75).unwrap();
-        assert!(c_gif.detail.starts_with("3 frames"), "detail={}", c_gif.detail);
+        assert!(
+            c_gif.detail.starts_with("3 frames") || c_gif.detail.contains("64 colors"),
+            "detail={}",
+            c_gif.detail
+        );
+        let gif_dec = image::codecs::gif::GifDecoder::new(std::io::BufReader::new(
+            File::open(&c_gif.output_path).unwrap(),
+        ))
+        .unwrap();
+        let out_frames: Vec<_> =
+            image::AnimationDecoder::into_frames(gif_dec).collect::<Result<Vec<_>, _>>().unwrap();
+        assert_eq!(out_frames.len(), 3, "compressed GIF must keep 3 frames");
 
         let svg_path = dir.path().join("raw.svg");
         fs::write(
@@ -1153,12 +1164,19 @@ mod tests {
         let core = Arc::new(crate::state::AppCore {
             config: Mutex::new(crate::state::AppConfig::default()),
             http_client: reqwest::Client::builder()
-                .user_agent("Hustfy-Live-AI-Test/1.1.6")
+                .user_agent("Hustfy-Live-AI-Test/1.2.0")
+                .build()
+                .unwrap(),
+            download_client: reqwest::Client::builder()
+                .user_agent("Hustfy-Live-AI-Test/1.2.0")
+                .no_gzip()
                 .build()
                 .unwrap(),
             downloads: Arc::new(Mutex::new(Vec::new())),
             dl_cancels: Arc::new(Mutex::new(HashMap::new())),
             dl_runtime: Arc::new(Mutex::new(HashMap::new())),
+            ytdlp_in_use: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            persist_lock: Arc::new(Mutex::new(())),
             converter_jobs: Arc::new(Mutex::new(Vec::new())),
             conv_cancels: Arc::new(Mutex::new(HashMap::new())),
             app_data_dir: data_dir.clone(),
@@ -1301,5 +1319,95 @@ mod tests {
         );
 
         ai_ocr::clear_rembg_session();
+    }
+
+    #[test]
+    fn phase5_fixes_crop_redact_exif_nfc_base64_pdf_and_animated_gif() {
+        use base64::Engine;
+        use image::AnimationDecoder;
+
+        // 1) Crop extreme edge inputs never panic.
+        let tiny = DynamicImage::ImageRgba8(ImageBuffer::from_pixel(10, 10, Rgba([255, 0, 0, 255])));
+        let c1 = geometry::apply_crop_img(&tiny, 0.999, 0.999, 0.001, 0.001, false);
+        assert!(c1.width() >= 1 && c1.height() >= 1);
+        let c2 = geometry::apply_crop_img(&tiny, 0.985, 0.985, 0.9, 0.9, true);
+        assert!(c2.width() >= 1 && c2.height() >= 1);
+
+        // 2) Blur/Redact scales with resolution and replaces alpha instead of overlaying.
+        let hi_res = ImageBuffer::from_fn(1520, 400, |x, _y| {
+            if (x / 10) % 2 == 0 {
+                Rgba([255, 255, 255, 180])
+            } else {
+                Rgba([0, 0, 0, 180])
+            }
+        });
+        let redacted = edit::apply_redactions_img(
+            &DynamicImage::ImageRgba8(hi_res),
+            &[edit::RedactBox {
+                x: 0.1,
+                y: 0.1,
+                w: 0.4,
+                h: 0.6,
+                kind: edit::RedactKind::Blur,
+                strength: 12,
+            }],
+        )
+        .to_rgba8();
+        let px_mid = redacted.get_pixel(450, 160).0;
+        assert!(px_mid[3] < 200, "blur must replace alpha, not darken via overlay: a={}", px_mid[3]);
+
+        // 3) Lossless JPEG EXIF strip drops APP1 + COM while keeping APP0, APP2 ICC, and SOS verbatim.
+        let mut fake_jpg = Vec::new();
+        fake_jpg.extend_from_slice(&[0xFF, 0xD8]); // SOI
+        fake_jpg.extend_from_slice(&[0xFF, 0xE0, 0x00, 0x04, 0x4A, 0x46]); // APP0
+        fake_jpg.extend_from_slice(&[0xFF, 0xE1, 0x00, 0x06, b'E', b'x', b'i', b'f']); // APP1
+        fake_jpg.extend_from_slice(&[0xFF, 0xE2, 0x00, 0x05, b'I', b'C', b'C']); // APP2
+        fake_jpg.extend_from_slice(&[0xFF, 0xFE, 0x00, 0x04, b'H', b'i']); // COM
+        let sos_tail = [0xFF, 0xDA, 0x00, 0x04, 0x11, 0x22, 0xAA, 0xBB, 0xFF, 0xD9];
+        fake_jpg.extend_from_slice(&sos_tail);
+        let stripped = optimize::strip_jpeg_metadata_lossless(&fake_jpg).unwrap();
+        assert!(!stripped.windows(4).any(|w| w == b"Exif"));
+        assert!(!stripped.windows(2).any(|w| w == b"Hi"));
+        assert!(stripped.windows(3).any(|w| w == b"ICC"));
+        assert!(stripped.ends_with(&sos_tail));
+
+        // 4) Vietnamese NFD -> NFC normalization (including reversed mark order & double accents).
+        let nfd = "E\u{0302}\u{0301} A\u{0301}\u{0302} O\u{0302}\u{0309} u\u{031B}\u{0323}";
+        assert_eq!(edit::normalize_vietnamese_nfc(nfd), "Ế Ấ Ổ ự");
+
+        // 5) Base64 HTML/CSS unwrap + rejects non-image payloads.
+        let dir = tempdir().unwrap();
+        let png_bytes = encode_image_bytes(&tiny, "png", 100).unwrap();
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&png_bytes);
+        let html_in = format!("<img src=\"data:image/png;base64,{}\" alt=\"x\" />", b64);
+        let dec1 = utilities::decode_base64_to_image(&html_in, dir.path()).unwrap();
+        assert!(dec1.is_file());
+        let css_in = format!("background-image: url(\"data:image/png;base64,{}\");", b64);
+        let dec2 = utilities::decode_base64_to_image(&css_in, dir.path()).unwrap();
+        assert!(dec2.is_file());
+        let bad_b64 = base64::engine::general_purpose::STANDARD.encode(b"not an image at all");
+        assert!(utilities::decode_base64_to_image(&bad_b64, dir.path()).is_err());
+
+        // 6) PDF render dimension clamp preserves aspect ratio under 8192px cap.
+        let (pw, ph) = pdf_gif::clamp_pdf_render_dims(1000.0, 500.0, 20.0);
+        assert_eq!(pw, 8192);
+        assert_eq!(ph, 4096);
+
+        // 7) RotateFlip preserves multi-frame animated GIF.
+        let gif_in = dir.path().join("anim.gif");
+        {
+            let mut f = File::create(&gif_in).unwrap();
+            let mut enc = gif::Encoder::new(&mut f, 8, 4, &[]).unwrap();
+            enc.set_repeat(gif::Repeat::Infinite).unwrap();
+            let mut f1 = [255u8, 0, 0, 255].repeat(32);
+            let mut f2 = [0u8, 255, 0, 255].repeat(32);
+            enc.write_frame(&gif::Frame::from_rgba_speed(8, 4, &mut f1, 10)).unwrap();
+            enc.write_frame(&gif::Frame::from_rgba_speed(8, 4, &mut f2, 10)).unwrap();
+        }
+        let rot_gif = geometry::rotate_flip_image(&gif_in, dir.path(), 90, false, false, Some("original")).unwrap();
+        let dec = image::codecs::gif::GifDecoder::new(std::io::BufReader::new(File::open(&rot_gif).unwrap())).unwrap();
+        let frames: Vec<_> = dec.into_frames().collect::<Result<Vec<_>, _>>().unwrap();
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0].buffer().dimensions(), (4, 8));
     }
 }

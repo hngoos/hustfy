@@ -79,8 +79,15 @@ pub fn resize_image(
                         let delay_cs = (num.checked_div(den).unwrap_or(100) as f32 / 10.0)
                             .round()
                             .max(2.0) as u16;
-                        let mut px = DynamicImage::ImageRgba8(fr.into_buffer())
-                            .resize_exact(nw_u16 as u32, nh_u16 as u32, FilterType::Lanczos3)
+                        let frame_buf = fr.into_buffer();
+                        let has_alpha = frame_buf.pixels().any(|p| p[3] < 255);
+                        let filter = if has_alpha {
+                            FilterType::Triangle
+                        } else {
+                            FilterType::Lanczos3
+                        };
+                        let mut px = DynamicImage::ImageRgba8(frame_buf)
+                            .resize_exact(nw_u16 as u32, nh_u16 as u32, filter)
                             .to_rgba8()
                             .into_raw();
                         let mut gf = gif::Frame::from_rgba_speed(nw_u16, nh_u16, &mut px, 12);
@@ -164,10 +171,10 @@ pub fn apply_crop_img(
 ) -> DynamicImage {
     let iw = img.width().max(1);
     let ih = img.height().max(1);
-    let nx = norm_x.clamp(0.0, 0.99);
-    let ny = norm_y.clamp(0.0, 0.99);
-    let nw = norm_w.clamp(0.01, 1.0 - nx);
-    let nh = norm_h.clamp(0.01, 1.0 - ny);
+    let nx = norm_x.clamp(0.0, 0.985);
+    let ny = norm_y.clamp(0.0, 0.985);
+    let nw = norm_w.clamp(0.01, (1.0 - nx).max(0.01));
+    let nh = norm_h.clamp(0.01, (1.0 - ny).max(0.01));
 
     let x = ((nx * iw as f32).round() as u32).min(iw - 1);
     let y = ((ny * ih as f32).round() as u32).min(ih - 1);
@@ -224,20 +231,7 @@ pub fn rotate_flip_image(
     flip_v: bool,
     out_ext: Option<&str>,
 ) -> Result<PathBuf, String> {
-    let mut img = load_image_oriented(input)?;
     let norm_deg = rotate_deg.rem_euclid(360);
-    img = match norm_deg {
-        90 => img.rotate90(),
-        180 => img.rotate180(),
-        270 => img.rotate270(),
-        _ => img,
-    };
-    if flip_h {
-        img = img.fliph();
-    }
-    if flip_v {
-        img = img.flipv();
-    }
     let src_ext = input
         .extension()
         .and_then(|s| s.to_str())
@@ -251,9 +245,97 @@ pub fn rotate_flip_image(
             _ => "png".into(),
         },
     };
+
+    if src_ext == "gif" && final_ext == "gif" {
+        if let Ok(file) = File::open(input) {
+            if let Ok(dec) = GifDecoder::new(BufReader::new(file)) {
+                let mut iter = dec.into_frames();
+                if let (Some(Ok(f1)), Some(Ok(f2))) = (iter.next(), iter.next()) {
+                    let out_path =
+                        image_output_path(out_dir, &source_stem(input), "rotated", "gif");
+                    fs::create_dir_all(out_dir).map_err(|e| e.to_string())?;
+                    let first_transformed =
+                        transform_frame(f1.buffer().clone(), norm_deg, flip_h, flip_v);
+                    let w_u16 = first_transformed.width().clamp(1, u16::MAX as u32) as u16;
+                    let h_u16 = first_transformed.height().clamp(1, u16::MAX as u32) as u16;
+                    let mut f = File::create(&out_path).map_err(|e| e.to_string())?;
+                    let mut enc = gif::Encoder::new(&mut f, w_u16, h_u16, &[])
+                        .map_err(|e| e.to_string())?;
+                    if let Err(e) = enc.set_repeat(gif::Repeat::Infinite) {
+                        drop(enc);
+                        let _ = fs::remove_file(&out_path);
+                        return Err(e.to_string());
+                    }
+                    let mut write_res = Ok(());
+                    for (idx, fr_res) in [Ok(f1), Ok(f2)].into_iter().chain(iter).enumerate() {
+                        let fr = match fr_res {
+                            Ok(frame) => frame,
+                            Err(e) => {
+                                write_res = Err(e.to_string());
+                                break;
+                            }
+                        };
+                        let (num, den) = fr.delay().numer_denom_ms();
+                        let delay_cs = (num.checked_div(den).unwrap_or(100) as f32 / 10.0)
+                            .round()
+                            .max(2.0) as u16;
+                        let mut px = if idx == 0 {
+                            first_transformed.clone().into_raw()
+                        } else {
+                            transform_frame(fr.into_buffer(), norm_deg, flip_h, flip_v).into_raw()
+                        };
+                        let mut gf = gif::Frame::from_rgba_speed(w_u16, h_u16, &mut px, 10);
+                        gf.delay = delay_cs;
+                        gf.dispose = gif::DisposalMethod::Background;
+                        if let Err(e) = enc.write_frame(&gf) {
+                            write_res = Err(e.to_string());
+                            break;
+                        }
+                    }
+                    drop(enc);
+                    if let Err(e) = write_res {
+                        let _ = fs::remove_file(&out_path);
+                        return Err(e);
+                    }
+                    return Ok(out_path);
+                }
+            }
+        }
+    }
+
+    let mut img = load_image_oriented(input)?;
+    img = match norm_deg {
+        90 => img.rotate90(),
+        180 => img.rotate180(),
+        270 => img.rotate270(),
+        _ => img,
+    };
+    if flip_h {
+        img = img.fliph();
+    }
+    if flip_v {
+        img = img.flipv();
+    }
     let out_path = image_output_path(out_dir, &source_stem(input), "rotated", &final_ext);
     save_image_hq(&img, &out_path, &final_ext, 95)?;
     Ok(out_path)
+}
+
+fn transform_frame(buf: RgbaImage, norm_deg: i32, flip_h: bool, flip_v: bool) -> RgbaImage {
+    let mut img = DynamicImage::ImageRgba8(buf);
+    img = match norm_deg {
+        90 => img.rotate90(),
+        180 => img.rotate180(),
+        270 => img.rotate270(),
+        _ => img,
+    };
+    if flip_h {
+        img = img.fliph();
+    }
+    if flip_v {
+        img = img.flipv();
+    }
+    img.to_rgba8()
 }
 
 fn catmull_rom_weight(t: f32) -> f32 {
@@ -278,7 +360,8 @@ fn sample_bicubic(src: &RgbaImage, sx: f32, sy: f32) -> Rgba<u8> {
     let fx = sx - ix as f32;
     let fy = sy - iy as f32;
 
-    let mut acc = [0.0f32; 4];
+    let mut acc_rgb = [0.0f32; 3];
+    let mut acc_a = 0.0f32;
     for j in -1..=2 {
         let wy = catmull_rom_weight(j as f32 - fy);
         let py = (iy + j).clamp(0, h - 1) as u32;
@@ -287,16 +370,22 @@ fn sample_bicubic(src: &RgbaImage, sx: f32, sy: f32) -> Rgba<u8> {
             let px = (ix + i).clamp(0, w - 1) as u32;
             let weight = wx * wy;
             let p = src.get_pixel(px, py).0;
-            for c in 0..4 {
-                acc[c] += p[c] as f32 * weight;
-            }
+            let a = p[3] as f32 / 255.0;
+            acc_rgb[0] += p[0] as f32 * a * weight;
+            acc_rgb[1] += p[1] as f32 * a * weight;
+            acc_rgb[2] += p[2] as f32 * a * weight;
+            acc_a += a * weight;
         }
     }
+    let out_a = acc_a.clamp(0.0, 1.0);
+    if out_a <= 1e-4 {
+        return Rgba([0, 0, 0, 0]);
+    }
     Rgba([
-        acc[0].round().clamp(0.0, 255.0) as u8,
-        acc[1].round().clamp(0.0, 255.0) as u8,
-        acc[2].round().clamp(0.0, 255.0) as u8,
-        acc[3].round().clamp(0.0, 255.0) as u8,
+        (acc_rgb[0] / out_a).round().clamp(0.0, 255.0) as u8,
+        (acc_rgb[1] / out_a).round().clamp(0.0, 255.0) as u8,
+        (acc_rgb[2] / out_a).round().clamp(0.0, 255.0) as u8,
+        (out_a * 255.0).round().clamp(0.0, 255.0) as u8,
     ])
 }
 
@@ -341,17 +430,23 @@ pub fn apply_straighten_img(img: &DynamicImage, angle_deg: f32, auto_crop: bool)
         dst_h = crop_h.round().clamp(1.0, dst_h as f32) as u32;
     }
 
-    let cx = w as f32 / 2.0;
-    let cy = h as f32 / 2.0;
-    let dcx = dst_w as f32 / 2.0;
-    let dcy = dst_h as f32 / 2.0;
+    let cx = (w.saturating_sub(1)) as f32 * 0.5;
+    let cy = (h.saturating_sub(1)) as f32 * 0.5;
+    let dcx = (dst_w.saturating_sub(1)) as f32 * 0.5;
+    let dcy = (dst_h.saturating_sub(1)) as f32 * 0.5;
+    let max_x = (w.saturating_sub(1)) as f32;
+    let max_y = (h.saturating_sub(1)) as f32;
 
     let mut out = RgbaImage::new(dst_w, dst_h);
     for (x, y, px) in out.enumerate_pixels_mut() {
         let dx = x as f32 - dcx;
         let dy = y as f32 - dcy;
-        let sx = dx * cos_a + dy * sin_a + cx;
-        let sy = -dx * sin_a + dy * cos_a + cy;
+        let mut sx = dx * cos_a + dy * sin_a + cx;
+        let mut sy = -dx * sin_a + dy * cos_a + cy;
+        if auto_crop {
+            sx = sx.clamp(0.0, max_x);
+            sy = sy.clamp(0.0, max_y);
+        }
         *px = sample_bicubic(&rgba, sx, sy);
     }
     DynamicImage::ImageRgba8(out)

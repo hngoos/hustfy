@@ -371,6 +371,21 @@ pub fn parse_page_spec(spec: &str, total_pages: usize) -> Vec<usize> {
     pages
 }
 
+pub(crate) fn clamp_pdf_render_dims(pw: f64, ph: f64, scale: f64) -> (u32, u32) {
+    let mut w = (pw.max(1.0) * scale).max(1.0);
+    let mut h = (ph.max(1.0) * scale).max(1.0);
+    let max_edge = w.max(h);
+    if max_edge > 8192.0 {
+        let s = 8192.0 / max_edge;
+        w *= s;
+        h *= s;
+    }
+    (
+        w.round().clamp(1.0, 8192.0) as u32,
+        h.round().clamp(1.0, 8192.0) as u32,
+    )
+}
+
 pub fn pdf_to_images(
     input: &Path,
     out_dir: &Path,
@@ -431,8 +446,9 @@ pub fn pdf_to_images(
             }
             let pw = (api.get_page_width)(page).max(1.0);
             let ph = (api.get_page_height)(page).max(1.0);
-            let px_w = (pw * scale).round().clamp(1.0, 8192.0) as c_int;
-            let px_h = (ph * scale).round().clamp(1.0, 8192.0) as c_int;
+            let (rw, rh) = clamp_pdf_render_dims(pw, ph, scale);
+            let px_w = rw as c_int;
+            let px_h = rh as c_int;
 
             let bitmap = (api.bitmap_create)(px_w, px_h, 0);
             if !bitmap.is_null() {
@@ -518,8 +534,26 @@ pub fn extract_images_from_pdf(input: &Path, out_dir: &Path) -> Result<PathBuf, 
     let mut idx = 1usize;
     let mut seen_ids = HashSet::new();
 
+    // Collect /SMask object references first so alpha masks aren't emitted as standalone images.
+    let mut smask_ids = HashSet::new();
+    for object in doc.objects.values() {
+        let Ok(stream) = object.as_stream() else {
+            continue;
+        };
+        if let Ok(Object::Reference(sm_id)) = stream.dict.get(b"SMask") {
+            smask_ids.insert(*sm_id);
+        }
+    }
+
+    fn resolve_obj<'a>(doc: &'a LopdfDoc, obj: &'a Object) -> Option<&'a Object> {
+        match obj {
+            Object::Reference(id) => doc.get_object(*id).ok(),
+            other => Some(other),
+        }
+    }
+
     for (obj_id, object) in doc.objects.iter() {
-        if !seen_ids.insert(*obj_id) {
+        if !seen_ids.insert(*obj_id) || smask_ids.contains(obj_id) {
             continue;
         }
         let Ok(stream) = object.as_stream() else {
@@ -551,25 +585,69 @@ pub fn extract_images_from_pdf(input: &Path, out_dir: &Path) -> Result<PathBuf, 
             continue;
         }
 
-        let filter = stream.dict.get(b"Filter").ok().and_then(|o| match o {
-            Object::Name(n) => Some(n.as_slice()),
-            Object::Array(arr) => arr.last().and_then(|x| x.as_name().ok()),
-            _ => None,
-        });
+        let filter_names: Vec<&[u8]> = stream
+            .dict
+            .get(b"Filter")
+            .ok()
+            .and_then(|o| resolve_obj(&doc, o))
+            .map(|o| match o {
+                Object::Name(n) => vec![n.as_slice()],
+                Object::Array(arr) => arr
+                    .iter()
+                    .filter_map(|x| resolve_obj(&doc, x).and_then(|v| v.as_name().ok()))
+                    .collect(),
+                _ => Vec::new(),
+            })
+            .unwrap_or_default();
 
-        // Raw DCTDecode streams are native JPEGs — extract bit-exact with zero re-encoding.
-        if filter == Some(b"DCTDecode") {
+        // Sole DCTDecode streams are native JPEGs — extract bit-exact with zero re-encoding.
+        if filter_names.as_slice() == [b"DCTDecode".as_slice()] {
             entries.push((format!("image_{:03}.jpg", idx), stream.content.clone()));
             idx += 1;
             continue;
         }
+        // Handle [/FlateDecode /DCTDecode] by inflating Flate first.
+        if filter_names.as_slice() == [b"FlateDecode".as_slice(), b"DCTDecode".as_slice()] {
+            use std::io::Read;
+            let mut dec = flate2::read::ZlibDecoder::new(stream.content.as_slice());
+            let mut jpeg = Vec::new();
+            if dec.read_to_end(&mut jpeg).is_ok() && jpeg.starts_with(b"\xFF\xD8\xFF") {
+                entries.push((format!("image_{:03}.jpg", idx), jpeg));
+                idx += 1;
+                continue;
+            }
+        }
 
-        let cs = stream
+        let cs_obj = stream
             .dict
             .get(b"ColorSpace")
             .ok()
-            .and_then(|o| o.as_name().ok())
-            .unwrap_or(b"DeviceRGB");
+            .and_then(|o| resolve_obj(&doc, o));
+        let cs_name: &[u8] = match cs_obj {
+            Some(Object::Name(n)) => n.as_slice(),
+            Some(Object::Array(arr)) => {
+                let tag = arr
+                    .first()
+                    .and_then(|o| resolve_obj(&doc, o))
+                    .and_then(|o| o.as_name().ok());
+                if tag == Some(b"ICCBased") {
+                    let n_ch = arr
+                        .get(1)
+                        .and_then(|o| resolve_obj(&doc, o))
+                        .and_then(|o| o.as_stream().ok())
+                        .and_then(|s| s.dict.get(b"N").ok())
+                        .and_then(|o| o.as_i64().ok());
+                    match n_ch {
+                        Some(1) => b"DeviceGray",
+                        Some(4) => b"DeviceCMYK",
+                        _ => b"DeviceRGB",
+                    }
+                } else {
+                    b"DeviceRGB"
+                }
+            }
+            _ => b"DeviceRGB",
+        };
         let bpc = stream
             .dict
             .get(b"BitsPerComponent")
@@ -583,17 +661,17 @@ pub fn extract_images_from_pdf(input: &Path, out_dir: &Path) -> Result<PathBuf, 
         if let Ok(decoded) = stream.decompressed_content() {
             let expected_px = (width as usize) * (height as usize);
             let mut png_bytes = Vec::new();
-            let converted = if cs == b"DeviceGray" && decoded.len() >= expected_px {
+            let converted = if cs_name == b"DeviceGray" && decoded.len() >= expected_px {
                 let mut cur = Cursor::new(&mut png_bytes);
                 image::GrayImage::from_raw(width, height, decoded[..expected_px].to_vec())
                     .map(|g| DynamicImage::ImageLuma8(g).write_to(&mut cur, ImageFormat::Png).is_ok())
                     .unwrap_or(false)
-            } else if decoded.len() >= expected_px * 3 && cs == b"DeviceRGB" {
+            } else if decoded.len() >= expected_px * 3 && cs_name == b"DeviceRGB" {
                 let mut cur = Cursor::new(&mut png_bytes);
                 image::RgbImage::from_raw(width, height, decoded[..expected_px * 3].to_vec())
                     .map(|r| DynamicImage::ImageRgb8(r).write_to(&mut cur, ImageFormat::Png).is_ok())
                     .unwrap_or(false)
-            } else if decoded.len() >= expected_px * 4 && cs == b"DeviceCMYK" {
+            } else if decoded.len() >= expected_px * 4 && cs_name == b"DeviceCMYK" {
                 let mut rgb = Vec::with_capacity(expected_px * 3);
                 for px in decoded[..expected_px * 4].as_chunks::<4>().0 {
                     let c = px[0] as f32 / 255.0;
@@ -648,12 +726,20 @@ pub fn make_gif(
     if inputs.is_empty() {
         return Err("Select images or a video clip to create a GIF".into());
     }
+    let any_video = inputs.iter().any(|p| is_video_ext(p));
+    let all_video = inputs.iter().all(|p| is_video_ext(p));
+    if any_video && !all_video {
+        return Err("Cannot mix video and image files in GIF Maker.".into());
+    }
+    if all_video && inputs.len() > 1 {
+        return Err("Select a single video clip to convert into a GIF.".into());
+    }
     let safe_fps = fps.clamp(1, 30);
     let safe_w = max_width.clamp(120, 1920);
     let out_path = image_output_path(out_dir, &source_stem(&inputs[0]), "anim", "gif");
     fs::create_dir_all(out_dir).map_err(|e| e.to_string())?;
 
-    if inputs.len() == 1 && is_video_ext(&inputs[0]) {
+    if all_video {
         let ffmpeg = crate::state::find_binary("ffmpeg")
             .ok_or_else(|| "FFmpeg is required to turn video into GIF".to_string())?;
         let vf = format!(
@@ -673,6 +759,7 @@ pub fn make_gif(
             "FFmpeg GIF",
         )?;
         if !out.status.success() || !out_path.is_file() {
+            let _ = fs::remove_file(&out_path);
             return Err("FFmpeg failed to convert video into GIF".into());
         }
         return Ok(out_path);
@@ -689,24 +776,33 @@ pub fn make_gif(
     let mut file = File::create(&out_path).map_err(|e| e.to_string())?;
     let mut encoder = gif::Encoder::new(&mut file, w_u16, h_u16, &[])
         .map_err(|e| format!("Failed to init GIF encoder: {}", e))?;
-    encoder
-        .set_repeat(gif::Repeat::Infinite)
-        .map_err(|e| e.to_string())?;
-
-    for path in inputs {
-        let img = load_image_oriented(path)?;
-        let mut rgba = img
-            .resize_exact(target_w, target_h, FilterType::Lanczos3)
-            .to_rgba8()
-            .into_raw();
-        let mut frame = gif::Frame::from_rgba_speed(w_u16, h_u16, &mut rgba, 10);
-        frame.delay = delay_cs;
-        frame.dispose = gif::DisposalMethod::Background;
+    let write_res = (|| -> Result<(), String> {
         encoder
-            .write_frame(&frame)
-            .map_err(|e| format!("Failed to write GIF frame: {}", e))?;
-    }
+            .set_repeat(gif::Repeat::Infinite)
+            .map_err(|e| e.to_string())?;
+        for path in inputs {
+            let img = load_image_oriented(path)?;
+            // Letterbox/contain mismatched aspect ratios instead of stretching.
+            let resized = img.resize(target_w, target_h, FilterType::Lanczos3).to_rgba8();
+            let mut canvas = RgbaImage::from_pixel(target_w, target_h, image::Rgba([0, 0, 0, 0]));
+            let ox = ((target_w.saturating_sub(resized.width())) / 2) as i64;
+            let oy = ((target_h.saturating_sub(resized.height())) / 2) as i64;
+            image::imageops::replace(&mut canvas, &resized, ox, oy);
+            let mut rgba = canvas.into_raw();
+            let mut frame = gif::Frame::from_rgba_speed(w_u16, h_u16, &mut rgba, 10);
+            frame.delay = delay_cs;
+            frame.dispose = gif::DisposalMethod::Background;
+            encoder
+                .write_frame(&frame)
+                .map_err(|e| format!("Failed to write GIF frame: {}", e))?;
+        }
+        Ok(())
+    })();
     drop(encoder);
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&out_path);
+        return Err(e);
+    }
     Ok(out_path)
 }
 

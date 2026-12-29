@@ -56,6 +56,7 @@ impl WatermarkPos {
 pub enum WatermarkMode {
     Text(String),
     Logo(PathBuf),
+    LogoImage(std::sync::Arc<DynamicImage>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -175,10 +176,126 @@ fn blend_pixel(dst: &mut Rgba<u8>, src_r: u8, src_g: u8, src_b: u8, alpha: f32) 
     dst[3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
 }
 
+/// Composes decomposed Vietnamese NFD vowel + shape/tone marks into NFC codepoints.
+pub fn normalize_vietnamese_nfc(s: &str) -> String {
+    fn compose_shape(base: char, mark: char) -> Option<char> {
+        match (base, mark) {
+            ('a', '\u{0302}') => Some('â'),
+            ('A', '\u{0302}') => Some('Â'),
+            ('a', '\u{0306}') => Some('ă'),
+            ('A', '\u{0306}') => Some('Ă'),
+            ('e', '\u{0302}') => Some('ê'),
+            ('E', '\u{0302}') => Some('Ê'),
+            ('o', '\u{0302}') => Some('ô'),
+            ('O', '\u{0302}') => Some('Ô'),
+            ('o', '\u{031B}') => Some('ơ'),
+            ('O', '\u{031B}') => Some('Ơ'),
+            ('u', '\u{031B}') => Some('ư'),
+            ('U', '\u{031B}') => Some('Ư'),
+            _ => None,
+        }
+    }
+
+    fn compose_tone(base: char, mark: char) -> Option<char> {
+        // Order: grave (0300), acute (0301), hook above (0309), tilde (0303), dot below (0323)
+        let idx = match mark {
+            '\u{0300}' => 0,
+            '\u{0301}' => 1,
+            '\u{0309}' => 2,
+            '\u{0303}' => 3,
+            '\u{0323}' => 4,
+            _ => return None,
+        };
+        let row: [char; 5] = match base {
+            'a' => ['à', 'á', 'ả', 'ã', 'ạ'],
+            'A' => ['À', 'Á', 'Ả', 'Ã', 'Ạ'],
+            'ă' => ['ằ', 'ắ', 'ẳ', 'ẵ', 'ặ'],
+            'Ă' => ['Ằ', 'Ắ', 'Ẳ', 'Ẵ', 'Ặ'],
+            'â' => ['ầ', 'ấ', 'ẩ', 'ẫ', 'ậ'],
+            'Â' => ['Ầ', 'Ấ', 'Ẩ', 'Ẫ', 'Ậ'],
+            'e' => ['è', 'é', 'ẻ', 'ẽ', 'ẹ'],
+            'E' => ['È', 'É', 'Ẻ', 'Ẽ', 'Ẹ'],
+            'ê' => ['ề', 'ế', 'ể', 'ễ', 'ệ'],
+            'Ê' => ['Ề', 'Ế', 'Ể', 'Ễ', 'Ệ'],
+            'i' => ['ì', 'í', 'ỉ', 'ĩ', 'ị'],
+            'I' => ['Ì', 'Í', 'Ỉ', 'Ĩ', 'Ị'],
+            'o' => ['ò', 'ó', 'ỏ', 'õ', 'ọ'],
+            'O' => ['Ò', 'Ó', 'Ỏ', 'Õ', 'Ọ'],
+            'ô' => ['ồ', 'ố', 'ổ', 'ỗ', 'ộ'],
+            'Ô' => ['Ồ', 'Ố', 'Ổ', 'Ỗ', 'Ộ'],
+            'ơ' => ['ờ', 'ớ', 'ở', 'ỡ', 'ợ'],
+            'Ơ' => ['Ờ', 'Ớ', 'Ở', 'Ỡ', 'Ợ'],
+            'u' => ['ù', 'ú', 'ủ', 'ũ', 'ụ'],
+            'U' => ['Ù', 'Ú', 'Ủ', 'Ũ', 'Ụ'],
+            'ư' => ['ừ', 'ứ', 'ử', 'ữ', 'ự'],
+            'Ư' => ['Ừ', 'Ứ', 'Ử', 'Ữ', 'Ự'],
+            'y' => ['ỳ', 'ý', 'ỷ', 'ỹ', 'ỵ'],
+            'Y' => ['Ỳ', 'Ý', 'Ỷ', 'Ỹ', 'Ỵ'],
+            _ => return None,
+        };
+        Some(row[idx])
+    }
+
+    fn is_vn_mark(c: char) -> bool {
+        matches!(
+            c,
+            '\u{0300}'
+                | '\u{0301}'
+                | '\u{0302}'
+                | '\u{0303}'
+                | '\u{0306}'
+                | '\u{0309}'
+                | '\u{031B}'
+                | '\u{0323}'
+        )
+    }
+
+    let mut out = String::with_capacity(s.len());
+    let chars: Vec<char> = s.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let mut cur = chars[i];
+        i += 1;
+        let mut shapes = Vec::new();
+        let mut tones = Vec::new();
+        while i < chars.len() && is_vn_mark(chars[i]) {
+            let m = chars[i];
+            if matches!(m, '\u{0302}' | '\u{0306}' | '\u{031B}') {
+                shapes.push(m);
+            } else {
+                tones.push(m);
+            }
+            i += 1;
+        }
+        let mut leftover = Vec::new();
+        for m in shapes {
+            if let Some(c) = compose_shape(cur, m) {
+                cur = c;
+            } else {
+                leftover.push(m);
+            }
+        }
+        for m in tones {
+            if let Some(c) = compose_tone(cur, m) {
+                cur = c;
+            } else {
+                leftover.push(m);
+            }
+        }
+        out.push(cur);
+        for m in leftover {
+            out.push(m);
+        }
+    }
+    out
+}
+
 pub fn measure_text(text: &str, px_size: f32) -> (u32, u32) {
+    let text = normalize_vietnamese_nfc(text);
+    let top_pad = (px_size * 0.28).ceil();
     let Some(font) = load_system_font() else {
         let w = (text.chars().count() as f32 * px_size * 0.6).ceil().max(1.0) as u32;
-        return (w, px_size.ceil().max(1.0) as u32);
+        return (w, (px_size + top_pad).ceil().max(1.0) as u32);
     };
     let scale = PxScale::from(px_size.max(8.0));
     let scaled = font.as_scaled(scale);
@@ -200,7 +317,7 @@ pub fn measure_text(text: &str, px_size: f32) -> (u32, u32) {
     let line_h = scaled.height().max(px_size);
     (
         max_w.ceil().max(1.0) as u32,
-        (line_h * lines.len().max(1) as f32).ceil().max(1.0) as u32,
+        (top_pad + line_h * lines.len().max(1) as f32).ceil().max(1.0) as u32,
     )
 }
 
@@ -218,7 +335,9 @@ pub fn draw_text_rgba(
     if text.is_empty() {
         return;
     }
-    let (tw, th) = measure_text(text, px_size);
+    let text = normalize_vietnamese_nfc(text);
+    let top_pad = (px_size * 0.28).ceil();
+    let (tw, th) = measure_text(&text, px_size);
     let cw = canvas.width() as i32;
     let ch_img = canvas.height() as i32;
 
@@ -261,7 +380,7 @@ pub fn draw_text_rgba(
     let render_pass = |canvas: &mut RgbaImage, ox: i32, oy: i32, rgb: [u8; 3], a_mult: f32| {
         for (li, line) in text.split('\n').enumerate() {
             let mut cursor_x = ox as f32;
-            let baseline_y = oy as f32 + ascent + li as f32 * line_h;
+            let baseline_y = oy as f32 + top_pad + ascent + li as f32 * line_h;
             let mut prev = None;
             for ch in line.chars() {
                 let gid = font.glyph_id(ch);
@@ -365,32 +484,52 @@ pub fn apply_watermark_img(
         }
         WatermarkMode::Logo(logo_path) => {
             let logo = load_image_oriented(logo_path)?;
-            let target_w = ((iw as f32) * (scale_pct.clamp(5.0, 60.0) / 100.0)).round().max(16.0) as u32;
-            let resized = logo.resize(target_w, iw.max(ih), FilterType::Lanczos3);
-            let mut lrgba = resized.to_rgba8();
-            for px in lrgba.pixels_mut() {
-                px[3] = (px[3] as f32 * op).round().clamp(0.0, 255.0) as u8;
-            }
-            let (lw, lh) = lrgba.dimensions();
-            if pos == WatermarkPos::Tiled {
-                let step_x = (lw as i32 + margin * 2).max(64);
-                let step_y = (lh as i32 + margin * 2).max(64);
-                let mut y = margin;
-                while y < ih as i32 {
-                    let mut x = margin;
-                    while x < iw as i32 {
-                        imageops::overlay(&mut canvas, &lrgba, x as i64, y as i64);
-                        x += step_x;
-                    }
-                    y += step_y;
-                }
-            } else {
-                let (x, y) = anchor_origin(iw, ih, lw, lh, pos, margin);
-                imageops::overlay(&mut canvas, &lrgba, x as i64, y as i64);
-            }
+            stamp_logo(&mut canvas, &logo, iw, ih, opacity, scale_pct, pos, margin);
+        }
+        WatermarkMode::LogoImage(logo) => {
+            stamp_logo(&mut canvas, logo, iw, ih, opacity, scale_pct, pos, margin);
         }
     }
     Ok(DynamicImage::ImageRgba8(canvas))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stamp_logo(
+    canvas: &mut RgbaImage,
+    logo: &DynamicImage,
+    iw: u32,
+    ih: u32,
+    opacity: f32,
+    scale_pct: f32,
+    pos: WatermarkPos,
+    margin: i32,
+) {
+    let op = opacity.clamp(0.05, 1.0);
+    let target_w = ((iw as f32) * (scale_pct.clamp(5.0, 60.0) / 100.0))
+        .round()
+        .max(16.0) as u32;
+    let resized = logo.resize(target_w, iw.max(ih), FilterType::Lanczos3);
+    let mut lrgba = resized.to_rgba8();
+    for px in lrgba.pixels_mut() {
+        px[3] = (px[3] as f32 * op).round().clamp(0.0, 255.0) as u8;
+    }
+    let (lw, lh) = lrgba.dimensions();
+    if pos == WatermarkPos::Tiled {
+        let step_x = (lw as i32 + margin * 2).max(64);
+        let step_y = (lh as i32 + margin * 2).max(64);
+        let mut y = margin;
+        while y < ih as i32 {
+            let mut x = margin;
+            while x < iw as i32 {
+                imageops::overlay(canvas, &lrgba, x as i64, y as i64);
+                x += step_x;
+            }
+            y += step_y;
+        }
+    } else {
+        let (x, y) = anchor_origin(iw, ih, lw, lh, pos, margin);
+        imageops::overlay(canvas, &lrgba, x as i64, y as i64);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -478,13 +617,63 @@ fn format_date_from_exif_or_mtime(path: &Path, style: DateStampStyle) -> String 
             return format!("{}-{}-{}", y, m, d);
         }
     }
-    // Fallback to file modified timestamp in UTC-ish YYYY-MM-DD using civil conversion.
+    // Fallback to file modified timestamp in local time on Windows, UTC elsewhere.
     let secs = fs::metadata(path)
         .and_then(|m| m.modified())
         .ok()
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|d| d.as_secs())
         .unwrap_or(0);
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        struct FileTime {
+            low: u32,
+            high: u32,
+        }
+        #[repr(C)]
+        struct SystemTime {
+            year: u16,
+            month: u16,
+            day_of_week: u16,
+            day: u16,
+            hour: u16,
+            minute: u16,
+            second: u16,
+            milliseconds: u16,
+        }
+        extern "system" {
+            fn FileTimeToLocalFileTime(src: *const FileTime, dst: *mut FileTime) -> i32;
+            fn FileTimeToSystemTime(ft: *const FileTime, st: *mut SystemTime) -> i32;
+        }
+        let ticks = (secs.saturating_add(11_644_473_600)).saturating_mul(10_000_000);
+        let ft = FileTime {
+            low: ticks as u32,
+            high: (ticks >> 32) as u32,
+        };
+        let mut local_ft = FileTime { low: 0, high: 0 };
+        let mut st = SystemTime {
+            year: 0,
+            month: 0,
+            day_of_week: 0,
+            day: 0,
+            hour: 0,
+            minute: 0,
+            second: 0,
+            milliseconds: 0,
+        };
+        unsafe {
+            if FileTimeToLocalFileTime(&ft, &mut local_ft) != 0
+                && FileTimeToSystemTime(&local_ft, &mut st) != 0
+            {
+                return if style == DateStampStyle::Film90s {
+                    format!("'{:02} {:02} {:02}", st.year % 100, st.month, st.day)
+                } else {
+                    format!("{:04}-{:02}-{:02}", st.year, st.month, st.day)
+                };
+            }
+        }
+    }
     let days = (secs / 86_400) as i64;
     let z = days + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
@@ -526,7 +715,12 @@ pub fn apply_date_stamp_img(
                     }
                 })
         });
-    let px_size = (iw.min(ih) as f32 * 0.045).clamp(16.0, 72.0);
+    let base_px = (iw.min(ih) as f32 * 0.042).clamp(16.0, 220.0);
+    let px_size = if style == DateStampStyle::CleanMinimal {
+        base_px * 0.85
+    } else {
+        base_px
+    };
     let margin = ((iw.min(ih) as f32) * 0.04).round().max(14.0) as i32;
     let (tw, th) = measure_text(&stamp, px_size);
     let (x, y) = anchor_origin(iw, ih, tw, th, pos, margin);
@@ -543,7 +737,7 @@ pub fn apply_date_stamp_img(
                 &stamp,
                 x,
                 y,
-                px_size * 0.85,
+                px_size,
                 [245, 245, 248, 245],
                 false,
                 Some([12, 12, 15, 165]),
@@ -645,7 +839,9 @@ pub fn apply_redactions_img(img: &DynamicImage, boxes: &[RedactBox]) -> DynamicI
                 }
             }
             RedactKind::Pixelate => {
-                let block = b.strength.clamp(4, 64);
+                // Scale strength against preview baseline so 4K redactions match what the user saw.
+                let scale = (iw.max(ih) as f32 / 760.0).max(1.0);
+                let block = ((b.strength as f32 * scale).round() as u32).clamp(4, 256);
                 let mut by = y0;
                 while by < y0 + rh {
                     let mut bx = x0;
@@ -679,10 +875,11 @@ pub fn apply_redactions_img(img: &DynamicImage, boxes: &[RedactBox]) -> DynamicI
                 }
             }
             RedactKind::Blur => {
+                let scale = (iw.max(ih) as f32 / 760.0).max(1.0);
                 let region = imageops::crop_imm(&canvas, x0, y0, rw, rh).to_image();
-                let sigma = (b.strength as f32).clamp(2.0, 40.0);
+                let sigma = (b.strength as f32 * scale).clamp(2.0, 120.0);
                 let blurred = imageops::blur(&region, sigma);
-                imageops::overlay(&mut canvas, &blurred, x0 as i64, y0 as i64);
+                imageops::replace(&mut canvas, &blurred, x0 as i64, y0 as i64);
             }
         }
     }
@@ -813,8 +1010,17 @@ pub fn apply_beautify_img(
                     if px < cw && py < ch {
                         let d = ((px as f32 + 0.5 - cx).powi(2) + (py as f32 + 0.5 - cy).powi(2)).sqrt();
                         if d < 6.0 {
-                            let cov = (6.0 - d).clamp(0.0, 1.0);
-                            blend_pixel(canvas.get_pixel_mut(px, py), col[0], col[1], col[2], cov);
+                            let card_cov = is_inside_rounded(
+                                (px as i32 - pad as i32) as f32 + 0.5,
+                                (py as i32 - pad as i32) as f32 + 0.5,
+                                card_w as f32,
+                                card_h as f32,
+                                rad,
+                            );
+                            let cov = (6.0 - d).clamp(0.0, 1.0) * card_cov;
+                            if cov > 0.001 {
+                                blend_pixel(canvas.get_pixel_mut(px, py), col[0], col[1], col[2], cov);
+                            }
                         }
                     }
                 }
@@ -851,10 +1057,27 @@ pub fn apply_pixel_art_img(img: &DynamicImage, block_size: u32, palette_colors: 
         .resize_exact(small_w, small_h, FilterType::Triangle)
         .to_rgba8();
     let colors = palette_colors.clamp(2, 64);
-    let nq = NeuQuant::new(10, colors, small.as_raw());
-    for px in small.pixels_mut() {
-        if px[3] > 20 {
-            nq.map_pixel(&mut px.0);
+    let mut opaque_samples = Vec::new();
+    for px in small.pixels() {
+        if px[3] >= 128 {
+            opaque_samples.extend_from_slice(&[px[0], px[1], px[2], 255]);
+        }
+    }
+    if !opaque_samples.is_empty() {
+        let nq = NeuQuant::new(10, colors, &opaque_samples);
+        for px in small.pixels_mut() {
+            if px[3] < 128 {
+                px.0 = [0, 0, 0, 0];
+            } else {
+                let a = px[3];
+                let mut rgb_px = [px[0], px[1], px[2], 255];
+                nq.map_pixel(&mut rgb_px);
+                px.0 = [rgb_px[0], rgb_px[1], rgb_px[2], a];
+            }
+        }
+    } else {
+        for px in small.pixels_mut() {
+            px.0 = [0, 0, 0, 0];
         }
     }
     (small, small_w, small_h)
@@ -882,10 +1105,22 @@ pub fn image_to_pixel_art(
             if px[3] < 10 {
                 continue;
             }
-            svg.push_str(&format!(
-                "<rect x=\"{}\" y=\"{}\" width=\"1\" height=\"1\" fill=\"#{:02x}{:02x}{:02x}\"/>",
-                x, y, px[0], px[1], px[2]
-            ));
+            if px[3] < 255 {
+                svg.push_str(&format!(
+                    "<rect x=\"{}\" y=\"{}\" width=\"1\" height=\"1\" fill=\"#{:02x}{:02x}{:02x}\" fill-opacity=\"{:.2}\"/>",
+                    x,
+                    y,
+                    px[0],
+                    px[1],
+                    px[2],
+                    px[3] as f32 / 255.0
+                ));
+            } else {
+                svg.push_str(&format!(
+                    "<rect x=\"{}\" y=\"{}\" width=\"1\" height=\"1\" fill=\"#{:02x}{:02x}{:02x}\"/>",
+                    x, y, px[0], px[1], px[2]
+                ));
+            }
         }
         svg.push_str("</svg>");
         let out_path = image_output_path(out_dir, &source_stem(input), "pixel", "svg");

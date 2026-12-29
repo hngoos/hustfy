@@ -308,20 +308,31 @@ pub async fn install_ai_rembg(core: Arc<AppCore>) -> Result<String, String> {
                 return Err("onnxruntime.dll not found inside archive".into());
             };
             let mut remaining = 512u64 * 1024 * 1024;
-            {
-                let mut entry = archive.by_index(i).map_err(|e| e.to_string())?;
-                let mut out = File::create(&dll_c).map_err(|e| e.to_string())?;
-                crate::state::copy_bounded(&mut entry, &mut out, &mut remaining, "512 MB")?;
-                out.flush().map_err(|e| e.to_string())?;
+            let dll_tmp = ai_dir_c.join(format!("onnxruntime.dll.{}.tmp", Uuid::new_v4()));
+            let shared_tmp = ai_dir_c.join(format!("onnxruntime_providers_shared.dll.{}.tmp", Uuid::new_v4()));
+            let res = (|| -> Result<(), String> {
+                {
+                    let mut entry = archive.by_index(i).map_err(|e| e.to_string())?;
+                    let mut out = File::create(&dll_tmp).map_err(|e| e.to_string())?;
+                    crate::state::copy_bounded(&mut entry, &mut out, &mut remaining, "512 MB")?;
+                    out.flush().map_err(|e| e.to_string())?;
+                }
+                if let Some(si) = idx_shared {
+                    let mut sentry = archive.by_index(si).map_err(|e| e.to_string())?;
+                    let mut sout = File::create(&shared_tmp).map_err(|e| e.to_string())?;
+                    crate::state::copy_bounded(&mut sentry, &mut sout, &mut remaining, "512 MB")?;
+                    sout.flush().map_err(|e| e.to_string())?;
+                    fs::rename(&shared_tmp, ai_dir_c.join("onnxruntime_providers_shared.dll"))
+                        .map_err(|e| e.to_string())?;
+                }
+                fs::rename(&dll_tmp, &dll_c).map_err(|e| e.to_string())?;
+                Ok(())
+            })();
+            if res.is_err() {
+                let _ = fs::remove_file(&dll_tmp);
+                let _ = fs::remove_file(&shared_tmp);
             }
-            if let Some(si) = idx_shared {
-                let mut sentry = archive.by_index(si).map_err(|e| e.to_string())?;
-                let mut sout = File::create(ai_dir_c.join("onnxruntime_providers_shared.dll"))
-                    .map_err(|e| e.to_string())?;
-                crate::state::copy_bounded(&mut sentry, &mut sout, &mut remaining, "512 MB")?;
-                sout.flush().map_err(|e| e.to_string())?;
-            }
-            Ok(())
+            res
         })
         .await
         .map_err(|e| e.to_string())?;
@@ -367,11 +378,11 @@ pub async fn install_ai_rembg(core: Arc<AppCore>) -> Result<String, String> {
 }
 
 pub async fn install_ai_upscale(core: Arc<AppCore>) -> Result<String, String> {
-    let dest = crate::state::resolve_tools_dir(&core.app_data_dir)
-        .join("ai")
-        .join("realesrgan");
-    fs::create_dir_all(&dest).map_err(|e| e.to_string())?;
-    let zip_tmp = dest.join("realesrgan.zip.tmp");
+    let ai_root = crate::state::resolve_tools_dir(&core.app_data_dir).join("ai");
+    fs::create_dir_all(&ai_root).map_err(|e| e.to_string())?;
+    let dest = ai_root.join("realesrgan");
+    let staging = ai_root.join(format!("realesrgan.staging.{}", Uuid::new_v4()));
+    let zip_tmp = ai_root.join(format!("realesrgan.{}.zip.tmp", Uuid::new_v4()));
     let res = download_with_progress(
         &core,
         REALESRGAN_URL,
@@ -392,9 +403,12 @@ pub async fn install_ai_upscale(core: Arc<AppCore>) -> Result<String, String> {
         stage: "Extracting Real-ESRGAN...".into(),
     });
     let zip_c = zip_tmp.clone();
+    let staging_c = staging.clone();
     let dest_c = dest.clone();
+    let ai_root_c = ai_root.clone();
     let extract_res = tokio::task::spawn_blocking(move || -> Result<(), String> {
         crate::state::verify_sha256_file(&zip_c, REALESRGAN_SHA256)?;
+        fs::create_dir_all(&staging_c).map_err(|e| e.to_string())?;
         let f = File::open(&zip_c).map_err(|e| e.to_string())?;
         let mut archive = ZipArchive::new(f).map_err(|e| e.to_string())?;
         if archive.len() > 1_000 {
@@ -406,7 +420,7 @@ pub async fn install_ai_upscale(core: Arc<AppCore>) -> Result<String, String> {
             let Some(rel) = entry.enclosed_name().map(|p| p.to_path_buf()) else {
                 continue;
             };
-            let out_p = dest_c.join(rel);
+            let out_p = staging_c.join(rel);
             if entry.is_dir() {
                 fs::create_dir_all(&out_p).map_err(|e| e.to_string())?;
             } else {
@@ -417,11 +431,34 @@ pub async fn install_ai_upscale(core: Arc<AppCore>) -> Result<String, String> {
                 crate::state::copy_bounded(&mut entry, &mut out, &mut remaining, "512 MB")?;
             }
         }
+        if !staging_c.join("realesrgan-ncnn-vulkan.exe").is_file()
+            || !staging_c.join("models").join("realesrgan-x4plus.bin").is_file()
+        {
+            return Err("Real-ESRGAN archive is missing expected executable or model files".into());
+        }
+        // Swap staging folder atomically into place with backup rollback.
+        let bak = ai_root_c.join(format!("realesrgan.bak.{}", Uuid::new_v4()));
+        let had_dest = dest_c.exists();
+        if had_dest {
+            fs::rename(&dest_c, &bak).map_err(|e| e.to_string())?;
+        }
+        if let Err(e) = fs::rename(&staging_c, &dest_c) {
+            if had_dest {
+                let _ = fs::rename(&bak, &dest_c);
+            }
+            return Err(e.to_string());
+        }
+        if had_dest {
+            let _ = fs::remove_dir_all(&bak);
+        }
         Ok(())
     })
     .await
     .map_err(|e| e.to_string())?;
     let _ = fs::remove_file(&zip_tmp);
+    if extract_res.is_err() {
+        let _ = fs::remove_dir_all(&staging);
+    }
     extract_res?;
 
     Ok("Real-ESRGAN installed in tools\\ai\\realesrgan".into())
@@ -529,15 +566,16 @@ pub fn remove_background_ai(
         } else {
             (((raw_a - 8) as f32 / 239.0) * 255.0).round() as u8
         };
+        let eff_a = ((px[3] as u16 * alpha as u16) / 255) as u8;
         if let Some(bg) = bg_color {
-            let a = alpha as f32 / 255.0;
+            let a = eff_a as f32 / 255.0;
             let inv = 1.0 - a;
             px[0] = (px[0] as f32 * a + bg[0] as f32 * inv).round().clamp(0.0, 255.0) as u8;
             px[1] = (px[1] as f32 * a + bg[1] as f32 * inv).round().clamp(0.0, 255.0) as u8;
             px[2] = (px[2] as f32 * a + bg[2] as f32 * inv).round().clamp(0.0, 255.0) as u8;
             px[3] = 255;
         } else {
-            px[3] = ((px[3] as u16 * alpha as u16) / 255) as u8;
+            px[3] = eff_a;
         }
     }
 

@@ -24,6 +24,96 @@ pub struct UpdateInfo {
     pub release_notes: String,
     pub html_url: String,
     pub sha256: Option<String>,
+    pub checksums_url: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct UpdateCheckResult {
+    pub info: Option<UpdateInfo>,
+    pub etag: Option<String>,
+    pub not_modified: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct YtDlpUpdateResult {
+    pub updated_tag: Option<String>,
+    pub etag: Option<String>,
+    pub not_modified: bool,
+}
+
+pub fn parse_checksums_txt(body: &str, asset_name: &str) -> Option<String> {
+    let want = asset_name.trim().to_ascii_lowercase();
+    for line in body.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut parts = trimmed.splitn(2, char::is_whitespace);
+        let hash = parts.next()?.trim();
+        let rest = parts.next()?.trim().trim_start_matches('*').trim();
+        let file_part = rest.rsplit(['/', '\\']).next().unwrap_or(rest);
+        if file_part.to_ascii_lowercase() == want
+            && hash.len() == 64
+            && hash.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Some(format!("sha256:{}", hash.to_ascii_lowercase()));
+        }
+    }
+    None
+}
+
+async fn resolve_asset_sha256(
+    client: &reqwest::Client,
+    inline_digest: Option<&str>,
+    checksums_url: Option<&str>,
+    asset_name: &str,
+    download_url: &str,
+) -> Result<String, String> {
+    if let Some(d) = inline_digest {
+        let trimmed = d.trim();
+        if trimmed.to_ascii_lowercase().starts_with("sha256:") {
+            return Ok(trimmed.to_string());
+        }
+    }
+    if let Some(url) = checksums_url {
+        if !is_trusted_download_url(url) {
+            return Err("Untrusted checksum URL rejected".into());
+        }
+        let resp = client
+            .get(url)
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await
+            .map_err(|e| format!("Failed to fetch SHA-256 checksums: {}", e))?;
+        if !is_trusted_download_url(resp.url().as_str()) {
+            return Err("Untrusted checksum redirect URL rejected".into());
+        }
+        if resp.status().is_success() {
+            let txt = resp
+                .text()
+                .await
+                .map_err(|e| format!("Failed to read SHA-256 checksums: {}", e))?;
+            if let Some(found) = parse_checksums_txt(&txt, asset_name) {
+                return Ok(found);
+            }
+        }
+    }
+    #[cfg(test)]
+    if download_url.starts_with("http://127.0.0.1:") {
+        return Ok(String::new());
+    }
+    let _ = download_url;
+    Err("Release missing SHA-256 checksum; refusing unverified update".into())
+}
+
+fn find_checksums_url(assets: &[GhAsset]) -> Option<String> {
+    assets
+        .iter()
+        .find(|a| {
+            let lower = a.name.to_ascii_lowercase();
+            lower == "sha256sums.txt" || lower == "sha2-256sums" || lower == "sha256sums"
+        })
+        .map(|a| a.browser_download_url.clone())
 }
 
 #[derive(Debug, Deserialize)]
@@ -144,27 +234,53 @@ fn select_release_asset(assets: &[GhAsset], prefer_portable: bool) -> Option<&Gh
         .or_else(|| exe_assets.first().copied())
 }
 
-pub async fn check_for_update_from_url_with_mode(
+pub async fn check_for_update_from_url_with_mode_cached(
     client: reqwest::Client,
     api_url: &str,
     prefer_portable: bool,
-) -> Result<Option<UpdateInfo>, String> {
-    let resp = client
+    etag: Option<&str>,
+) -> Result<UpdateCheckResult, String> {
+    let mut req = client
         .get(api_url)
         .header("Accept", "application/vnd.github+json")
         .header("X-GitHub-Api-Version", "2022-11-28")
-        .timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(15));
+    if let Some(tag) = etag.map(str::trim).filter(|s| !s.is_empty()) {
+        req = req.header("If-None-Match", tag);
+    }
+    let resp = req
         .send()
         .await
         .map_err(|e| format!("Update check failed: {}", e))?;
 
+    if resp.status() == reqwest::StatusCode::NOT_MODIFIED {
+        return Ok(UpdateCheckResult {
+            info: None,
+            etag: etag.map(|s| s.to_string()),
+            not_modified: true,
+        });
+    }
     if resp.status() == reqwest::StatusCode::NOT_FOUND {
-        return Ok(None);
+        return Ok(UpdateCheckResult {
+            info: None,
+            etag: None,
+            not_modified: false,
+        });
+    }
+    if resp.status() == reqwest::StatusCode::FORBIDDEN
+        || resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS
+    {
+        return Err("GitHub API rate limit reached — please retry later.".into());
     }
     if !resp.status().is_success() {
         return Err(format!("Update check returned HTTP {}", resp.status()));
     }
 
+    let new_etag = resp
+        .headers()
+        .get(reqwest::header::ETAG)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string());
     let body = resp
         .text()
         .await
@@ -173,7 +289,11 @@ pub async fn check_for_update_from_url_with_mode(
         serde_json::from_str(&body).map_err(|e| format!("Invalid update response: {}", e))?;
 
     if !is_newer_version(CURRENT_VERSION, &release.tag_name) {
-        return Ok(None);
+        return Ok(UpdateCheckResult {
+            info: None,
+            etag: new_etag,
+            not_modified: false,
+        });
     }
 
     let asset = select_release_asset(&release.assets, prefer_portable)
@@ -188,22 +308,38 @@ pub async fn check_for_update_from_url_with_mode(
         .trim()
         .trim_start_matches(['v', 'V'])
         .to_string();
+    let checksums_url = find_checksums_url(&release.assets);
 
-    Ok(Some(UpdateInfo {
-        current_version: CURRENT_VERSION.to_string(),
-        latest_version,
-        tag_name: release.tag_name,
-        download_url: asset.browser_download_url.clone(),
-        asset_name: asset.name.clone(),
-        asset_size: asset.size,
-        release_notes: release.body,
-        html_url: release.html_url,
-        sha256: asset
-            .digest
-            .as_deref()
-            .filter(|d| d.trim().to_ascii_lowercase().starts_with("sha256:"))
-            .map(|d| d.trim().to_string()),
-    }))
+    Ok(UpdateCheckResult {
+        info: Some(UpdateInfo {
+            current_version: CURRENT_VERSION.to_string(),
+            latest_version,
+            tag_name: release.tag_name,
+            download_url: asset.browser_download_url.clone(),
+            asset_name: asset.name.clone(),
+            asset_size: asset.size,
+            release_notes: release.body,
+            html_url: release.html_url,
+            sha256: asset
+                .digest
+                .as_deref()
+                .filter(|d| d.trim().to_ascii_lowercase().starts_with("sha256:"))
+                .map(|d| d.trim().to_string()),
+            checksums_url,
+        }),
+        etag: new_etag,
+        not_modified: false,
+    })
+}
+
+pub async fn check_for_update_from_url_with_mode(
+    client: reqwest::Client,
+    api_url: &str,
+    prefer_portable: bool,
+) -> Result<Option<UpdateInfo>, String> {
+    Ok(check_for_update_from_url_with_mode_cached(client, api_url, prefer_portable, None)
+        .await?
+        .info)
 }
 
 pub async fn check_for_update_from_url(
@@ -213,12 +349,20 @@ pub async fn check_for_update_from_url(
     check_for_update_from_url_with_mode(client, api_url, false).await
 }
 
-pub async fn check_for_update(client: reqwest::Client) -> Result<Option<UpdateInfo>, String> {
+pub async fn check_for_update_cached(
+    client: reqwest::Client,
+    etag: Option<String>,
+) -> Result<UpdateCheckResult, String> {
     let url = format!(
         "https://api.github.com/repos/{}/releases/latest",
         GITHUB_REPO
     );
-    check_for_update_from_url_with_mode(client, &url, is_portable_install()).await
+    check_for_update_from_url_with_mode_cached(client, &url, is_portable_install(), etag.as_deref())
+        .await
+}
+
+pub async fn check_for_update(client: reqwest::Client) -> Result<Option<UpdateInfo>, String> {
+    Ok(check_for_update_cached(client, None).await?.info)
 }
 
 fn extract_zip_safely(zip_path: &Path, dst_dir: &Path) -> Result<PathBuf, String> {
@@ -278,12 +422,24 @@ pub async fn download_and_launch_update(
     let tmp_path = dir.join(format!("{}.tmp", final_name));
     let final_path = dir.join(final_name);
 
+    let expected_sha256 = resolve_asset_sha256(
+        &core.http_client,
+        info.sha256.as_deref(),
+        info.checksums_url.as_deref(),
+        &info.asset_name,
+        &info.download_url,
+    )
+    .await?;
+
     let resp = core
         .http_client
         .get(&info.download_url)
         .send()
         .await
         .map_err(|e| format!("Failed to download update: {}", e))?;
+    if !is_trusted_download_url(resp.url().as_str()) {
+        return Err("Untrusted update redirect URL rejected".into());
+    }
     if !resp.status().is_success() {
         return Err(format!("Update download returned HTTP {}", resp.status()));
     }
@@ -342,9 +498,9 @@ pub async fn download_and_launch_update(
     }
     drop(check_f);
 
-    if let Some(ref digest) = info.sha256 {
+    if !expected_sha256.is_empty() {
         let tmp_check = tmp_path.clone();
-        let digest_c = digest.clone();
+        let digest_c = expected_sha256;
         let verify_res = tokio::task::spawn_blocking(move || {
             crate::state::verify_sha256_file(&tmp_check, &digest_c)
         })
@@ -383,30 +539,47 @@ for ($i = 0; $i -lt 30; $i++) {
 }
 $src = $env:HUSTFY_SRC_DIR
 $dst = $env:HUSTFY_DST_DIR
-New-Item -ItemType Directory -Path $dst -Force | Out-Null
-foreach ($f in @('hustfy.exe', 'hustfy.portable')) {
-    $sf = Join-Path $src $f
-    if (Test-Path $sf) {
-        $df = Join-Path $dst $f
-        for ($try = 0; $try -lt 3; $try++) {
-            try { Copy-Item -Path $sf -Destination $df -Force -ErrorAction Stop; break }
-            catch { Start-Sleep -Milliseconds 400 }
-        }
+$dstPrefix = ($dst.TrimEnd('\', '/')) + '\'
+foreach ($n in @('hustfy','ffmpeg','yt-dlp','soffice.exe','soffice.bin','realesrgan-ncnn-vulkan')) {
+    $procs = Get-Process -Name $n -ErrorAction SilentlyContinue | Where-Object {
+        $_.Path -and $_.Path.StartsWith($dstPrefix, [System.StringComparison]::OrdinalIgnoreCase)
     }
+    if ($procs) {
+        $procs | Stop-Process -Force -ErrorAction SilentlyContinue
+        $procs | Wait-Process -Timeout 5 -ErrorAction SilentlyContinue
+    }
+}
+New-Item -ItemType Directory -Path $dst -Force | Out-Null
+$failed = $false
+foreach ($item in (Get-ChildItem -LiteralPath $src -File -ErrorAction SilentlyContinue)) {
+    $df = Join-Path $dst $item.Name
+    $ok = $false
+    for ($try = 0; $try -lt 10; $try++) {
+        try { Copy-Item -LiteralPath $item.FullName -Destination $df -Force -ErrorAction Stop; $ok = $true; break }
+        catch { Start-Sleep -Milliseconds 500 }
+    }
+    if (-not $ok) { $failed = $true }
 }
 $srcTools = Join-Path $src 'tools'
 $dstTools = Join-Path $dst 'tools'
-if (Test-Path $srcTools) {
+if (Test-Path -LiteralPath $srcTools) {
     New-Item -ItemType Directory -Path $dstTools -Force | Out-Null
-    for ($try = 0; $try -lt 3; $try++) {
-        try { Copy-Item -Path (Join-Path $srcTools '*') -Destination $dstTools -Recurse -Force -ErrorAction Stop; break }
-        catch { Start-Sleep -Milliseconds 400 }
+    $ok = $false
+    for ($try = 0; $try -lt 10; $try++) {
+        try {
+            Get-ChildItem -LiteralPath $srcTools -Force -ErrorAction Stop | ForEach-Object {
+                Copy-Item -LiteralPath $_.FullName -Destination $dstTools -Recurse -Force -ErrorAction Stop
+            }
+            $ok = $true
+            break
+        } catch { Start-Sleep -Milliseconds 500 }
     }
+    if (-not $ok) { $failed = $true }
 }
 $exe = Join-Path $dst 'hustfy.exe'
-if (Test-Path $exe) { Start-Process -FilePath $exe -WorkingDirectory $dst }
-if ($env:HUSTFY_TMP_ROOT -and (Test-Path $env:HUSTFY_TMP_ROOT)) {
-    Remove-Item -Path $env:HUSTFY_TMP_ROOT -Recurse -Force -ErrorAction SilentlyContinue
+if (Test-Path -LiteralPath $exe) { Start-Process -FilePath $exe -WorkingDirectory $dst }
+if (-not $failed -and $env:HUSTFY_TMP_ROOT -and (Test-Path -LiteralPath $env:HUSTFY_TMP_ROOT)) {
+    Remove-Item -LiteralPath $env:HUSTFY_TMP_ROOT -Recurse -Force -ErrorAction SilentlyContinue
 }
 "#;
         let mut cmd = std::process::Command::new("powershell.exe");
@@ -487,18 +660,26 @@ pub fn is_newer_ytdlp_version(current: &str, latest: &str) -> bool {
     false
 }
 
-pub async fn check_and_update_ytdlp(core: Arc<AppCore>) -> Result<Option<String>, String> {
+fn is_ytdlp_busy(core: &AppCore) -> bool {
+    core.ytdlp_in_use.load(std::sync::atomic::Ordering::Acquire) > 0
+        || crate::state::lock_unpoison(&core.downloads)
+            .iter()
+            .any(|d| d.status == "active" && d.engine.starts_with("yt-dlp"))
+}
+
+pub async fn check_and_update_ytdlp_cached(
+    core: Arc<AppCore>,
+    etag: Option<String>,
+) -> Result<YtDlpUpdateResult, String> {
     let ytdlp_path = crate::state::resolve_tools_dir(&core.app_data_dir)
         .join("yt-dlp")
         .join("yt-dlp.exe");
-    if !ytdlp_path.is_file() {
-        return Ok(None);
-    }
-    let ytdlp_busy = crate::state::lock_unpoison(&core.downloads)
-        .iter()
-        .any(|d| d.status == "active" && d.engine.starts_with("yt-dlp"));
-    if ytdlp_busy {
-        return Ok(None);
+    if !ytdlp_path.is_file() || is_ytdlp_busy(&core) {
+        return Ok(YtDlpUpdateResult {
+            updated_tag: None,
+            etag,
+            not_modified: false,
+        });
     }
 
     let mut ver_cmd = tokio::process::Command::new(&ytdlp_path);
@@ -506,6 +687,7 @@ pub async fn check_and_update_ytdlp(core: Arc<AppCore>) -> Result<Option<String>
     ver_cmd.creation_flags(0x0800_0000);
     ver_cmd
         .arg("--version")
+        .kill_on_drop(true)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null());
@@ -514,22 +696,47 @@ pub async fn check_and_update_ytdlp(core: Arc<AppCore>) -> Result<Option<String>
         .map_err(|_| "Timed out reading yt-dlp version".to_string())?
         .map_err(|e| format!("Failed to run yt-dlp: {}", e))?;
     if !ver_out.status.success() {
-        return Ok(None);
+        return Ok(YtDlpUpdateResult {
+            updated_tag: None,
+            etag,
+            not_modified: false,
+        });
     }
     let current_ver = String::from_utf8_lossy(&ver_out.stdout).trim().to_string();
 
-    let resp = core
+    let mut req = core
         .http_client
         .get("https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest")
         .header("Accept", "application/vnd.github+json")
         .header("X-GitHub-Api-Version", "2022-11-28")
-        .timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(15));
+    if let Some(tag) = etag.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        req = req.header("If-None-Match", tag);
+    }
+    let resp = req
         .send()
         .await
         .map_err(|e| format!("yt-dlp update check failed: {}", e))?;
+    if resp.status() == reqwest::StatusCode::NOT_MODIFIED {
+        return Ok(YtDlpUpdateResult {
+            updated_tag: None,
+            etag,
+            not_modified: true,
+        });
+    }
+    if resp.status() == reqwest::StatusCode::FORBIDDEN
+        || resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS
+    {
+        return Err("GitHub API rate limit reached — please retry later.".into());
+    }
     if !resp.status().is_success() {
         return Err(format!("yt-dlp update check returned HTTP {}", resp.status()));
     }
+    let new_etag = resp
+        .headers()
+        .get(reqwest::header::ETAG)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string());
     let body = resp
         .text()
         .await
@@ -538,7 +745,11 @@ pub async fn check_and_update_ytdlp(core: Arc<AppCore>) -> Result<Option<String>
         serde_json::from_str(&body).map_err(|e| format!("Invalid yt-dlp release JSON: {}", e))?;
 
     if !is_newer_ytdlp_version(&current_ver, &release.tag_name) {
-        return Ok(None);
+        return Ok(YtDlpUpdateResult {
+            updated_tag: None,
+            etag: new_etag,
+            not_modified: false,
+        });
     }
 
     let asset = release
@@ -549,6 +760,15 @@ pub async fn check_and_update_ytdlp(core: Arc<AppCore>) -> Result<Option<String>
     if !is_trusted_download_url(&asset.browser_download_url) {
         return Err("Untrusted yt-dlp download URL rejected".into());
     }
+    let checksums_url = find_checksums_url(&release.assets);
+    let expected_sha256 = resolve_asset_sha256(
+        &core.http_client,
+        asset.digest.as_deref(),
+        checksums_url.as_deref(),
+        &asset.name,
+        &asset.browser_download_url,
+    )
+    .await?;
 
     let new_path = ytdlp_path.with_file_name("yt-dlp.exe.new");
     let bak_path = ytdlp_path.with_file_name("yt-dlp.exe.bak");
@@ -558,6 +778,9 @@ pub async fn check_and_update_ytdlp(core: Arc<AppCore>) -> Result<Option<String>
         .send()
         .await
         .map_err(|e| format!("Failed to download yt-dlp: {}", e))?;
+    if !is_trusted_download_url(dl_resp.url().as_str()) {
+        return Err("Untrusted yt-dlp redirect URL rejected".into());
+    }
     if !dl_resp.status().is_success() {
         return Err(format!("yt-dlp download returned HTTP {}", dl_resp.status()));
     }
@@ -567,13 +790,18 @@ pub async fn check_and_update_ytdlp(core: Arc<AppCore>) -> Result<Option<String>
         .map_err(|e| format!("Failed to write yt-dlp.exe.new: {}", e))?;
     let mut stream = dl_resp.bytes_stream();
     let mut total = 0u64;
-    while let Some(chunk) = tokio::time::timeout(Duration::from_secs(30), stream.next())
-        .await
-        .map_err(|_| {
-            let _ = fs::remove_file(&new_path);
-            "yt-dlp download timed out".to_string()
-        })?
-    {
+    loop {
+        let next = match tokio::time::timeout(Duration::from_secs(30), stream.next()).await {
+            Ok(n) => n,
+            Err(_) => {
+                drop(file);
+                let _ = fs::remove_file(&new_path);
+                return Err("yt-dlp download timed out".to_string());
+            }
+        };
+        let Some(chunk) = next else {
+            break;
+        };
         let bytes = match chunk {
             Ok(b) => b,
             Err(e) => {
@@ -605,32 +833,49 @@ pub async fn check_and_update_ytdlp(core: Arc<AppCore>) -> Result<Option<String>
         return Err("Downloaded yt-dlp.exe failed validation".into());
     }
 
-    if let Some(ref digest) = asset.digest {
-        if digest.trim().to_ascii_lowercase().starts_with("sha256:") {
-            let new_c = new_path.clone();
-            let digest_c = digest.clone();
-            let verify_res = tokio::task::spawn_blocking(move || {
-                crate::state::verify_sha256_file(&new_c, &digest_c)
-            })
-            .await
-            .map_err(|e| e.to_string())?;
-            if let Err(e) = verify_res {
-                let _ = fs::remove_file(&new_path);
-                return Err(format!("yt-dlp integrity check failed: {}", e));
-            }
+    if !expected_sha256.is_empty() {
+        let new_c = new_path.clone();
+        let digest_c = expected_sha256;
+        let verify_res = tokio::task::spawn_blocking(move || {
+            crate::state::verify_sha256_file(&new_c, &digest_c)
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+        if let Err(e) = verify_res {
+            let _ = fs::remove_file(&new_path);
+            return Err(format!("yt-dlp integrity check failed: {}", e));
         }
     }
 
+    if is_ytdlp_busy(&core) {
+        let _ = fs::remove_file(&new_path);
+        return Ok(YtDlpUpdateResult {
+            updated_tag: None,
+            etag: new_etag,
+            not_modified: false,
+        });
+    }
+
     let _ = fs::remove_file(&bak_path);
-    fs::rename(&ytdlp_path, &bak_path)
-        .map_err(|e| format!("Failed to replace yt-dlp.exe: {}", e))?;
+    if let Err(e) = fs::rename(&ytdlp_path, &bak_path) {
+        let _ = fs::remove_file(&new_path);
+        return Err(format!("Failed to replace yt-dlp.exe: {}", e));
+    }
     if let Err(e) = fs::rename(&new_path, &ytdlp_path) {
         let _ = fs::rename(&bak_path, &ytdlp_path);
         let _ = fs::remove_file(&new_path);
         return Err(format!("Failed to activate new yt-dlp.exe: {}", e));
     }
     let _ = fs::remove_file(&bak_path);
-    Ok(Some(release.tag_name))
+    Ok(YtDlpUpdateResult {
+        updated_tag: Some(release.tag_name),
+        etag: new_etag,
+        not_modified: false,
+    })
+}
+
+pub async fn check_and_update_ytdlp(core: Arc<AppCore>) -> Result<Option<String>, String> {
+    Ok(check_and_update_ytdlp_cached(core, None).await?.updated_tag)
 }
 
 pub fn cleanup_stale_temp_dir(temp_root: &Path, now: std::time::SystemTime) {
@@ -778,12 +1023,12 @@ mod tests {
         let client = reqwest::Client::new();
 
         let newer_body = r#"{
-            "tag_name": "v1.2.0",
+            "tag_name": "v1.9.0",
             "body": "Bug fixes and speed improvements",
-            "html_url": "https://github.com/hngoos/hustfy/releases/tag/v1.2.0",
+            "html_url": "https://github.com/hngoos/hustfy/releases/tag/v1.9.0",
             "assets": [
-                {"name": "checksums.txt", "browser_download_url": "https://github.com/hngoos/hustfy/releases/download/v1.2.0/checksums.txt", "size": 100},
-                {"name": "Hustfy-Setup.exe", "browser_download_url": "https://github.com/hngoos/hustfy/releases/download/v1.2.0/Hustfy-Setup.exe", "size": 61000000, "digest": "sha256:2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"}
+                {"name": "checksums.txt", "browser_download_url": "https://github.com/hngoos/hustfy/releases/download/v1.9.0/checksums.txt", "size": 100},
+                {"name": "Hustfy-Setup.exe", "browser_download_url": "https://github.com/hngoos/hustfy/releases/download/v1.9.0/Hustfy-Setup.exe", "size": 61000000, "digest": "sha256:2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"}
             ]
         }"#.to_string();
         let url_newer = spawn_mock_api("200 OK", newer_body).await;
@@ -791,13 +1036,16 @@ mod tests {
             .await
             .unwrap()
             .expect("expected update info");
-        assert_eq!(info.tag_name, "v1.2.0");
-        assert_eq!(info.latest_version, "1.2.0");
+        assert_eq!(info.tag_name, "v1.9.0");
+        assert_eq!(info.latest_version, "1.9.0");
         assert_eq!(info.asset_name, "Hustfy-Setup.exe");
+        assert_eq!(info.sha256.as_deref(), Some("sha256:2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"));
+        let sums = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824 *Hustfy-Setup.exe\n";
         assert_eq!(
-            info.sha256.as_deref(),
+            parse_checksums_txt(sums, "hustfy-setup.exe").as_deref(),
             Some("sha256:2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824")
         );
+        assert!(parse_checksums_txt("invalid line", "Hustfy-Setup.exe").is_none());
 
         let same_body = r#"{"tag_name": "v1.0.0", "assets": []}"#.to_string();
         let url_same = spawn_mock_api("200 OK", same_body).await;

@@ -16,11 +16,11 @@ use tokio::sync::mpsc::unbounded_channel;
 use ui::App;
 
 fn main() -> iced::Result {
-    let Some(mut instance_guard) = single_instance::acquire_or_notify() else {
+    let start_hidden = std::env::args().any(|a| a == "--tray" || a == "--minimized");
+    let Some(mut instance_guard) = single_instance::acquire_or_notify(!start_hidden) else {
         return Ok(());
     };
 
-    let start_hidden = std::env::args().any(|a| a == "--tray" || a == "--minimized");
     tray::sync_start_with_windows_if_enabled();
     hustfy_lib::updater::spawn_startup_temp_cleanup();
 
@@ -28,10 +28,22 @@ fn main() -> iced::Result {
     instance_guard.spawn_wakeup_listener(tx.clone());
     let core = Arc::new(AppCore::load(tx.clone()));
 
-    // Keep tray handle and single-instance guard alive for the entire lifetime of the process.
-    let _tray_guard = tray::init_tray(tx).ok();
+    // At Windows login Shell_TrayWnd may not exist immediately; retry briefly before giving up.
+    let max_attempts = if start_hidden { 5 } else { 1 };
+    let mut tray_guard = None;
+    for attempt in 0..max_attempts {
+        if let Ok(g) = tray::init_tray(tx.clone()) {
+            tray_guard = Some(g);
+            break;
+        }
+        if attempt + 1 < max_attempts {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+    }
+    let tray_ready = tray_guard.is_some();
+    let _tray_guard = tray_guard;
 
-    ui::set_bootstrap(core, rx, start_hidden);
+    ui::set_bootstrap(core, rx, start_hidden && tray_ready, tray_ready);
 
     iced::daemon(App::boot, App::update, App::view)
         .title(App::title)

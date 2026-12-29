@@ -1,6 +1,6 @@
 use super::{
     encode_image_bytes, image_output_path, load_image_oriented, make_preview, parse_hex_color,
-    pdf_gif::images_to_pdf, pdf_gif::PdfPageMode, save_image_format, save_image_hq, source_stem,
+    pdf_gif, pdf_gif::PdfPageMode, save_image_format, save_image_hq, source_stem,
     PreviewBitmap, CREATE_NO_WINDOW,
 };
 #[cfg(windows)]
@@ -56,9 +56,15 @@ pub struct SampledColor {
     pub contrast_black: f32,
 }
 
-pub fn rasterize_svg_to_image(svg_bytes: &[u8], min_edge: u32) -> Result<DynamicImage, String> {
+fn rasterize_svg_with_opts(
+    svg_bytes: &[u8],
+    min_edge: u32,
+    load_fonts: bool,
+) -> Result<DynamicImage, String> {
     let mut opt = usvg::Options::default();
-    opt.fontdb_mut().load_system_fonts();
+    if load_fonts {
+        opt.fontdb_mut().load_system_fonts();
+    }
     let tree = usvg::Tree::from_data(svg_bytes, &opt)
         .map_err(|e| format!("Failed to parse SVG: {}", e))?;
     let size = tree.size();
@@ -94,6 +100,14 @@ pub fn rasterize_svg_to_image(svg_bytes: &[u8], min_edge: u32) -> Result<Dynamic
     let img = RgbaImage::from_raw(px_w, px_h, raw)
         .ok_or_else(|| "SVG raster buffer mismatch".to_string())?;
     Ok(DynamicImage::ImageRgba8(img))
+}
+
+pub fn rasterize_svg_no_fonts(svg_bytes: &[u8], min_edge: u32) -> Result<DynamicImage, String> {
+    rasterize_svg_with_opts(svg_bytes, min_edge, false)
+}
+
+pub fn rasterize_svg_to_image(svg_bytes: &[u8], min_edge: u32) -> Result<DynamicImage, String> {
+    rasterize_svg_with_opts(svg_bytes, min_edge, true)
 }
 
 pub fn raster_to_svg(
@@ -156,7 +170,7 @@ pub fn render_qr_preview(content: &str, fg_hex: &str, bg_hex: &str) -> Result<Pr
         .light_color(svg::Color(&bg_str))
         .quiet_zone(true)
         .build();
-    let raster = rasterize_svg_to_image(svg_markup.as_bytes(), 384)?;
+    let raster = rasterize_svg_no_fonts(svg_markup.as_bytes(), 384)?;
     Ok(make_preview(&raster, 512))
 }
 
@@ -187,7 +201,7 @@ pub fn generate_qr_code(
         .quiet_zone(true)
         .build();
 
-    let raster = rasterize_svg_to_image(svg_markup.as_bytes(), target_px)?;
+    let raster = rasterize_svg_no_fonts(svg_markup.as_bytes(), target_px)?;
     let preview = make_preview(&raster, 512);
     let ext = out_ext.trim_start_matches('.').to_ascii_lowercase();
     let out_path = image_output_path(out_dir, "qrcode", "", &ext);
@@ -200,14 +214,14 @@ pub fn generate_qr_code(
         "pdf" => {
             let tmp_png = std::env::temp_dir().join(format!("hustfy-qr-{}.png", Uuid::new_v4()));
             save_image_format(&raster, &tmp_png, "png", 100)?;
-            let pdf_res = images_to_pdf(std::slice::from_ref(&tmp_png), out_dir, PdfPageMode::Fit, 24.0);
+            let pdf_res = pdf_gif::write_images_to_pdf_path(
+                std::slice::from_ref(&tmp_png),
+                &out_path,
+                PdfPageMode::Fit,
+                24.0,
+            );
             let _ = fs::remove_file(&tmp_png);
-            let built_pdf = pdf_res?;
-            let _ = fs::rename(&built_pdf, &out_path).or_else(|_| {
-                fs::copy(&built_pdf, &out_path).map(|_| {
-                    let _ = fs::remove_file(&built_pdf);
-                })
-            });
+            pdf_res?;
         }
         _ => {
             save_image_hq(&raster, &out_path, &ext, 95)?;
@@ -243,10 +257,38 @@ pub fn encode_image_base64(input: &Path, fmt: Base64Format) -> Result<String, St
     })
 }
 
+fn unwrap_embedded_base64(input: &str) -> &str {
+    let s = input.trim();
+    let low = s.to_ascii_lowercase();
+    // Unwrap HTML <img ... src="...">
+    if low.contains("<img") {
+        if let Some(src_pos) = low.find("src=") {
+            let after = s[src_pos + 4..].trim_start();
+            if let Some(q) = after.chars().next().filter(|&c| c == '"' || c == '\'') {
+                let inner = &after[1..];
+                if let Some(end) = inner.find(q) {
+                    return inner[..end].trim();
+                }
+            }
+        }
+    }
+    // Unwrap CSS url(...)
+    if let Some(url_pos) = low.find("url(") {
+        let after = &s[url_pos + 4..];
+        if let Some(end) = after.rfind(')') {
+            let inner = after[..end].trim();
+            return inner
+                .trim_matches(|c| c == '"' || c == '\'')
+                .trim();
+        }
+    }
+    s
+}
+
 pub fn decode_base64_to_image(raw: &str, out_dir: &Path) -> Result<PathBuf, String> {
     const MAX_RAW_LEN: usize = 44 * 1024 * 1024;
     const MAX_DECODED_LEN: usize = 32 * 1024 * 1024;
-    let trimmed = raw.trim();
+    let trimmed = unwrap_embedded_base64(raw);
     if trimmed.is_empty() {
         return Err("Paste a Base64 string or data URL first".into());
     }
@@ -286,23 +328,27 @@ pub fn decode_base64_to_image(raw: &str, out_dir: &Path) -> Result<PathBuf, Stri
         return Err("Decoded image exceeds the 32 MB safety limit".into());
     }
 
-    let ext = hint_ext.unwrap_or_else(|| {
-        if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-            "png"
-        } else if bytes.starts_with(b"\xFF\xD8\xFF") {
-            "jpg"
-        } else if bytes.starts_with(b"GIF8") {
-            "gif"
-        } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-            "webp"
-        } else if bytes.starts_with(b"BM") {
-            "bmp"
-        } else if bytes.windows(4).take(64).any(|w| w == b"<svg") {
-            "svg"
-        } else {
-            "png"
+    let head_len = bytes.len().min(1024);
+    let head_low = String::from_utf8_lossy(&bytes[..head_len]).to_ascii_lowercase();
+    let looks_svg = head_low.contains("<svg");
+    let ext = if looks_svg || hint_ext == Some("svg") && head_low.contains('<') {
+        "svg"
+    } else {
+        let fmt = image::guess_format(&bytes)
+            .map_err(|_| "Decoded bytes are not a recognized image format".to_string())?;
+        match fmt {
+            image::ImageFormat::Png => "png",
+            image::ImageFormat::Jpeg => "jpg",
+            image::ImageFormat::Gif => "gif",
+            image::ImageFormat::WebP => "webp",
+            image::ImageFormat::Bmp => "bmp",
+            image::ImageFormat::Tiff => "tiff",
+            image::ImageFormat::Ico => "ico",
+            image::ImageFormat::Qoi => "qoi",
+            image::ImageFormat::Tga => "tga",
+            _ => hint_ext.ok_or_else(|| "Unsupported decoded image format".to_string())?,
         }
-    });
+    };
 
     let out_path = image_output_path(out_dir, "decoded", "", ext);
     fs::create_dir_all(out_dir).map_err(|e| e.to_string())?;
@@ -474,9 +520,12 @@ pub fn extract_dominant_palette(img: &DynamicImage, count: usize) -> Vec<[u8; 3]
 pub fn compare_images_diff(img_a: &DynamicImage, img_b: &DynamicImage) -> (PreviewBitmap, f32) {
     let preview_a = img_a.resize(640, 640, FilterType::Triangle).to_rgba8();
     let (w, h) = preview_a.dimensions();
-    let preview_b = img_b
-        .resize_exact(w, h, FilterType::Triangle)
-        .to_rgba8();
+    // Fit-contain Image B preserving aspect ratio so aspect differences don't distort.
+    let fit_b = img_b.resize(w, h, FilterType::Triangle).to_rgba8();
+    let mut preview_b = RgbaImage::from_pixel(w, h, Rgba([0, 0, 0, 0]));
+    let ox = ((w.saturating_sub(fit_b.width())) / 2) as i64;
+    let oy = ((h.saturating_sub(fit_b.height())) / 2) as i64;
+    image::imageops::replace(&mut preview_b, &fit_b, ox, oy);
 
     let mut diff_rgba = vec![0u8; (w * h * 4) as usize];
     let mut sum_err = 0.0f64;
@@ -487,7 +536,8 @@ pub fn compare_images_diff(img_a: &DynamicImage, img_b: &DynamicImage) -> (Previ
             let dr = (pa[0] as i32 - pb[0] as i32).abs() as f32;
             let dg = (pa[1] as i32 - pb[1] as i32).abs() as f32;
             let db = (pa[2] as i32 - pb[2] as i32).abs() as f32;
-            let mag = (dr + dg + db) / (3.0 * 255.0);
+            let da = (pa[3] as i32 - pb[3] as i32).abs() as f32;
+            let mag = (dr + dg + db + da) / (4.0 * 255.0);
             sum_err += mag as f64;
             let idx = ((y * w + x) * 4) as usize;
             if mag < 0.02 {
@@ -655,6 +705,7 @@ fn discover_cdp_page_path(
 struct CdpClient {
     stream: TcpStream,
     next_id: u64,
+    load_fired: bool,
 }
 
 impl CdpClient {
@@ -694,7 +745,11 @@ impl CdpClient {
         if !status_line.contains("101") {
             return Err(format!("CDP WebSocket upgrade failed: {}", status_line));
         }
-        Ok(Self { stream, next_id: 0 })
+        Ok(Self {
+            stream,
+            next_id: 0,
+            load_fired: false,
+        })
     }
 
     fn send_frame(&mut self, opcode: u8, payload: &[u8]) -> Result<(), String> {
@@ -815,6 +870,9 @@ impl CdpClient {
             let Ok(msg) = serde_json::from_str::<serde_json::Value>(&txt) else {
                 continue;
             };
+            if msg.get("method").and_then(|v| v.as_str()) == Some("Page.loadEventFired") {
+                self.load_fired = true;
+            }
             if msg.get("id").and_then(|v| v.as_u64()) != Some(id) {
                 continue;
             }
@@ -826,17 +884,81 @@ impl CdpClient {
     }
 
     fn wait_for_load(&mut self, deadline: Instant) {
+        if self.load_fired {
+            return;
+        }
         while Instant::now() < deadline {
             let Ok(txt) = self.recv_text(deadline) else {
                 break;
             };
             if let Ok(msg) = serde_json::from_str::<serde_json::Value>(&txt) {
                 if msg.get("method").and_then(|v| v.as_str()) == Some("Page.loadEventFired") {
+                    self.load_fired = true;
                     break;
                 }
             }
         }
     }
+}
+
+#[cfg(not(test))]
+fn is_blocked_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let oct = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_broadcast()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                || (oct[0] == 100 && (64..=127).contains(&oct[1]))
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_blocked_ip(std::net::IpAddr::V4(v4));
+            }
+            let seg0 = v6.segments()[0];
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (seg0 & 0xfe00) == 0xfc00
+                || (seg0 & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+#[cfg(not(test))]
+fn ensure_public_url(parsed: &Url) -> Result<(), String> {
+    use std::net::ToSocketAddrs;
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| "URL must include a hostname".to_string())?
+        .trim_matches(['[', ']'])
+        .to_ascii_lowercase();
+    if host == "localhost"
+        || host.ends_with(".localhost")
+        || host.ends_with(".local")
+        || host.ends_with(".internal")
+        || host == "metadata.google.internal"
+    {
+        return Err("Private or local network URLs cannot be captured".into());
+    }
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        if is_blocked_ip(ip) {
+            return Err("Private or local IP addresses cannot be captured".into());
+        }
+        return Ok(());
+    }
+    let port = parsed.port_or_known_default().unwrap_or(443);
+    if let Ok(addrs) = (host.as_str(), port).to_socket_addrs() {
+        for addr in addrs {
+            if is_blocked_ip(addr.ip()) {
+                return Err("URL resolves to a private or local IP address".into());
+            }
+        }
+    }
+    Ok(())
 }
 
 pub fn capture_url_to_image(
@@ -848,8 +970,11 @@ pub fn capture_url_to_image(
     out_ext: &str,
 ) -> Result<PathBuf, String> {
     let trimmed = raw_url.trim();
-    let normalized = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+    let low = trimmed.to_ascii_lowercase();
+    let normalized = if low.starts_with("http://") || low.starts_with("https://") {
         trimmed.to_string()
+    } else if low.contains("://") {
+        return Err("Only public http:// or https:// URLs are supported".into());
     } else {
         format!("https://{}", trimmed)
     };
@@ -857,6 +982,8 @@ pub fn capture_url_to_image(
     if !matches!(parsed.scheme(), "http" | "https") {
         return Err("Only public http:// or https:// URLs are supported".into());
     }
+    #[cfg(not(test))]
+    ensure_public_url(&parsed)?;
     let browser = find_chromium_browser()
         .ok_or_else(|| "No Chromium browser (Edge, Chrome, or Brave) found on this PC".to_string())?;
 
@@ -929,6 +1056,7 @@ pub fn capture_url_to_image(
         }),
         deadline,
     )?;
+    cdp.load_fired = false;
     let nav = cdp.call("Page.navigate", json!({ "url": parsed.as_str() }), deadline)?;
     if let Some(err_text) = nav.get("errorText").and_then(|v| v.as_str()) {
         if !err_text.is_empty() {

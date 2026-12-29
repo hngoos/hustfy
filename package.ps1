@@ -158,6 +158,12 @@ if (Test-Path $portableZip) {
     $true
 )
 
+# Installed copies must NOT ship the portable marker file.
+$portableMarker = Join-Path $staging 'hustfy.portable'
+if (Test-Path -LiteralPath $portableMarker) {
+    Remove-Item -LiteralPath $portableMarker -Force
+}
+
 Write-Host "Building installer v$appVersion with $iscc ..."
 $issPath = Join-Path $PSScriptRoot 'installer.iss'
 & $iscc "/DSourceDir=$staging" "/DOutputDir=$OutDir" "/DAppVersion=$appVersion" $issPath
@@ -171,7 +177,14 @@ $setupExe = Join-Path $OutDir "Hustfy-v$appVersion-Setup.exe"
 if (-not (Test-Path $setupExe)) {
     throw "Expected installer not found at $setupExe"
 }
+$setupHash = (Get-FileHash -LiteralPath $setupExe -Algorithm SHA256).Hash.ToLowerInvariant()
+$portableHash = (Get-FileHash -LiteralPath $portableZip -Algorithm SHA256).Hash.ToLowerInvariant()
+$sumsPath = Join-Path $OutDir 'SHA256SUMS.txt'
+$sumsContent = "$setupHash  Hustfy-v$appVersion-Setup.exe`n$portableHash  Hustfy-v$appVersion-Portable.zip`n"
+[System.IO.File]::WriteAllText($sumsPath, $sumsContent, [System.Text.Encoding]::ASCII)
+
 $setupMb = [math]::Round(((Get-Item $setupExe).Length / 1MB), 2)
 $portableMb = [math]::Round(((Get-Item $portableZip).Length / 1MB), 2)
 Write-Host "Built installer: $setupExe ($setupMb MB)"
 Write-Host "Built portable:  $portableZip ($portableMb MB)"
+Write-Host "Built checksums: $sumsPath"

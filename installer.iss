@@ -69,11 +69,11 @@ begin
   EscapedDir := TargetDir;
   StringChangeEx(EscapedDir, '''', '''''', True);
   Params := '-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "' +
-    '$dir = ''' + EscapedDir + '''; ' +
-    'foreach ($n in @(''hustfy'',''ffmpeg'',''yt-dlp'',''soffice.bin'',''realesrgan-ncnn-vulkan'')) { ' +
-    'Get-Process -Name $n -ErrorAction SilentlyContinue | ' +
-    'Where-Object { $_.Path -and $_.Path.StartsWith($dir, [System.StringComparison]::OrdinalIgnoreCase) } | ' +
-    'Stop-Process -Force -ErrorAction SilentlyContinue }"';
+    '$dir = ''' + EscapedDir + '''.TrimEnd(''\'', ''/'') + ''\''; ' +
+    'foreach ($n in @(''hustfy'',''ffmpeg'',''yt-dlp'',''soffice.exe'',''soffice.bin'',''realesrgan-ncnn-vulkan'')) { ' +
+    '$procs = Get-Process -Name $n -ErrorAction SilentlyContinue | ' +
+    'Where-Object { $_.Path -and $_.Path.StartsWith($dir, [System.StringComparison]::OrdinalIgnoreCase) }; ' +
+    'if ($procs) { $procs | Stop-Process -Force -ErrorAction SilentlyContinue; $procs | Wait-Process -Timeout 5 -ErrorAction SilentlyContinue } }"';
   Exec('powershell.exe', Params, '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
 end;
 

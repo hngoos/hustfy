@@ -1,6 +1,11 @@
 use hustfy_lib::events::{CoreEvent, EventTx};
+use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+
+thread_local! {
+    static STARTUP_MENU_ITEM: RefCell<Option<CheckMenuItem>> = const { RefCell::new(None) };
+}
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
@@ -30,6 +35,17 @@ extern "system" {
         options: u32,
         sam_desired: u32,
         result: *mut *mut std::ffi::c_void,
+    ) -> i32;
+    fn RegCreateKeyExW(
+        hkey: *mut std::ffi::c_void,
+        sub_key: *const u16,
+        reserved: u32,
+        class: *mut u16,
+        options: u32,
+        sam_desired: u32,
+        security_attributes: *const std::ffi::c_void,
+        result: *mut *mut std::ffi::c_void,
+        disposition: *mut u32,
     ) -> i32;
     fn RegQueryValueExW(
         hkey: *mut std::ffi::c_void,
@@ -92,12 +108,17 @@ pub fn set_start_with_windows(enabled: bool) -> Result<(), String> {
     let val_name = wide("Hustfy");
     let mut hkey: *mut std::ffi::c_void = std::ptr::null_mut();
     unsafe {
-        let rc = RegOpenKeyExW(
+        let mut disposition: u32 = 0;
+        let rc = RegCreateKeyExW(
             HKEY_CURRENT_USER,
             sub_key.as_ptr(),
             0,
+            std::ptr::null_mut(),
+            0,
             KEY_SET_VALUE,
+            std::ptr::null(),
             &mut hkey,
+            &mut disposition,
         );
         if rc != ERROR_SUCCESS {
             return Err(format!("Failed to open startup registry key ({})", rc));
@@ -251,17 +272,25 @@ pub fn init_tray(events: EventTx) -> Result<TrayGuard, String> {
     menu.append(&quit_item).map_err(|e| e.to_string())?;
 
     let icon_tx = events.clone();
-    TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
-        if let TrayIconEvent::Click {
+    TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| match event {
+        TrayIconEvent::Click {
             button: MouseButton::Left,
             button_state: MouseButtonState::Up,
             ..
-        } = event
-        {
+        }
+        | TrayIconEvent::DoubleClick {
+            button: MouseButton::Left,
+            ..
+        } => {
             let _ = icon_tx.send(CoreEvent::TrayShowWindow);
         }
+        _ => {}
     }));
 
+    // muda CheckMenuItem is !Send, so stash it in main-thread TLS (where Win32 WM_COMMAND fires).
+    STARTUP_MENU_ITEM.with(|slot| {
+        *slot.borrow_mut() = Some(startup_item.clone());
+    });
     let menu_tx = events;
     MenuEvent::set_event_handler(Some(Arc::new(move |event: MenuEvent| {
         match event.id.0.as_str() {
@@ -276,6 +305,11 @@ pub fn init_tray(events: EventTx) -> Result<TrayGuard, String> {
                 let enabled = !prev;
                 if set_start_with_windows(enabled).is_err() {
                     startup_checked.store(prev, Ordering::Release);
+                    STARTUP_MENU_ITEM.with(|slot| {
+                        if let Some(item) = slot.borrow().as_ref() {
+                            item.set_checked(prev);
+                        }
+                    });
                 } else {
                     let _ = menu_tx.send(CoreEvent::TrayToggleStartup(enabled));
                 }
@@ -292,6 +326,7 @@ pub fn init_tray(events: EventTx) -> Result<TrayGuard, String> {
         .with_tooltip(format!("Hustfy v{}", hustfy_lib::updater::CURRENT_VERSION))
         .with_icon(icon)
         .with_menu(Box::new(menu))
+        .with_menu_on_left_click(false)
         .build()
         .map_err(|e| format!("Failed to build system tray: {}", e))?;
 
