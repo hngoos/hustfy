@@ -221,6 +221,10 @@ pub enum Message {
     ConfirmInstallUpdate,
     CancelInstallUpdate,
     UpdateLaunched(Result<PathBuf, String>),
+    PickCookiesFile,
+    CookiesFilePicked(Result<Option<(String, usize)>, String>),
+    CookiesBootChecked(Option<usize>),
+    ClearCookiesFile,
 }
 
 pub struct App {
@@ -237,6 +241,8 @@ pub struct App {
 
     // Shared output folder & Download Manager state
     download_dir: String,
+    cookies_file: Option<String>,
+    cookies_count: Option<usize>,
     dl_url: String,
     dl_inspecting: bool,
     dl_preview: Option<LinkPreview>,
@@ -403,6 +409,8 @@ impl App {
             route,
             dark: cfg.theme != "light",
             download_dir: cfg.download_dir,
+            cookies_file: cfg.cookies_file.clone(),
+            cookies_count: None,
             dl_url: String::new(),
             dl_inspecting: false,
             dl_preview: None,
@@ -476,6 +484,19 @@ impl App {
             |_| Message::StartDeferredUpdateCheck,
         ));
         tasks.push(app.refresh_missing_files_task());
+        if let Some(ck_path) = app.cookies_file.clone() {
+            tasks.push(Task::perform(
+                async move {
+                    tokio::task::spawn_blocking(move || {
+                        downloader::validate_cookies_file(std::path::Path::new(&ck_path)).ok()
+                    })
+                    .await
+                    .ok()
+                    .flatten()
+                },
+                Message::CookiesBootChecked,
+            ));
+        }
         (app, Task::batch(tasks))
     }
 
@@ -531,6 +552,7 @@ impl App {
         cfg.update_etag = self.update_etag.clone();
         cfg.ytdlp_etag = self.ytdlp_etag.clone();
         cfg.last_update_check_epoch = self.last_update_check_epoch;
+        cfg.cookies_file = self.cookies_file.clone();
         let _ = self.core.save_config(&cfg);
     }
 
@@ -1228,6 +1250,42 @@ impl App {
                     Message::DownloadDirPicked,
                 )
             }
+            Message::PickCookiesFile => {
+                let core = Arc::clone(&self.core);
+                Task::perform(
+                    downloader::pick_cookies_file(core),
+                    Message::CookiesFilePicked,
+                )
+            }
+            Message::CookiesFilePicked(res) => match res {
+                Ok(Some((path, count))) => {
+                    self.cookies_file = Some(path);
+                    self.cookies_count = Some(count);
+                    self.dl_error = None;
+                    if !self.dl_url.trim().is_empty()
+                        && self.dl_preview.is_none()
+                        && !self.dl_inspecting
+                    {
+                        return self.update(Message::InspectDownloadUrl);
+                    }
+                    Task::none()
+                }
+                Ok(None) => Task::none(),
+                Err(e) => {
+                    self.dl_error = Some(e);
+                    Task::none()
+                }
+            },
+            Message::CookiesBootChecked(cnt) => {
+                self.cookies_count = cnt;
+                Task::none()
+            }
+            Message::ClearCookiesFile => {
+                downloader::clear_cookies_file(&self.core);
+                self.cookies_file = None;
+                self.cookies_count = None;
+                Task::none()
+            }
             Message::DownloadDirPicked(res) => {
                 match res {
                     Ok(Some(dir)) => {
@@ -1885,7 +1943,7 @@ impl App {
 
         let input_bar = row![
             text_input(
-                "Paste any public link and press Enter...",
+                "Paste any link and press Enter...",
                 &self.dl_url
             )
             .on_input(Message::DownloadUrlChanged)
@@ -1921,22 +1979,34 @@ impl App {
         }
 
         if let Some(err) = &self.dl_error {
+            let needs_cookies = err.contains("cookies.txt")
+                || err.contains("R-18")
+                || err.contains("Login");
+            let mut err_row = row![
+                icons::alert(14.0, p.error_fg),
+                text(err.as_str()).size(12.0).color(p.error_fg).width(Length::Fill),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center);
+            if needs_cookies {
+                err_row = err_row.push(
+                    button(text("Load cookies.txt").size(11.5))
+                        .on_press(Message::PickCookiesFile)
+                        .padding(Padding::from([4, 10]))
+                        .style(theme::secondary_btn_style(p)),
+                );
+            }
+            err_row = err_row.push(
+                button(icons::close(11.0, p.error_fg))
+                    .on_press(Message::DismissDlError)
+                    .padding(Padding::from([2, 4]))
+                    .style(theme::ghost_btn_style(p)),
+            );
             content = content.push(
-                container(
-                    row![
-                        icons::alert(14.0, p.error_fg),
-                        text(err.as_str()).size(12.0).color(p.error_fg).width(Length::Fill),
-                        button(icons::close(11.0, p.error_fg))
-                            .on_press(Message::DismissDlError)
-                            .padding(Padding::from([2, 4]))
-                            .style(theme::ghost_btn_style(p)),
-                    ]
-                    .spacing(8)
-                    .align_y(Alignment::Center),
-                )
-                .padding(Padding::from([8, 12]))
-                .width(Length::Fill)
-                .style(theme::error_box_style(p)),
+                container(err_row)
+                    .padding(Padding::from([8, 12]))
+                    .width(Length::Fill)
+                    .style(theme::error_box_style(p)),
             );
         }
 
@@ -1969,6 +2039,54 @@ impl App {
 
         if active_count > 0 {
             filters = filters.push(text(format_speed(total_speed)).size(11.5).color(p.muted));
+        }
+        if let Some(ref ck_path) = self.cookies_file {
+            let ck_name = std::path::Path::new(ck_path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("cookies.txt");
+            let valid = self.cookies_count.is_some();
+            let col = if valid { p.success } else { p.error_fg };
+            let tip = match self.cookies_count {
+                Some(n) => format!("Cookies active: {} ({} cookies) — click to change", ck_name, n),
+                None => format!("Cookies file missing or invalid: {} — click to replace", ck_name),
+            };
+            filters = filters.push(icon_tooltip(
+                button(
+                    row![icons::key(13.0, col), text("Cookies").size(12.0).color(col)]
+                        .spacing(5)
+                        .align_y(Alignment::Center),
+                )
+                .on_press(Message::PickCookiesFile)
+                .padding(Padding::from([5, 9]))
+                .style(theme::ghost_btn_style(p)),
+                tip,
+                p,
+                tooltip::Position::Top,
+            ));
+            filters = filters.push(icon_tooltip(
+                button(icons::close(11.0, p.muted))
+                    .on_press(Message::ClearCookiesFile)
+                    .padding(Padding::from([5, 5]))
+                    .style(theme::ghost_btn_style(p)),
+                "Remove cookies.txt",
+                p,
+                tooltip::Position::Top,
+            ));
+        } else {
+            filters = filters.push(icon_tooltip(
+                button(
+                    row![icons::key(13.0, p.muted), text("Cookies").size(12.0).color(p.muted)]
+                        .spacing(5)
+                        .align_y(Alignment::Center),
+                )
+                .on_press(Message::PickCookiesFile)
+                .padding(Padding::from([5, 9]))
+                .style(theme::ghost_btn_style(p)),
+                "Load cookies.txt for Pixiv R-18 & login-required links",
+                p,
+                tooltip::Position::Top,
+            ));
         }
         filters = filters.push(
             button(text("Clear completed").size(12.0))

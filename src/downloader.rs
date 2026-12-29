@@ -291,9 +291,207 @@ fn extra_referer_for_url(url: &str) -> Option<&'static str> {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NetscapeCookie {
+    pub domain: String,
+    pub include_subdomains: bool,
+    pub path: String,
+    pub secure: bool,
+    pub expires: i64,
+    pub name: String,
+    pub value: String,
+}
+
+pub fn parse_netscape_cookies(raw: &str) -> Vec<NetscapeCookie> {
+    let mut out = Vec::new();
+    for raw_line in raw.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if line.is_empty() {
+            continue;
+        }
+        let body = if let Some(stripped) = line.strip_prefix("#HttpOnly_") {
+            stripped
+        } else if line.starts_with('#') {
+            continue;
+        } else {
+            line
+        };
+        let cols: Vec<&str> = body.split('\t').collect();
+        if cols.len() != 7 {
+            continue;
+        }
+        let raw_domain = cols[0].trim();
+        let name = cols[5];
+        let value = cols[6];
+        if raw_domain.is_empty()
+            || name.is_empty()
+            || name
+                .bytes()
+                .any(|b| matches!(b, b'=' | b';' | b'\r' | b'\n' | 0) || b.is_ascii_whitespace())
+            || value.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0))
+        {
+            continue;
+        }
+        let include_subdomains =
+            cols[1].trim().eq_ignore_ascii_case("TRUE") || raw_domain.starts_with('.');
+        let domain = raw_domain.trim_start_matches('.').to_ascii_lowercase();
+        if domain.is_empty() {
+            continue;
+        }
+        let path = if cols[2].is_empty() {
+            "/".to_string()
+        } else {
+            cols[2].to_string()
+        };
+        let secure = cols[3].trim().eq_ignore_ascii_case("TRUE");
+        let expires = cols[4].trim().parse::<i64>().unwrap_or(0);
+        out.push(NetscapeCookie {
+            domain,
+            include_subdomains,
+            path,
+            secure,
+            expires,
+            name: name.to_string(),
+            value: value.to_string(),
+        });
+    }
+    out
+}
+
+pub fn build_cookie_header_from_list(
+    cookies: &[NetscapeCookie],
+    url: &str,
+    now_unix: i64,
+) -> Option<String> {
+    let u = Url::parse(url).ok()?;
+    let scheme = u.scheme();
+    if scheme != "http" && scheme != "https" {
+        return None;
+    }
+    let host = u.host_str()?.to_ascii_lowercase();
+    let req_path = if u.path().is_empty() { "/" } else { u.path() };
+
+    let mut matched: Vec<&NetscapeCookie> = cookies
+        .iter()
+        .filter(|c| {
+            if c.secure && scheme != "https" {
+                return false;
+            }
+            if c.expires > 0 && c.expires < now_unix {
+                return false;
+            }
+            let domain_ok = host == c.domain
+                || (c.include_subdomains
+                    && host.len() > c.domain.len()
+                    && host.ends_with(&c.domain)
+                    && host.as_bytes()[host.len() - c.domain.len() - 1] == b'.');
+            if !domain_ok {
+                return false;
+            }
+            req_path == c.path
+                || (req_path.starts_with(&c.path)
+                    && (c.path.ends_with('/')
+                        || req_path.as_bytes().get(c.path.len()) == Some(&b'/')))
+        })
+        .collect();
+
+    if matched.is_empty() {
+        return None;
+    }
+    matched.sort_by_key(|a| std::cmp::Reverse(a.path.len()));
+    let mut seen = std::collections::HashSet::new();
+    let mut pairs = Vec::with_capacity(matched.len());
+    for c in matched {
+        if seen.insert(c.name.as_str()) {
+            pairs.push(format!("{}={}", c.name, c.value));
+        }
+    }
+    (!pairs.is_empty()).then(|| pairs.join("; "))
+}
+
+#[derive(Default)]
+struct CookieJarCache {
+    active_path: Option<PathBuf>,
+    cached: Option<(PathBuf, Option<std::time::SystemTime>, u64, Vec<NetscapeCookie>)>,
+}
+
+static ACTIVE_COOKIE_JAR: std::sync::LazyLock<Mutex<CookieJarCache>> =
+    std::sync::LazyLock::new(|| Mutex::new(CookieJarCache::default()));
+
+const MAX_COOKIES_FILE_BYTES: u64 = 10 * 1024 * 1024;
+
+pub fn set_active_cookies_path(path: Option<PathBuf>) {
+    let mut jar = crate::state::lock_unpoison(&ACTIVE_COOKIE_JAR);
+    jar.active_path = path;
+    jar.cached = None;
+}
+
+fn active_cookies_path_existing() -> Option<PathBuf> {
+    let jar = crate::state::lock_unpoison(&ACTIVE_COOKIE_JAR);
+    jar.active_path.clone().filter(|p| p.is_file())
+}
+
+fn configured_cookies_path(core: &AppCore) -> Option<PathBuf> {
+    let p_opt = crate::state::lock_unpoison(&core.config)
+        .cookies_file
+        .clone();
+    p_opt.map(PathBuf::from).filter(|p| p.is_file())
+}
+
+pub fn validate_cookies_file(path: &Path) -> Result<usize, String> {
+    let meta = fs::metadata(path).map_err(|e| format!("Cannot read cookies file: {}", e))?;
+    if !meta.is_file() {
+        return Err("Selected cookies path is not a file.".into());
+    }
+    if meta.len() > MAX_COOKIES_FILE_BYTES {
+        return Err("Cookies file is too large (max 10 MB).".into());
+    }
+    let raw = fs::read_to_string(path)
+        .map_err(|_| "Cookies file must be UTF-8 text in Netscape cookies.txt format.".to_string())?;
+    let parsed = parse_netscape_cookies(&raw);
+    if parsed.is_empty() {
+        return Err("No valid Netscape cookies found in file. Export cookies.txt in Netscape format.".into());
+    }
+    Ok(parsed.len())
+}
+
+pub fn cookie_header_for_url(path: &Path, url: &str) -> Option<String> {
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_COOKIES_FILE_BYTES {
+        return None;
+    }
+    let mtime = meta.modified().ok();
+    let len = meta.len();
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+
+    let mut jar = crate::state::lock_unpoison(&ACTIVE_COOKIE_JAR);
+    let cache_hit = jar
+        .cached
+        .as_ref()
+        .is_some_and(|(p, mt, sz, _)| p == path && *mt == mtime && *sz == len);
+    if !cache_hit {
+        let raw = fs::read_to_string(path).ok()?;
+        let parsed = parse_netscape_cookies(&raw);
+        jar.cached = Some((path.to_path_buf(), mtime, len, parsed));
+    }
+    let (_, _, _, ref cookies) = jar.cached.as_ref()?;
+    build_cookie_header_from_list(cookies, url, now_unix)
+}
+
+fn active_cookie_header_for_url(url: &str) -> Option<String> {
+    let path = active_cookies_path_existing()?;
+    cookie_header_for_url(&path, url)
+}
+
 fn apply_extra_headers(mut req: reqwest::RequestBuilder, url: &str, referer: Option<&str>) -> reqwest::RequestBuilder {
     if let Some(r) = referer.or_else(|| extra_referer_for_url(url)) {
         req = req.header(REFERER, r);
+    }
+    if let Some(hdr) = active_cookie_header_for_url(url) {
+        req = req.header(reqwest::header::COOKIE, hdr);
     }
     req
 }
@@ -1451,23 +1649,39 @@ pub fn parse_pixiv_artwork_id(raw: &str) -> Option<String> {
 async fn resolve_pixiv_artwork(
     client: &reqwest::Client,
     url: &str,
+    cookies_path: Option<&Path>,
 ) -> Result<LinkPreview, String> {
     let id = parse_pixiv_artwork_id(url)
         .ok_or_else(|| "Invalid Pixiv artwork URL.".to_string())?;
     let referer = format!("https://www.pixiv.net/en/artworks/{}", id);
     let ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
+    let build_req = |target_url: &str| {
+        let mut req = client
+            .get(target_url)
+            .header(USER_AGENT, ua)
+            .header(REFERER, &referer)
+            .timeout(Duration::from_secs(12));
+        if let Some(hdr) = cookies_path.and_then(|cp| cookie_header_for_url(cp, target_url)) {
+            req = req.header(reqwest::header::COOKIE, hdr);
+        }
+        req
+    };
+
     let meta_url = format!("https://www.pixiv.net/ajax/illust/{}", id);
-    let meta_resp = client
-        .get(&meta_url)
-        .header(USER_AGENT, ua)
-        .header(REFERER, &referer)
-        .timeout(Duration::from_secs(12))
+    let has_pixiv_cookie = cookies_path
+        .and_then(|cp| cookie_header_for_url(cp, &meta_url))
+        .is_some();
+    let meta_resp = build_req(&meta_url)
         .send()
         .await
         .map_err(|e| format!("Failed to reach Pixiv: {}", e))?;
     if meta_resp.status() == StatusCode::UNAUTHORIZED || meta_resp.status() == StatusCode::FORBIDDEN {
-        return Err("Private, age-restricted (R-18), or unavailable Pixiv artwork — Hustfy only downloads public links.".into());
+        return Err(if has_pixiv_cookie {
+            "Pixiv denied access — check that cookies.txt is fresh and R-18 viewing is enabled on your Pixiv account.".into()
+        } else {
+            "Private or age-restricted (R-18) Pixiv artwork — load a cookies.txt file from a logged-in Pixiv account.".into()
+        });
     }
     let meta_bytes = meta_resp
         .bytes()
@@ -1476,14 +1690,18 @@ async fn resolve_pixiv_artwork(
     let meta_val: serde_json::Value = serde_json::from_slice(&meta_bytes)
         .map_err(|_| "Could not read Pixiv artwork metadata.".to_string())?;
     if meta_val.get("error").and_then(|v| v.as_bool()).unwrap_or(true) {
-        return Err("Private, age-restricted (R-18), or unavailable Pixiv artwork — Hustfy only downloads public links.".into());
+        return Err(if has_pixiv_cookie {
+            "Private or unavailable Pixiv artwork — check that cookies.txt is fresh and has access.".into()
+        } else {
+            "Private or unavailable Pixiv artwork — load a cookies.txt file if login is required.".into()
+        });
     }
     let body = meta_val
         .get("body")
-        .ok_or_else(|| "Private, age-restricted (R-18), or unavailable Pixiv artwork — Hustfy only downloads public links.".to_string())?;
+        .ok_or_else(|| "Private or unavailable Pixiv artwork — load a cookies.txt file if login is required.".to_string())?;
     let x_restrict = body.get("xRestrict").and_then(|v| v.as_u64()).unwrap_or(0);
-    if x_restrict > 0 {
-        return Err("Pixiv R-18 / age-restricted artwork requires a logged-in Pixiv account — Hustfy only downloads public links.".into());
+    if x_restrict > 0 && !has_pixiv_cookie {
+        return Err("Pixiv R-18 / age-restricted artwork requires cookies.txt from a logged-in Pixiv account.".into());
     }
     let title = body
         .get("title")
@@ -1495,14 +1713,17 @@ async fn resolve_pixiv_artwork(
 
     if illust_type == 2 {
         let ugoira_url = format!("https://www.pixiv.net/ajax/illust/{}/ugoira_meta", id);
-        let u_resp = client
-            .get(&ugoira_url)
-            .header(USER_AGENT, ua)
-            .header(REFERER, &referer)
-            .timeout(Duration::from_secs(12))
+        let u_resp = build_req(&ugoira_url)
             .send()
             .await
             .map_err(|e| format!("Failed to fetch Pixiv animation metadata: {}", e))?;
+        if !u_resp.status().is_success() {
+            return Err(if x_restrict > 0 {
+                "Pixiv R-18 artwork could not be accessed — check that cookies.txt is fresh and R-18 viewing is enabled on your Pixiv account.".into()
+            } else {
+                "Private or unavailable Pixiv Ugoira animation — load a cookies.txt file if login is required.".into()
+            });
+        }
         let u_bytes = u_resp
             .bytes()
             .await
@@ -1510,7 +1731,11 @@ async fn resolve_pixiv_artwork(
         let u_val: serde_json::Value = serde_json::from_slice(&u_bytes)
             .map_err(|_| "Could not read Pixiv Ugoira metadata.".to_string())?;
         if u_val.get("error").and_then(|v| v.as_bool()).unwrap_or(true) {
-            return Err("Private or unavailable Pixiv Ugoira animation.".into());
+            return Err(if x_restrict > 0 {
+                "Pixiv R-18 artwork could not be accessed — check that cookies.txt is fresh and R-18 viewing is enabled on your Pixiv account.".into()
+            } else {
+                "Private or unavailable Pixiv Ugoira animation — load a cookies.txt file if login is required.".into()
+            });
         }
         let u_body = u_val
             .get("body")
@@ -1555,14 +1780,17 @@ async fn resolve_pixiv_artwork(
     }
 
     let pages_url = format!("https://www.pixiv.net/ajax/illust/{}/pages", id);
-    let p_resp = client
-        .get(&pages_url)
-        .header(USER_AGENT, ua)
-        .header(REFERER, &referer)
-        .timeout(Duration::from_secs(12))
+    let p_resp = build_req(&pages_url)
         .send()
         .await
         .map_err(|e| format!("Failed to fetch Pixiv artwork pages: {}", e))?;
+    if !p_resp.status().is_success() {
+        return Err(if x_restrict > 0 {
+            "Pixiv R-18 artwork could not be accessed — check that cookies.txt is fresh and R-18 viewing is enabled on your Pixiv account.".into()
+        } else {
+            "Private or unavailable Pixiv artwork — load a cookies.txt file if login is required.".into()
+        });
+    }
     let p_bytes = p_resp
         .bytes()
         .await
@@ -1601,7 +1829,11 @@ async fn resolve_pixiv_artwork(
         }
     }
     if images.is_empty() {
-        return Err("Private, age-restricted (R-18), or unavailable Pixiv artwork — Hustfy only downloads public links.".into());
+        return Err(if x_restrict > 0 {
+            "Pixiv R-18 artwork could not be accessed — check that cookies.txt is fresh and R-18 viewing is enabled on your Pixiv account.".into()
+        } else {
+            "Private or unavailable Pixiv artwork — load a cookies.txt file if login is required.".into()
+        });
     }
     Ok(LinkPreview {
         url: url.to_string(),
@@ -1915,7 +2147,8 @@ pub async fn inspect_download_url(
     let normalized = normalize_download_url(&raw_url)?;
 
     if parse_pixiv_artwork_id(&normalized).is_some() {
-        return resolve_pixiv_artwork(&core.download_client, &normalized).await;
+        let ck = configured_cookies_path(&core);
+        return resolve_pixiv_artwork(&core.download_client, &normalized, ck.as_deref()).await;
     }
     if let Some((_, _, true)) = parse_x_status(&normalized) {
         if let Ok(Some(preview)) = resolve_x_photos(&core.download_client, &normalized).await {
@@ -1982,7 +2215,7 @@ pub async fn inspect_download_url(
                 || p.final_url.contains("ServiceLogin")
             {
                 return Err(
-                    "Private or login-required link — Hustfy only downloads public links.".into(),
+                    "Login required — load a cookies.txt file to download this link.".into(),
                 );
             }
             let ct = p.content_type.to_ascii_lowercase();
@@ -2025,6 +2258,7 @@ pub async fn inspect_download_url(
     let _ytdlp_guard = crate::state::YtDlpUseGuard::enter(&core.ytdlp_in_use);
 
     let pure_playlist = is_pure_playlist_url(&normalized);
+    let cookies_file = configured_cookies_path(&core);
     let mut cmd = Command::new(&ytdlp_path);
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
@@ -2033,8 +2267,11 @@ pub async fn inspect_download_url(
         .arg("--dump-single-json")
         .arg("--no-warnings")
         .arg(if pure_playlist { "--flat-playlist" } else { "--no-playlist" })
-        .args(["--encoding", "utf-8"])
-        .arg("--")
+        .args(["--encoding", "utf-8"]);
+    if let Some(ref ck) = cookies_file {
+        cmd.arg("--cookies").arg(ck);
+    }
+    cmd.arg("--")
         .arg(&normalized)
         .kill_on_drop(true)
         .stdin(std::process::Stdio::null())
@@ -2074,7 +2311,11 @@ pub async fn inspect_download_url(
                 return Ok(preview);
             }
         }
-        return Err(classify_ytdlp_error(raw_err, has_ffmpeg));
+        return Err(classify_ytdlp_error_with_auth(
+            raw_err,
+            has_ffmpeg,
+            cookies_file.is_some(),
+        ));
     }
 
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -2478,7 +2719,7 @@ pub fn decide_engine_from_probe(
     Ok("yt-dlp")
 }
 
-pub fn classify_ytdlp_error(raw: &str, has_ffmpeg: bool) -> String {
+pub fn classify_ytdlp_error_with_auth(raw: &str, has_ffmpeg: bool, has_cookies: bool) -> String {
     let lower = raw.to_ascii_lowercase();
     const PRIVATE_MARKERS: &[&str] = &[
         "private video",
@@ -2494,7 +2735,11 @@ pub fn classify_ytdlp_error(raw: &str, has_ffmpeg: bool) -> String {
         "only available for registered",
     ];
     if PRIVATE_MARKERS.iter().any(|m| lower.contains(m)) {
-        return "Private or login-required link — Hustfy only downloads public links.".into();
+        return if has_cookies {
+            "Access denied or login expired — refresh your cookies.txt and check account permissions.".into()
+        } else {
+            "Login or age verification required — load a cookies.txt file to download this link.".into()
+        };
     }
     if lower.contains("is not a video") || lower.contains("no video could be found") {
         return "This post contains images rather than a video (could not fetch photo metadata).".into();
@@ -2513,6 +2758,10 @@ pub fn classify_ytdlp_error(raw: &str, has_ffmpeg: bool) -> String {
     } else {
         raw.to_string()
     }
+}
+
+pub fn classify_ytdlp_error(raw: &str, has_ffmpeg: bool) -> String {
+    classify_ytdlp_error_with_auth(raw, has_ffmpeg, false)
 }
 
 pub fn choose_http_conns(total_bytes: u64, requested_threads: u8) -> usize {
@@ -3168,6 +3417,41 @@ pub fn cancel_all_downloads(core: &Arc<AppCore>) {
     persist_downloads(core);
 }
 
+pub async fn pick_cookies_file(core: Arc<AppCore>) -> Result<Option<(String, usize)>, String> {
+    let picked = tokio::task::spawn_blocking(|| {
+        let file = rfd::FileDialog::new()
+            .set_title("Select cookies.txt (Netscape format)")
+            .add_filter("Cookies file", &["txt"])
+            .pick_file();
+        let Some(f) = file else {
+            return Ok(None);
+        };
+        let count = validate_cookies_file(&f)?;
+        Ok::<Option<(PathBuf, usize)>, String>(Some((f, count)))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    let Some((file, count)) = picked else {
+        return Ok(None);
+    };
+    let path_str = file.to_string_lossy().to_string();
+    let mut cfg = crate::state::lock_unpoison(&core.config);
+    cfg.cookies_file = Some(path_str.clone());
+    core.save_config(&cfg)?;
+    drop(cfg);
+    set_active_cookies_path(Some(file));
+    Ok(Some((path_str, count)))
+}
+
+pub fn clear_cookies_file(core: &AppCore) {
+    let mut cfg = crate::state::lock_unpoison(&core.config);
+    cfg.cookies_file = None;
+    let _ = core.save_config(&cfg);
+    drop(cfg);
+    set_active_cookies_path(None);
+}
+
 pub async fn pick_download_dir(core: Arc<AppCore>) -> Result<Option<String>, String> {
     let picked = tokio::task::spawn_blocking(|| {
         rfd::FileDialog::new()
@@ -3519,7 +3803,8 @@ async fn run_download_dispatch(
     } else if engine == "Pixiv Ugoira" {
         run_ugoira_download(&core, item, dl_dir, None, run_gen, cancel_rx).await;
     } else if engine == "Pixiv Auto" {
-        match resolve_pixiv_artwork(&core.download_client, &item.url).await {
+        let ck = configured_cookies_path(core.as_ref());
+        match resolve_pixiv_artwork(&core.download_client, &item.url, ck.as_deref()).await {
             Ok(preview) => match preview.kind {
                 LinkKind::ImageGallery { images, .. } => {
                     run_gallery_download(&core, item, dl_dir, Some(images), run_gen, cancel_rx).await;
@@ -3648,6 +3933,7 @@ async fn run_ytdlp_download(
     });
     persist_downloads(core);
 
+    let cookies_file = configured_cookies_path(core);
     let mut cmd = Command::new(&ytdlp_path);
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
@@ -3670,8 +3956,11 @@ async fn run_ytdlp_download(
         .arg("--fragment-retries")
         .arg("10")
         .arg("-P")
-        .arg(&dl_dir)
-        .arg("--progress")
+        .arg(&dl_dir);
+    if let Some(ref ck) = cookies_file {
+        cmd.arg("--cookies").arg(ck);
+    }
+    cmd.arg("--progress")
         .arg("--progress-template")
         .arg("download:HUSTFY|%(progress.downloaded_bytes)s|%(progress.total_bytes,progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.eta)s")
         .arg("--progress-template")
@@ -4252,7 +4541,11 @@ async fn run_ytdlp_download(
             } else {
                 crate::state::lock_unpoison(&last_err).clone()
             };
-            let friendly = classify_ytdlp_error(&raw_err, has_ffmpeg);
+            let friendly = classify_ytdlp_error_with_auth(
+                &raw_err,
+                has_ffmpeg,
+                cookies_file.is_some(),
+            );
             update_item_and_emit(app, downloads, &item.id, |d| {
                 d.status = "error".into();
                 d.speed_bps = 0.0;
@@ -4428,7 +4721,8 @@ async fn run_gallery_download(
     let images = if let Some(imgs) = pre_resolved {
         imgs
     } else if parse_pixiv_artwork_id(&item.url).is_some() {
-        match resolve_pixiv_artwork(&core.download_client, &item.url).await {
+        let ck = configured_cookies_path(core.as_ref());
+        match resolve_pixiv_artwork(&core.download_client, &item.url, ck.as_deref()).await {
             Ok(p) => match p.kind {
                 LinkKind::ImageGallery { images, .. } => images,
                 _ => {
@@ -4730,7 +5024,8 @@ async fn run_ugoira_download(
     let (zip_url, referer, frames) = if let Some(data) = pre_resolved {
         data
     } else {
-        match resolve_pixiv_artwork(&core.download_client, &item.url).await {
+        let ck = configured_cookies_path(core.as_ref());
+        match resolve_pixiv_artwork(&core.download_client, &item.url, ck.as_deref()).await {
             Ok(p) => match p.kind {
                 LinkKind::Ugoira { zip_url, referer, frames, .. } => (zip_url, referer, frames),
                 _ => {
@@ -6826,13 +7121,72 @@ mod tests {
     #[test]
     fn classifies_ytdlp_errors_clearly() {
         assert!(classify_ytdlp_error("ERROR: Private video. Sign in if you've been granted access", true)
-            .contains("Private or login-required"));
+            .contains("cookies.txt"));
         assert!(classify_ytdlp_error("ERROR: Use --cookies-from-browser for authentication", true)
-            .contains("Private or login-required"));
+            .contains("cookies.txt"));
+        assert!(classify_ytdlp_error_with_auth("ERROR: Private video. Sign in", true, true)
+            .contains("Access denied or login expired"));
         assert!(classify_ytdlp_error("ERROR: Unsupported URL: https://example.com/about", true)
             .contains("No downloadable file or media"));
         assert!(classify_ytdlp_error("ERROR: Requested format is not available", false)
             .contains("FFmpeg"));
+    }
+
+    #[test]
+    fn parses_netscape_cookies_and_enforces_domain_path_secure_expiry_and_crlf() {
+        let sample = concat!(
+            "# Netscape HTTP Cookie File\r\n",
+            "\r\n",
+            "#HttpOnly_.pixiv.net\tTRUE\t/\tTRUE\t0\tPHPSESSID\tabc123\r\n",
+            "www.pixiv.net\tFALSE\t/en/\tTRUE\t0\tlang_en\t1\r\n",
+            ".pixiv.net\tTRUE\t/\tFALSE\t1000\texpired_tok\told\r\n",
+            ".youtube.com\tTRUE\t/\tTRUE\t0\tSID\tyt_val\r\n",
+            ".pixiv.net\tTRUE\t/\tTRUE\t0\tbad;name\tval\r\n",
+            ".pixiv.net\tTRUE\t/\tTRUE\t0\tbad_val\tfoo\r\n",
+        );
+        let parsed = parse_netscape_cookies(sample);
+        assert_eq!(parsed.len(), 5);
+        assert!(parsed.iter().all(|c| c.name != "bad;name"));
+
+        let now = 1_800_000_000i64;
+        let pixiv_en = build_cookie_header_from_list(
+            &parsed,
+            "https://www.pixiv.net/en/artworks/153837058",
+            now,
+        )
+        .expect("expected pixiv cookies");
+        assert!(pixiv_en.contains("PHPSESSID=abc123"));
+        assert!(pixiv_en.contains("lang_en=1"));
+        assert!(!pixiv_en.contains("expired_tok"));
+        assert!(!pixiv_en.contains("yt_val"));
+
+        // Secure cookies must NOT be sent over plain HTTP.
+        assert_eq!(
+            build_cookie_header_from_list(
+                &parsed,
+                "http://www.pixiv.net/en/artworks/153837058",
+                now
+            ),
+            None
+        );
+        // Suffix-spoofed domain and unrelated hosts must NEVER receive Pixiv cookies.
+        assert_eq!(
+            build_cookie_header_from_list(&parsed, "https://evilpixiv.net/en/", now),
+            None
+        );
+        assert_eq!(
+            build_cookie_header_from_list(&parsed, "https://example.com/", now),
+            None
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let valid_file = dir.path().join("cookies.txt");
+        fs::write(&valid_file, sample).unwrap();
+        assert_eq!(validate_cookies_file(&valid_file).unwrap(), 5);
+
+        let bad_file = dir.path().join("empty.txt");
+        fs::write(&bad_file, "# just comments\nnot a cookie line\n").unwrap();
+        assert!(validate_cookies_file(&bad_file).is_err());
     }
 
     #[test]

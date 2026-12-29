@@ -698,6 +698,8 @@ pub struct AppConfig {
     pub ytdlp_etag: Option<String>,
     #[serde(default)]
     pub last_update_check_epoch: u64,
+    #[serde(default)]
+    pub cookies_file: Option<String>,
 }
 
 impl AppConfig {
@@ -757,6 +759,10 @@ impl AppConfig {
         } else {
             Self::default_window_height()
         };
+        self.cookies_file = self
+            .cookies_file
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         self
     }
 }
@@ -774,6 +780,7 @@ impl Default for AppConfig {
             update_etag: None,
             ytdlp_etag: None,
             last_update_check_epoch: 0,
+            cookies_file: None,
         }
     }
 }
@@ -855,6 +862,9 @@ impl AppCore {
             .unwrap_or_default();
 
         let _ = fs::create_dir_all(&config.download_dir);
+        crate::downloader::set_active_cookies_path(
+            config.cookies_file.as_deref().map(PathBuf::from),
+        );
 
         let http_client = reqwest::Client::builder()
             .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
