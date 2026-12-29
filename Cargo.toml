@@ -1,6 +1,6 @@
 [package]
 name = "hustfy"
-version = "1.4.5"
+version = "1.4.6"
 description = "Minimalist pure-Rust desktop toolbox with High-Speed Download Manager, Lossless File Converter, and Local Image Toolkit"
 edition = "2021"
 
@@ -59,6 +59,7 @@ windows = { version = "0.58", features = [
     "Win32_Graphics_Gdi",
     "Win32_System_Com",
     "Win32_System_LibraryLoader",
+    "Win32_System_WinRT",
     "Win32_UI_WindowsAndMessaging",
     "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",

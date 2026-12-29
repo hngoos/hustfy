@@ -5,13 +5,13 @@ use crate::theme;
 use crate::tray;
 use futures_util::stream;
 use hustfy_lib::converter::{self, ConverterJob, EngineStatus};
-use hustfy_lib::downloader::{self, DownloadItem, LinkKind, LinkPreview};
+use hustfy_lib::downloader::{self, DownloadItem, LinkKind, LinkPreview, SignedInSite};
 use hustfy_lib::events::CoreEvent;
 use hustfy_lib::state::AppCore;
 use hustfy_lib::updater::{self, UpdateInfo};
 use iced::widget::{
-    button, column, container, image as iced_image, opaque, pick_list, progress_bar, row,
-    scrollable, space, stack, text, text_input, tooltip, Column,
+    button, column, container, image as iced_image, mouse_area, opaque, pick_list, progress_bar,
+    row, scrollable, space, stack, text, text_input, tooltip, Column,
 };
 use iced::{
     clipboard, keyboard, window, Alignment, Element, Length, Padding, Size, Subscription, Task,
@@ -148,13 +148,19 @@ pub enum Message {
     EscapePressed,
     DismissDlError,
     DismissConvError,
+    Noop,
 
     // Downloads (2-step: inspect -> confirm)
     DownloadUrlChanged(String),
     PasteDownloadUrl,
     DownloadUrlPasted(Option<String>),
+    SubmitDownloadUrl,
     InspectDownloadUrl,
-    LinkInspected(Result<LinkPreview, String>),
+    LinkInspected {
+        seq: u64,
+        url: String,
+        res: Result<LinkPreview, String>,
+    },
     PreviewFormatChanged(String),
     PreviewOutputChanged(String),
     DownloadThreadsChanged(String),
@@ -221,9 +227,17 @@ pub enum Message {
     ConfirmInstallUpdate,
     CancelInstallUpdate,
     UpdateLaunched(Result<PathBuf, String>),
-    OpenSignIn,
+    OpenSignIn(String),
+    CancelSignIn,
     SignInFinished(Result<downloader::SignInOutcome, String>),
-    CookiesBootChecked(Option<usize>),
+    OpenCookieManager,
+    CloseCookieManager,
+    SignedInSitesLoaded {
+        seq: u64,
+        sites: Vec<SignedInSite>,
+    },
+    SignOutSite(String),
+    SignOutAllSites,
 }
 
 pub struct App {
@@ -234,6 +248,7 @@ pub struct App {
     win_width: f32,
     win_height: f32,
     viewport_width: f32,
+    viewport_height: f32,
     window_maximized: bool,
     resize_save_seq: u64,
     route: Route,
@@ -242,16 +257,24 @@ pub struct App {
     // Shared output folder & Download Manager state
     download_dir: String,
     cookies_file: Option<String>,
-    cookies_count: Option<usize>,
     signin_active: bool,
+    signin_target_url: Option<String>,
+    signin_cancel: Option<tokio::sync::watch::Sender<bool>>,
+    cookie_modal_open: bool,
+    cookie_op_busy: bool,
+    cookie_load_seq: u64,
+    signed_in_sites: Vec<SignedInSite>,
     dl_url: String,
     dl_inspecting: bool,
+    dl_inspect_seq: u64,
+    dl_starting: bool,
     dl_preview: Option<LinkPreview>,
     dl_preview_seq: u64,
     dl_preview_format: String,
     dl_preview_output: String,
     dl_gallery_thumbs: Vec<GalleryThumbState>,
     dl_gallery_started: HashMap<usize, String>,
+    dl_gallery_starting: HashSet<usize>,
     dl_thumb_cancel: Option<Arc<AtomicBool>>,
     dl_threads: u8,
     dl_playlist: bool,
@@ -259,6 +282,7 @@ pub struct App {
     downloads: Vec<DownloadItem>,
     missing_paths: HashSet<String>,
     dl_error: Option<String>,
+    dl_error_url: Option<String>,
     copied_dl: Option<(String, u64)>,
     copy_seq: u64,
 
@@ -406,22 +430,31 @@ impl App {
             win_width: init_w,
             win_height: init_h,
             viewport_width: init_w,
+            viewport_height: init_h,
             window_maximized: cfg.window_maximized,
             resize_save_seq: 0,
             route,
             dark: cfg.theme != "light",
             download_dir: cfg.download_dir,
             cookies_file: cfg.cookies_file.clone(),
-            cookies_count: None,
             signin_active: false,
+            signin_target_url: None,
+            signin_cancel: None,
+            cookie_modal_open: false,
+            cookie_op_busy: false,
+            cookie_load_seq: 1,
+            signed_in_sites: Vec::new(),
             dl_url: String::new(),
             dl_inspecting: false,
+            dl_inspect_seq: 0,
+            dl_starting: false,
             dl_preview: None,
             dl_preview_seq: 0,
             dl_preview_format: String::new(),
             dl_preview_output: String::new(),
             dl_gallery_thumbs: Vec::new(),
             dl_gallery_started: HashMap::new(),
+            dl_gallery_starting: HashSet::new(),
             dl_thumb_cancel: None,
             dl_threads: cfg.dl_threads,
             dl_playlist: false,
@@ -429,6 +462,7 @@ impl App {
             downloads: persisted_downloads,
             missing_paths: HashSet::new(),
             dl_error: None,
+            dl_error_url: None,
             copied_dl: None,
             copy_seq: 0,
             installing_tool: None,
@@ -487,19 +521,16 @@ impl App {
             |_| Message::StartDeferredUpdateCheck,
         ));
         tasks.push(app.refresh_missing_files_task());
-        if let Some(ck_path) = app.cookies_file.clone() {
-            tasks.push(Task::perform(
-                async move {
-                    tokio::task::spawn_blocking(move || {
-                        downloader::validate_cookies_file(std::path::Path::new(&ck_path)).ok()
-                    })
+        let core_ck = Arc::clone(&app.core);
+        let ck_seq = app.cookie_load_seq;
+        tasks.push(Task::perform(
+            async move {
+                tokio::task::spawn_blocking(move || downloader::list_signed_in_sites(&core_ck))
                     .await
-                    .ok()
-                    .flatten()
-                },
-                Message::CookiesBootChecked,
-            ));
-        }
+                    .unwrap_or_default()
+            },
+            move |sites| Message::SignedInSitesLoaded { seq: ck_seq, sites },
+        ));
         (app, Task::batch(tasks))
     }
 
@@ -547,7 +578,6 @@ impl App {
         let mut cfg = hustfy_lib::state::lock_unpoison(&self.core.config);
         cfg.theme = if self.dark { "dark" } else { "light" }.into();
         cfg.last_route = self.route.as_str().into();
-        cfg.download_dir = self.download_dir.clone();
         cfg.dl_threads = self.dl_threads;
         cfg.window_width = self.win_width;
         cfg.window_height = self.win_height;
@@ -555,7 +585,6 @@ impl App {
         cfg.update_etag = self.update_etag.clone();
         cfg.ytdlp_etag = self.ytdlp_etag.clone();
         cfg.last_update_check_epoch = self.last_update_check_epoch;
-        cfg.cookies_file = self.cookies_file.clone();
         let _ = self.core.save_config(&cfg);
     }
 
@@ -569,6 +598,22 @@ impl App {
         self.dl_playlist = false;
         self.dl_gallery_thumbs.clear();
         self.dl_gallery_started.clear();
+        self.dl_gallery_starting.clear();
+    }
+
+    fn gallery_tile_skip_for_all(&self, idx: usize) -> bool {
+        if self.dl_gallery_starting.contains(&idx) {
+            return true;
+        }
+        self.dl_gallery_started
+            .get(&idx)
+            .and_then(|id| self.downloads.iter().find(|d| &d.id == id))
+            .is_some_and(|d| {
+                matches!(d.status.as_str(), "active" | "queued" | "paused")
+                    || (d.status == "done"
+                        && !d.file_path.is_empty()
+                        && !self.missing_paths.contains(&d.file_path))
+            })
     }
 
     fn refresh_missing_files_task(&self) -> Task<Message> {
@@ -684,6 +729,9 @@ impl App {
                 if size.width >= 320.0 {
                     self.viewport_width = size.width;
                 }
+                if size.height >= 200.0 {
+                    self.viewport_height = size.height;
+                }
                 Task::none()
             }
             Message::WindowRawHandle(raw) => {
@@ -697,6 +745,7 @@ impl App {
                     return Task::none();
                 }
                 self.viewport_width = size.width;
+                self.viewport_height = size.height;
                 if let Some(id) = self.main_window {
                     return window::is_maximized(id)
                         .map(move |is_max| Message::WindowMaximizedChecked(is_max, size));
@@ -741,6 +790,13 @@ impl App {
                 Task::none()
             }
             Message::WindowCloseRequested(id) => {
+                if self.signin_active {
+                    return self.update(Message::CancelSignIn);
+                }
+                if self.cookie_modal_open {
+                    self.cookie_modal_open = false;
+                    return Task::none();
+                }
                 if !self.tray_ready {
                     return self.begin_graceful_exit();
                 }
@@ -766,6 +822,9 @@ impl App {
             }
             Message::FileDropped(path) => {
                 self.drag_hover = false;
+                if self.signin_active || self.cookie_modal_open {
+                    return Task::none();
+                }
                 if self.route == Route::Image {
                     return self.image_ws.handle_file_dropped(path).map(Message::Image);
                 }
@@ -887,6 +946,9 @@ impl App {
             },
 
             Message::SelectRoute(route) => {
+                if self.signin_active || self.cookie_modal_open {
+                    return Task::none();
+                }
                 self.route = route;
                 self.save_config();
                 let missing_task = self.refresh_missing_files_task();
@@ -914,6 +976,13 @@ impl App {
                 Task::none()
             }
             Message::EscapePressed => {
+                if self.signin_active {
+                    return self.update(Message::CancelSignIn);
+                }
+                if self.cookie_modal_open {
+                    self.cookie_modal_open = false;
+                    return Task::none();
+                }
                 if self.update_confirm_active {
                     self.update_confirm_active = false;
                     return Task::none();
@@ -924,59 +993,114 @@ impl App {
                 {
                     return self.image_ws.update(ImageMessage::BackToHub).map(Message::Image);
                 }
-                if self.route == Route::Downloads && self.dl_preview.is_some() {
-                    self.clear_download_preview();
-                    self.dl_error = None;
+                if self.route == Route::Downloads {
+                    if self.dl_inspecting {
+                        self.dl_inspect_seq = self.dl_inspect_seq.wrapping_add(1);
+                        self.dl_inspecting = false;
+                        return Task::none();
+                    }
+                    if self.dl_preview.is_some() && !self.dl_starting {
+                        self.clear_download_preview();
+                        self.dl_error = None;
+                        self.dl_error_url = None;
+                    } else if self.dl_error.is_some() && !self.dl_starting {
+                        self.dl_error = None;
+                        self.dl_error_url = None;
+                    }
                 }
                 Task::none()
             }
             Message::DismissDlError => {
                 self.dl_error = None;
+                self.dl_error_url = None;
                 Task::none()
             }
             Message::DismissConvError => {
                 self.conv_error = None;
                 Task::none()
             }
+            Message::Noop => Task::none(),
 
             // Downloads (2-step)
             Message::DownloadUrlChanged(val) => {
+                if self.signin_active || self.cookie_modal_open || self.dl_starting {
+                    return Task::none();
+                }
                 self.dl_url = val;
                 Task::none()
             }
-            Message::PasteDownloadUrl => clipboard::read().map(Message::DownloadUrlPasted),
+            Message::PasteDownloadUrl => {
+                if self.signin_active || self.cookie_modal_open || self.dl_starting {
+                    return Task::none();
+                }
+                clipboard::read().map(Message::DownloadUrlPasted)
+            }
             Message::DownloadUrlPasted(opt) => {
-                if let Some(txt) = opt.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
-                    self.dl_url = txt;
-                    if !self.dl_inspecting {
-                        return self.update(Message::InspectDownloadUrl);
+                if self.signin_active || self.cookie_modal_open || self.dl_starting {
+                    return Task::none();
+                }
+                if let Some(raw) = opt {
+                    let txt = downloader::extract_first_url_token(&raw);
+                    if !txt.is_empty() {
+                        self.dl_url = txt;
+                        if !self.dl_inspecting {
+                            return self.update(Message::InspectDownloadUrl);
+                        }
                     }
                 }
                 Task::none()
             }
-            Message::InspectDownloadUrl => {
-                if self.dl_inspecting {
+            Message::SubmitDownloadUrl => {
+                if self.signin_active || self.cookie_modal_open || self.dl_starting {
                     return Task::none();
                 }
-                let url = self.dl_url.trim().to_string();
+                if let Some(preview) = &self.dl_preview {
+                    let cur_norm = downloader::normalize_download_url(&self.dl_url).ok();
+                    if cur_norm.as_deref() == Some(preview.url.as_str()) {
+                        return self.update(Message::ConfirmDownload);
+                    }
+                }
+                self.update(Message::InspectDownloadUrl)
+            }
+            Message::InspectDownloadUrl => {
+                if self.signin_active
+                    || self.cookie_modal_open
+                    || self.dl_inspecting
+                    || self.dl_starting
+                {
+                    return Task::none();
+                }
+                let url = downloader::extract_first_url_token(&self.dl_url);
                 if url.is_empty() {
                     self.dl_error = Some("Paste a URL first".into());
+                    self.dl_error_url = None;
                     return Task::none();
                 }
+                self.dl_url = url.clone();
+                self.dl_inspect_seq = self.dl_inspect_seq.wrapping_add(1);
+                let seq = self.dl_inspect_seq;
                 self.dl_inspecting = true;
                 self.dl_error = None;
+                self.dl_error_url = None;
                 self.clear_download_preview();
                 let core = Arc::clone(&self.core);
                 Task::perform(
-                    downloader::inspect_download_url(core, url),
-                    Message::LinkInspected,
+                    async move {
+                        let res = downloader::inspect_download_url(core, url.clone()).await;
+                        (url, res)
+                    },
+                    move |(url, res)| Message::LinkInspected { seq, url, res },
                 )
             }
-            Message::LinkInspected(res) => {
+            Message::LinkInspected { seq, url, res } => {
+                if seq != self.dl_inspect_seq {
+                    return Task::none();
+                }
                 self.dl_inspecting = false;
                 match res {
                     Ok(preview) => {
                         self.dl_error = None;
+                        self.dl_error_url = None;
                         self.clear_download_preview();
                         self.dl_playlist = downloader::is_pure_playlist_url(&preview.url);
                         let primary_opts = downloader::primary_options_for_preview(&preview.kind);
@@ -1051,6 +1175,7 @@ impl App {
                     Err(e) => {
                         self.clear_download_preview();
                         self.dl_error = Some(e);
+                        self.dl_error_url = Some(url);
                         Task::none()
                     }
                 }
@@ -1084,14 +1209,42 @@ impl App {
                 Task::none()
             }
             Message::ClearPreview => {
+                if self.dl_starting {
+                    return Task::none();
+                }
                 self.clear_download_preview();
                 Task::none()
             }
             Message::ConfirmDownload => {
-                let Some(preview) = self.dl_preview.clone() else {
+                if self.dl_starting {
+                    return Task::none();
+                }
+                let Some(mut preview) = self.dl_preview.clone() else {
                     return Task::none();
                 };
+                if let LinkKind::ImageGallery { title, site, images } = &preview.kind {
+                    if images.len() > 1 {
+                        let remaining: Vec<_> = images
+                            .iter()
+                            .enumerate()
+                            .filter(|(idx, _)| !self.gallery_tile_skip_for_all(*idx))
+                            .map(|(_, img)| img.clone())
+                            .collect();
+                        if remaining.is_empty() {
+                            return Task::none();
+                        }
+                        if remaining.len() != images.len() {
+                            preview.kind = LinkKind::ImageGallery {
+                                title: title.clone(),
+                                site: site.clone(),
+                                images: remaining,
+                            };
+                        }
+                    }
+                }
+                self.dl_starting = true;
                 self.dl_error = None;
+                self.dl_error_url = None;
                 let fmt = downloader::compose_preview_format(
                     &preview.kind,
                     &self.dl_preview_format,
@@ -1105,26 +1258,28 @@ impl App {
                     Message::DownloadStarted,
                 )
             }
-            Message::DownloadStarted(res) => match res {
-                Ok(item) => {
-                    self.dl_url.clear();
-                    self.clear_download_preview();
-                    self.dl_error = None;
-                    let already_finished = self
-                        .downloads
-                        .iter()
-                        .find(|d| d.id == item.id)
-                        .is_some_and(|d| matches!(d.status.as_str(), "done" | "error"));
-                    if !already_finished {
-                        self.upsert_download(item);
+            Message::DownloadStarted(res) => {
+                self.dl_starting = false;
+                match res {
+                    Ok(item) => {
+                        self.dl_url.clear();
+                        self.clear_download_preview();
+                        self.dl_error = None;
+                        self.dl_error_url = None;
+                        let exists_in_core = hustfy_lib::state::lock_unpoison(&self.core.downloads)
+                            .iter()
+                            .any(|d| d.id == item.id);
+                        if exists_in_core && !self.downloads.iter().any(|d| d.id == item.id) {
+                            self.upsert_download(item);
+                        }
+                        Task::none()
                     }
-                    Task::none()
+                    Err(e) => {
+                        self.dl_error = Some(e);
+                        Task::none()
+                    }
                 }
-                Err(e) => {
-                    self.dl_error = Some(e);
-                    Task::none()
-                }
-            },
+            }
             Message::GalleryThumbLoaded { seq, index, result } => {
                 if seq != self.dl_preview_seq {
                     return Task::none();
@@ -1140,13 +1295,21 @@ impl App {
                 Task::none()
             }
             Message::DownloadGalleryImage(idx) => {
-                if let Some(dl_id) = self.dl_gallery_started.get(&idx) {
-                    if self
-                        .downloads
-                        .iter()
-                        .any(|d| &d.id == dl_id && matches!(d.status.as_str(), "active" | "queued"))
-                    {
-                        return Task::none();
+                if self.dl_starting || self.dl_gallery_starting.contains(&idx) {
+                    return Task::none();
+                }
+                if let Some(dl_id) = self.dl_gallery_started.get(&idx).cloned() {
+                    if let Some(existing) = self.downloads.iter().find(|d| d.id == dl_id) {
+                        if matches!(existing.status.as_str(), "active" | "queued") {
+                            return Task::none();
+                        }
+                        if matches!(existing.status.as_str(), "paused" | "error")
+                            || (existing.status == "done"
+                                && !existing.file_path.is_empty()
+                                && self.missing_paths.contains(&existing.file_path))
+                        {
+                            return self.update(Message::ResumeDownload(dl_id));
+                        }
                     }
                 }
                 let Some(preview) = self.dl_preview.as_ref() else {
@@ -1158,6 +1321,7 @@ impl App {
                 let Some(img) = images.get(idx).cloned() else {
                     return Task::none();
                 };
+                self.dl_gallery_starting.insert(idx);
                 let fmt = downloader::compose_preview_format(
                     &preview.kind,
                     &self.dl_preview_format,
@@ -1166,6 +1330,7 @@ impl App {
                 let seq = self.dl_preview_seq;
                 let core = Arc::clone(&self.core);
                 self.dl_error = None;
+                self.dl_error_url = None;
                 Task::perform(
                     downloader::start_single_gallery_image_download(core, img, fmt),
                     move |res| Message::GalleryImageDownloadStarted {
@@ -1176,6 +1341,9 @@ impl App {
                 )
             }
             Message::GalleryImageDownloadStarted { seq, index, res } => {
+                if seq == self.dl_preview_seq {
+                    self.dl_gallery_starting.remove(&index);
+                }
                 match res {
                     Ok(item) => {
                         if seq == self.dl_preview_seq {
@@ -1184,12 +1352,10 @@ impl App {
                         if !item.file_path.is_empty() {
                             self.missing_paths.remove(&item.file_path);
                         }
-                        let already_finished = self
-                            .downloads
+                        let exists_in_core = hustfy_lib::state::lock_unpoison(&self.core.downloads)
                             .iter()
-                            .find(|d| d.id == item.id)
-                            .is_some_and(|d| matches!(d.status.as_str(), "done" | "error"));
-                        if !already_finished {
+                            .any(|d| d.id == item.id);
+                        if exists_in_core && !self.downloads.iter().any(|d| d.id == item.id) {
                             self.upsert_download(item);
                         }
                     }
@@ -1255,51 +1421,150 @@ impl App {
                     Message::DownloadDirPicked,
                 )
             }
-            Message::OpenSignIn => {
-                if self.signin_active {
+            Message::OpenSignIn(target_url) => {
+                if self.signin_active || self.cookie_modal_open || self.cookie_op_busy {
                     return Task::none();
                 }
+                let trimmed = target_url.trim().to_string();
                 self.signin_active = true;
+                self.signin_target_url = Some(trimmed.clone());
+                let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+                self.signin_cancel = Some(cancel_tx);
                 let core = Arc::clone(&self.core);
-                let target_url = self.dl_url.trim().to_string();
                 let dark = self.dark;
                 let owner_hwnd = self.main_hwnd;
                 Task::perform(
-                    downloader::launch_signin_window(core, target_url, dark, owner_hwnd),
+                    downloader::launch_signin_window(core, trimmed, dark, owner_hwnd, cancel_rx),
                     Message::SignInFinished,
                 )
             }
+            Message::CancelSignIn => {
+                if let Some(tx) = self.signin_cancel.take() {
+                    let _ = tx.send(true);
+                }
+                Task::none()
+            }
             Message::SignInFinished(res) => {
                 self.signin_active = false;
+                self.signin_cancel = None;
+                let signin_url = self.signin_target_url.take();
+                let make_refresh = |this: &mut Self| {
+                    this.cookie_load_seq = this.cookie_load_seq.wrapping_add(1);
+                    let seq = this.cookie_load_seq;
+                    let core_ck = Arc::clone(&this.core);
+                    Task::perform(
+                        async move {
+                            tokio::task::spawn_blocking(move || {
+                                downloader::list_signed_in_sites(&core_ck)
+                            })
+                            .await
+                            .unwrap_or_default()
+                        },
+                        move |sites| Message::SignedInSitesLoaded { seq, sites },
+                    )
+                };
                 match res {
-                    Ok(downloader::SignInOutcome::Saved { path, count }) => {
+                    Ok(downloader::SignInOutcome::Saved { path, .. }) => {
                         self.cookies_file = Some(path);
-                        self.cookies_count = Some(count);
                         self.dl_error = None;
-                        if !self.dl_url.trim().is_empty()
-                            && self.dl_preview.is_none()
-                            && !self.dl_inspecting
-                        {
-                            return self.update(Message::InspectDownloadUrl);
+                        self.dl_error_url = None;
+                        let refresh_sites = make_refresh(self);
+                        let same_url = signin_url.as_deref().is_some_and(|su| {
+                            let a = downloader::normalize_download_url(su).ok();
+                            let b = downloader::normalize_download_url(&self.dl_url).ok();
+                            a.is_some() && a == b
+                        });
+                        if same_url && self.dl_preview.is_none() && !self.dl_inspecting {
+                            return Task::batch([
+                                refresh_sites,
+                                self.update(Message::InspectDownloadUrl),
+                            ]);
                         }
-                        Task::none()
+                        refresh_sites
                     }
                     Ok(downloader::SignInOutcome::SignedOut) => {
                         self.cookies_file = None;
-                        self.cookies_count = None;
-                        self.dl_error = None;
-                        Task::none()
+                        make_refresh(self)
                     }
                     Ok(downloader::SignInOutcome::Closed) => Task::none(),
                     Err(e) => {
                         self.dl_error = Some(e);
+                        self.dl_error_url = None;
                         Task::none()
                     }
                 }
             }
-            Message::CookiesBootChecked(cnt) => {
-                self.cookies_count = cnt;
+            Message::OpenCookieManager => {
+                if self.signin_active {
+                    return Task::none();
+                }
+                self.cookie_modal_open = true;
+                if self.cookie_op_busy {
+                    return Task::none();
+                }
+                self.cookie_load_seq = self.cookie_load_seq.wrapping_add(1);
+                let seq = self.cookie_load_seq;
+                let core_ck = Arc::clone(&self.core);
+                Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || downloader::list_signed_in_sites(&core_ck))
+                            .await
+                            .unwrap_or_default()
+                    },
+                    move |sites| Message::SignedInSitesLoaded { seq, sites },
+                )
+            }
+            Message::CloseCookieManager => {
+                self.cookie_modal_open = false;
                 Task::none()
+            }
+            Message::SignedInSitesLoaded { seq, sites } => {
+                if seq != self.cookie_load_seq {
+                    return Task::none();
+                }
+                self.cookie_op_busy = false;
+                self.signed_in_sites = sites;
+                self.cookies_file = hustfy_lib::state::lock_unpoison(&self.core.config)
+                    .cookies_file
+                    .clone();
+                Task::none()
+            }
+            Message::SignOutSite(key) => {
+                if self.cookie_op_busy {
+                    return Task::none();
+                }
+                self.cookie_op_busy = true;
+                self.cookie_load_seq = self.cookie_load_seq.wrapping_add(1);
+                let seq = self.cookie_load_seq;
+                let core_ck = Arc::clone(&self.core);
+                Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || downloader::sign_out_site(&core_ck, &key))
+                            .await
+                            .unwrap_or_default()
+                    },
+                    move |sites| Message::SignedInSitesLoaded { seq, sites },
+                )
+            }
+            Message::SignOutAllSites => {
+                if self.cookie_op_busy {
+                    return Task::none();
+                }
+                self.cookie_op_busy = true;
+                self.cookie_load_seq = self.cookie_load_seq.wrapping_add(1);
+                let seq = self.cookie_load_seq;
+                let core_ck = Arc::clone(&self.core);
+                Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || {
+                            downloader::sign_out_session(&core_ck);
+                            Vec::new()
+                        })
+                        .await
+                        .unwrap_or_default()
+                    },
+                    move |sites| Message::SignedInSitesLoaded { seq, sites },
+                )
             }
             Message::DownloadDirPicked(res) => {
                 match res {
@@ -1665,13 +1930,127 @@ impl App {
             .height(Length::Fill);
 
         if self.signin_active {
+            // Seal background widgets (including focused text_input) from keyboard/mouse while modal is open.
+            let blocked_base = Element::from(base_layout).map(|_| Message::Noop);
             let scrim = opaque(
-                container(space::horizontal())
-                    .width(Length::Fill)
-                    .height(Length::Fill)
-                    .style(theme::modal_scrim_style()),
+                mouse_area(
+                    container(space::horizontal())
+                        .width(Length::Fill)
+                        .height(Length::Fill)
+                        .style(theme::modal_scrim_style()),
+                )
+                .on_press(Message::CancelSignIn),
             );
-            stack![base_layout, scrim]
+            stack![blocked_base, scrim]
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into()
+        } else if self.cookie_modal_open {
+            let blocked_base = Element::from(base_layout).map(|_| Message::Noop);
+            let scrim = opaque(
+                mouse_area(
+                    container(space::horizontal())
+                        .width(Length::Fill)
+                        .height(Length::Fill)
+                        .style(theme::modal_scrim_style()),
+                )
+                .on_press(Message::CloseCookieManager),
+            );
+
+            let mut list_col = Column::new().spacing(6).width(Length::Fill);
+            if self.signed_in_sites.is_empty() {
+                list_col = list_col.push(
+                    container(
+                        text("No active sign-ins")
+                            .size(12.5)
+                            .color(p.muted),
+                    )
+                    .padding(Padding::from([20, 12]))
+                    .width(Length::Fill)
+                    .center_x(Length::Fill),
+                );
+            } else {
+                for site in &self.signed_in_sites {
+                    list_col = list_col.push(
+                        container(
+                            row![
+                                text(site.label.as_str())
+                                    .size(13.0)
+                                    .color(p.text)
+                                    .width(Length::Fill),
+                                button(text("Sign out").size(11.5).color(p.error_fg))
+                                    .on_press_maybe(
+                                        (!self.cookie_op_busy)
+                                            .then_some(Message::SignOutSite(site.key.clone())),
+                                    )
+                                    .padding(Padding::from([4, 10]))
+                                    .style(theme::secondary_btn_style(p)),
+                            ]
+                            .spacing(8)
+                            .align_y(Alignment::Center),
+                        )
+                        .padding(Padding::from([8, 12]))
+                        .width(Length::Fill)
+                        .style(theme::card_style(p)),
+                    );
+                }
+            }
+
+            let mut modal_col = column![
+                row![
+                    icons::cookie(15.0, p.text),
+                    text("Signed-in Accounts")
+                        .size(14.0)
+                        .color(p.text)
+                        .width(Length::Fill),
+                    button(icons::close(12.0, p.muted))
+                        .on_press(Message::CloseCookieManager)
+                        .padding(Padding::from([4, 6]))
+                        .style(theme::ghost_btn_style(p)),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+                container(
+                    scrollable(list_col)
+                        .height(Length::Shrink)
+                        .direction(theme::hidden_scroll_dir())
+                        .style(theme::scroll_style(p)),
+                )
+                .max_height(280.0)
+                .width(Length::Fill),
+            ]
+            .spacing(12)
+            .width(Length::Fill);
+
+            if !self.signed_in_sites.is_empty() {
+                modal_col = modal_col.push(
+                    row![
+                        space::horizontal(),
+                        button(text("Sign out all").size(12.0).color(p.error_fg))
+                            .on_press_maybe((!self.cookie_op_busy).then_some(Message::SignOutAllSites))
+                            .padding(Padding::from([6, 12]))
+                            .style(theme::secondary_btn_style(p)),
+                    ]
+                    .width(Length::Fill),
+                );
+            }
+
+            let dialog = opaque(
+                mouse_area(
+                    container(modal_col)
+                        .width(Length::Fixed(380.0))
+                        .padding(Padding::from([16, 18]))
+                        .style(theme::card_style(p)),
+                )
+                .on_press(Message::Noop),
+            );
+            let centered = container(dialog)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .center_x(Length::Fill)
+                .center_y(Length::Fill);
+
+            stack![blocked_base, scrim, centered]
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .into()
@@ -1749,9 +2128,28 @@ impl App {
         let folder_icon_btn = icon_tooltip(
             button(icons::folder(14.0, p.muted))
                 .on_press(Message::PickDownloadDir)
-                .padding(Padding::from([6, 6]))
+                .padding(Padding::from([5, 5]))
                 .style(theme::ghost_btn_style(p)),
             format!("Save folder: {}", self.download_dir),
+            p,
+            tooltip::Position::Bottom,
+        );
+
+        let cookie_count = self.signed_in_sites.len();
+        let cookie_tip = if cookie_count > 0 {
+            format!("Signed-in accounts ({})", cookie_count)
+        } else {
+            "Signed-in accounts".into()
+        };
+        let cookie_icon_btn = icon_tooltip(
+            button(icons::cookie(
+                14.0,
+                if cookie_count > 0 { p.text } else { p.muted },
+            ))
+            .on_press(Message::OpenCookieManager)
+            .padding(Padding::from([5, 5]))
+            .style(theme::ghost_btn_style(p)),
+            cookie_tip,
             p,
             tooltip::Position::Bottom,
         );
@@ -1762,8 +2160,9 @@ impl App {
             theme_icon_btn,
             update_icon_btn,
             folder_icon_btn,
+            cookie_icon_btn,
         ]
-        .spacing(4)
+        .spacing(2)
         .align_y(Alignment::Center);
 
         fn nav_item<'a>(
@@ -1960,7 +2359,7 @@ impl App {
         let active_tab_count = self
             .downloads
             .iter()
-            .filter(|d| matches!(d.status.as_str(), "active" | "queued" | "paused"))
+            .filter(|d| matches!(d.status.as_str(), "active" | "queued" | "paused" | "error"))
             .count();
         let total_speed: f64 = self
             .downloads
@@ -1976,13 +2375,15 @@ impl App {
                 &self.dl_url
             )
             .on_input(Message::DownloadUrlChanged)
-            .on_submit(Message::InspectDownloadUrl)
+            .on_submit(Message::SubmitDownloadUrl)
             .padding(Padding::from([11, 14]))
             .size(13.0)
             .width(Length::Fill)
             .style(theme::input_style(p)),
             button(text("Paste").size(12.5))
-                .on_press_maybe((!self.dl_inspecting).then_some(Message::PasteDownloadUrl))
+                .on_press_maybe(
+                    (!self.dl_inspecting && !self.dl_starting).then_some(Message::PasteDownloadUrl),
+                )
                 .padding(Padding::from([11, 14]))
                 .style(theme::secondary_btn_style(p)),
             button(
@@ -1993,7 +2394,9 @@ impl App {
                 })
                 .size(13.0),
             )
-            .on_press_maybe((!self.dl_inspecting).then_some(Message::InspectDownloadUrl))
+            .on_press_maybe(
+                (!self.dl_inspecting && !self.dl_starting).then_some(Message::InspectDownloadUrl),
+            )
             .padding(Padding::from([11, 18]))
             .style(theme::primary_btn_style(p)),
         ]
@@ -2010,16 +2413,26 @@ impl App {
         if let Some(err) = &self.dl_error {
             let needs_signin =
                 err.contains("requires sign-in") || err.contains("requires signing in");
+            let target_url = self
+                .dl_error_url
+                .clone()
+                .unwrap_or_else(|| self.dl_url.trim().to_string());
             let mut err_row = row![
                 icons::alert(14.0, p.error_fg),
-                text(err.as_str()).size(12.0).color(p.error_fg).width(Length::Fill),
+                text(err.as_str())
+                    .size(12.0)
+                    .color(p.error_fg)
+                    .wrapping(text::Wrapping::WordOrGlyph)
+                    .width(Length::Fill),
             ]
             .spacing(8)
             .align_y(Alignment::Center);
             if needs_signin {
                 err_row = err_row.push(icon_tooltip(
                     button(icons::external_link(13.0, p.text))
-                        .on_press_maybe((!self.signin_active).then_some(Message::OpenSignIn))
+                        .on_press_maybe(
+                            (!self.signin_active).then_some(Message::OpenSignIn(target_url)),
+                        )
                         .padding(Padding::from([5, 8]))
                         .style(theme::secondary_btn_style(p)),
                     "Sign in",
@@ -2068,12 +2481,12 @@ impl App {
         .spacing(6)
         .align_y(Alignment::Center);
 
-        if active_count > 0 {
+        if active_count > 0 && total_speed > 1.0 {
             filters = filters.push(text(format_speed(total_speed)).size(11.5).color(p.muted));
         }
         filters = filters.push(
             button(text("Clear completed").size(12.0))
-                .on_press(Message::ClearDoneDownloads)
+                .on_press_maybe((done_count > 0).then_some(Message::ClearDoneDownloads))
                 .padding(Padding::from([5, 10]))
                 .style(theme::ghost_btn_style(p)),
         );
@@ -2085,18 +2498,32 @@ impl App {
             .iter()
             .filter(|d| match self.dl_filter {
                 DownloadFilter::All => true,
-                DownloadFilter::Active => {
-                    d.status == "active" || d.status == "queued" || d.status == "paused"
-                }
+                DownloadFilter::Active => matches!(
+                    d.status.as_str(),
+                    "active" | "queued" | "paused" | "error"
+                ),
                 DownloadFilter::Completed => d.status == "done",
             })
             .collect();
 
+        let wrap_empty_scroll = filtered.is_empty() && self.dl_preview.is_some();
         if filtered.is_empty() {
+            let (empty_title, empty_sub) = if self.downloads.is_empty() {
+                (
+                    "No downloads yet",
+                    "Paste a link above and press Enter to confirm format.",
+                )
+            } else {
+                match self.dl_filter {
+                    DownloadFilter::Active => ("No active downloads", "All queued or failed items appear here."),
+                    DownloadFilter::Completed => ("No completed downloads", "Finished downloads appear here."),
+                    DownloadFilter::All => ("No downloads yet", "Paste a link above and press Enter to confirm format."),
+                }
+            };
             let empty = container(
                 column![
-                    text("No downloads yet").size(13.5).color(p.text),
-                    text("Paste a link above and press Enter to confirm format.")
+                    text(empty_title).size(13.5).color(p.text),
+                    text(empty_sub)
                         .size(12.0)
                         .color(p.muted),
                 ]
@@ -2104,7 +2531,10 @@ impl App {
                 .align_x(Alignment::Center),
             )
             .width(Length::Fill)
-            .padding(Padding::from([48, 20]))
+            .padding(Padding::from([
+                if self.dl_preview.is_some() { 18 } else { 48 },
+                20,
+            ]))
             .center_x(Length::Fill)
             .style(theme::card_style(p));
             content = content.push(empty);
@@ -2121,7 +2551,15 @@ impl App {
             );
         }
 
-        content.into()
+        if wrap_empty_scroll {
+            scrollable(content)
+                .height(Length::Fill)
+                .direction(theme::hidden_scroll_dir())
+                .style(theme::scroll_style(p))
+                .into()
+        } else {
+            content.into()
+        }
     }
 
     fn view_download_preview<'a>(
@@ -2140,8 +2578,8 @@ impl App {
             LinkKind::DirectFile {
                 filename,
                 total_bytes,
+                accept_ranges,
                 is_image,
-                ..
             } => {
                 let kind_label = if *is_image { "Image" } else { "Direct file" };
                 let meta = if *total_bytes > 0 {
@@ -2149,7 +2587,8 @@ impl App {
                 } else {
                     kind_label.into()
                 };
-                (filename.as_str(), meta, true, false)
+                let can_thread = *accept_ranges && (*total_bytes == 0 || *total_bytes >= 1_048_576);
+                (filename.as_str(), meta, can_thread, false)
             }
             LinkKind::Media {
                 title,
@@ -2162,7 +2601,8 @@ impl App {
                     Some(d) if *d > 0 => format!("{} · {}", site, format_duration(*d)),
                     _ => site.clone(),
                 };
-                (title.as_str(), meta, true, *has_playlist)
+                let toggleable = *has_playlist && !downloader::is_pure_playlist_url(&preview.url);
+                (title.as_str(), meta, true, toggleable)
             }
             LinkKind::ImageGallery {
                 title,
@@ -2189,9 +2629,9 @@ impl App {
             }
         };
 
-        let mut action_row = row![].spacing(8).align_y(Alignment::Center);
+        let mut picker_row = row![].spacing(8).align_y(Alignment::Center);
         if !primary_opts.is_empty() {
-            action_row = action_row.push(
+            picker_row = picker_row.push(
                 pick_list(
                     primary_opts,
                     Some(self.dl_preview_format.clone()),
@@ -2199,13 +2639,13 @@ impl App {
                 )
                 .text_size(12.0)
                 .padding(Padding::from([7, 10]))
-                .width(108)
+                .width(118)
                 .style(theme::pick_style(p))
                 .menu_style(theme::menu_style(p)),
             );
         }
         if !output_opts.is_empty() {
-            action_row = action_row.push(
+            picker_row = picker_row.push(
                 pick_list(
                     output_opts,
                     Some(self.dl_preview_output.clone()),
@@ -2213,13 +2653,13 @@ impl App {
                 )
                 .text_size(12.0)
                 .padding(Padding::from([7, 10]))
-                .width(124)
+                .width(134)
                 .style(theme::pick_style(p))
                 .menu_style(theme::menu_style(p)),
             );
         }
         if show_threads {
-            action_row = action_row.push(
+            picker_row = picker_row.push(
                 pick_list(
                     threads,
                     Some(threads_to_label(self.dl_threads)),
@@ -2232,33 +2672,56 @@ impl App {
                 .menu_style(theme::menu_style(p)),
             );
         }
+        let (download_label, can_confirm_all) = match &preview.kind {
+            LinkKind::ImageGallery { images, .. } if images.len() > 1 => {
+                let skip_cnt = (0..images.len())
+                    .filter(|idx| self.gallery_tile_skip_for_all(*idx))
+                    .count();
+                let rem = images.len().saturating_sub(skip_cnt);
+                if rem == 0 {
+                    ("All handled".into(), false)
+                } else if skip_cnt > 0 {
+                    (format!("Download remaining ({})", rem), true)
+                } else {
+                    (format!("Download all ({})", images.len()), true)
+                }
+            }
+            _ => ("Download".into(), true),
+        };
+        let mut btn_row = row![].spacing(8).align_y(Alignment::Center);
         if show_playlist {
-            action_row = action_row.push(
+            btn_row = btn_row.push(
                 button(text("Playlist").size(12.0))
                     .on_press(Message::TogglePlaylist)
                     .padding(Padding::from([7, 11]))
                     .style(theme::filter_btn_style(p, self.dl_playlist)),
             );
         }
-        let download_label = match &preview.kind {
-            LinkKind::ImageGallery { images, .. } if images.len() > 1 => {
-                format!("Download all ({})", images.len())
-            }
-            _ => "Download".into(),
-        };
-        action_row = action_row
+        btn_row = btn_row
             .push(
                 button(text(download_label).size(12.5))
-                    .on_press(Message::ConfirmDownload)
+                    .on_press_maybe((can_confirm_all && !self.dl_starting).then_some(Message::ConfirmDownload))
                     .padding(Padding::from([8, 16]))
                     .style(theme::primary_btn_style(p)),
             )
             .push(
                 button(icons::close(12.0, p.muted))
-                    .on_press(Message::ClearPreview)
+                    .on_press_maybe((!self.dl_starting).then_some(Message::ClearPreview))
                     .padding(Padding::from([7, 8]))
                     .style(theme::ghost_btn_style(p)),
             );
+
+        let action_area: Element<'a, Message> = if content_w < 610.0 {
+            column![picker_row, btn_row]
+                .spacing(8)
+                .width(Length::Fill)
+                .into()
+        } else {
+            row![picker_row, btn_row]
+                .spacing(8)
+                .align_y(Alignment::Center)
+                .into()
+        };
 
         let title_col = column![
             text(title)
@@ -2270,13 +2733,13 @@ impl App {
         .spacing(3)
         .width(Length::Fill);
 
-        let header: Element<'a, Message> = if self.viewport_width < 1040.0 {
-            column![title_col, action_row]
+        let header: Element<'a, Message> = if content_w < 780.0 {
+            column![title_col, action_area]
                 .spacing(8)
                 .width(Length::Fill)
                 .into()
         } else {
-            row![title_col, action_row]
+            row![title_col, action_area]
                 .spacing(8)
                 .align_y(Alignment::Center)
                 .into()
@@ -2339,7 +2802,20 @@ impl App {
                             .dl_gallery_started
                             .get(&idx)
                             .and_then(|id| self.downloads.iter().find(|d| &d.id == id));
-                        let btn_el: Element<'a, Message> = match dl_item {
+                        let btn_el: Element<'a, Message> = if self.dl_gallery_starting.contains(&idx) {
+                            button(
+                                text("Downloading...")
+                                    .size(11.5)
+                                    .color(p.muted)
+                                    .align_x(Alignment::Center)
+                                    .width(Length::Fill),
+                            )
+                            .padding(Padding::from([6, 8]))
+                            .width(Length::Fill)
+                            .style(theme::secondary_btn_style(p))
+                            .into()
+                        } else {
+                            match dl_item {
                             Some(d) if matches!(d.status.as_str(), "active" | "queued") => button(
                                 text("Downloading...")
                                     .size(11.5)
@@ -2363,7 +2839,7 @@ impl App {
                                         .align_x(Alignment::Center)
                                         .width(Length::Fill),
                                 )
-                                .on_press(Message::DownloadGalleryImage(idx))
+                                .on_press_maybe((!self.dl_starting).then_some(Message::DownloadGalleryImage(idx)))
                                 .padding(Padding::from([6, 8]))
                                 .width(Length::Fill)
                                 .style(theme::secondary_btn_style(p))
@@ -2381,6 +2857,18 @@ impl App {
                             .width(Length::Fill)
                             .style(theme::secondary_btn_style(p))
                             .into(),
+                            Some(d) if d.status == "paused" => button(
+                                text("Paused · Resume")
+                                    .size(11.5)
+                                    .color(p.text)
+                                    .align_x(Alignment::Center)
+                                    .width(Length::Fill),
+                            )
+                            .on_press_maybe((!self.dl_starting).then_some(Message::DownloadGalleryImage(idx)))
+                            .padding(Padding::from([6, 8]))
+                            .width(Length::Fill)
+                            .style(theme::secondary_btn_style(p))
+                            .into(),
                             Some(d) if d.status == "error" => button(
                                 text("Retry")
                                     .size(11.5)
@@ -2388,7 +2876,7 @@ impl App {
                                     .align_x(Alignment::Center)
                                     .width(Length::Fill),
                             )
-                            .on_press(Message::DownloadGalleryImage(idx))
+                            .on_press_maybe((!self.dl_starting).then_some(Message::DownloadGalleryImage(idx)))
                             .padding(Padding::from([6, 8]))
                             .width(Length::Fill)
                             .style(theme::secondary_btn_style(p))
@@ -2399,11 +2887,12 @@ impl App {
                                     .align_x(Alignment::Center)
                                     .width(Length::Fill),
                             )
-                            .on_press(Message::DownloadGalleryImage(idx))
+                            .on_press_maybe((!self.dl_starting).then_some(Message::DownloadGalleryImage(idx)))
                             .padding(Padding::from([6, 8]))
                             .width(Length::Fill)
                             .style(theme::primary_btn_style(p))
                             .into(),
+                        }
                         };
 
                         let card = column![thumb_box, btn_el].spacing(6).width(Length::Fill);
@@ -2415,13 +2904,19 @@ impl App {
                     grid = grid.push(grid_row);
                 }
 
+                let header_est = if content_w < 780.0 { 136.0 } else { 88.0 };
+                let err_est = if self.dl_error.is_some() { 68.0 } else { 0.0 };
+                let max_grid_h = (self.viewport_height - 193.0 - header_est - err_est - 76.0)
+                    .clamp(96.0, 380.0);
                 let grid_scroll = container(
                     scrollable(grid)
                         .height(Length::Shrink)
-                        .direction(theme::hidden_scroll_dir())
+                        .direction(scrollable::Direction::Vertical(
+                            scrollable::Scrollbar::new().width(5).scroller_width(5),
+                        ))
                         .style(theme::scroll_style(p)),
                 )
-                .max_height((self.win_height * 0.46).clamp(220.0, 420.0))
+                .max_height(max_grid_h)
                 .width(Length::Fill);
 
                 column![header, grid_scroll]
@@ -2483,10 +2978,22 @@ impl App {
                     .style(theme::secondary_btn_style(p)),
                 );
             }
-            "paused" | "error" => {
+            "paused" => {
                 actions = actions.push(
                     button(
                         row![icons::play(12.0, p.text), text("Resume").size(12.0)]
+                            .spacing(4)
+                            .align_y(Alignment::Center),
+                    )
+                    .on_press(Message::ResumeDownload(item.id.clone()))
+                    .padding(Padding::from([5, 10]))
+                    .style(theme::secondary_btn_style(p)),
+                );
+            }
+            "error" => {
+                actions = actions.push(
+                    button(
+                        row![icons::refresh(12.0, p.text), text("Retry").size(12.0)]
                             .spacing(4)
                             .align_y(Alignment::Center),
                     )
@@ -2519,12 +3026,20 @@ impl App {
             }
             _ => {}
         }
-        actions = actions.push(
+        let remove_tip = if matches!(item.status.as_str(), "active" | "queued" | "paused") {
+            "Cancel & remove"
+        } else {
+            "Remove"
+        };
+        actions = actions.push(icon_tooltip(
             button(icons::close(12.0, p.muted))
                 .on_press(Message::RemoveDownload(item.id.clone()))
                 .padding(Padding::from([6, 8]))
                 .style(theme::ghost_btn_style(p)),
-        );
+            remove_tip,
+            p,
+            tooltip::Position::Top,
+        ));
 
         if item.status == "done" {
             let size_bytes = if item.total_bytes > 0 {
@@ -2587,9 +3102,14 @@ impl App {
             "active" => {
                 let speed = format_speed(item.speed_bps);
                 let remaining = item.total_bytes.saturating_sub(item.downloaded_bytes);
-                match format_eta(remaining, item.speed_bps) {
+                let speed_eta = match format_eta(remaining, item.speed_bps) {
                     Some(eta) if item.total_bytes > 0 => format!("{} · {}", speed, eta),
                     _ => speed,
+                };
+                match item.stage.as_deref() {
+                    Some(st) if item.speed_bps <= 1.0 => st.to_string(),
+                    Some(st) => format!("{} · {}", st, speed_eta),
+                    None => speed_eta,
                 }
             }
             "queued" => "Queued".into(),
@@ -2627,8 +3147,30 @@ impl App {
         .width(Length::Fill);
 
         if let Some(err) = &item.error {
+            let needs_signin =
+                err.contains("requires sign-in") || err.contains("requires signing in");
+            let mut er = row![text(err.as_str())
+                .size(11.5)
+                .color(p.error_fg)
+                .wrapping(text::Wrapping::WordOrGlyph)
+                .width(Length::Fill)]
+            .spacing(8)
+            .align_y(Alignment::Center);
+            if needs_signin {
+                er = er.push(icon_tooltip(
+                    button(icons::external_link(12.0, p.text))
+                        .on_press_maybe(
+                            (!self.signin_active).then_some(Message::OpenSignIn(item.url.clone())),
+                        )
+                        .padding(Padding::from([4, 7]))
+                        .style(theme::secondary_btn_style(p)),
+                    "Sign in",
+                    p,
+                    tooltip::Position::Top,
+                ));
+            }
             card = card.push(
-                container(text(err.as_str()).size(11.5).color(p.error_fg))
+                container(er)
                     .padding(Padding::from([6, 10]))
                     .width(Length::Fill)
                     .style(theme::error_box_style(p)),

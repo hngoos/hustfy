@@ -112,6 +112,8 @@ pub struct DownloadItem {
     pub playlist: bool,
     #[serde(default)]
     pub threads: u8, // 0 = Auto, 8, 16, 32
+    #[serde(skip)]
+    pub stage: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -129,6 +131,8 @@ pub struct DownloadRuntime {
     pub etag: Option<String>,
     #[serde(default)]
     pub last_modified: Option<String>,
+    #[serde(default)]
+    pub gallery_done: Vec<usize>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -204,16 +208,43 @@ pub fn load_persisted_downloads(
             item.status = "paused".into();
             item.speed_bps = 0.0;
         }
+        item.stage = None;
+        if item.engine.starts_with("Encoding ") {
+            item.engine = "Pixiv Ugoira".into();
+        } else if item.engine.starts_with("Converting to ") {
+            if item.playlist
+                || item.format.starts_with("Video")
+                || item.format.starts_with("Audio")
+            {
+                item.engine = "yt-dlp".into();
+            } else {
+                item.engine = "Rust HTTP".into();
+            }
+        }
     }
-    persisted.runtimes.retain(|_, rt| rt.part_path.exists());
+    let valid_ids: std::collections::HashSet<String> =
+        persisted.items.iter().map(|i| i.id.clone()).collect();
+    persisted.runtimes.retain(|id, rt| {
+        valid_ids.contains(id) && (rt.part_path.exists() || !rt.gallery_done.is_empty())
+    });
+    for item in &mut persisted.items {
+        if item.status == "paused"
+            && item.engine.starts_with("Rust HTTP")
+            && !persisted.runtimes.contains_key(&item.id)
+            && item.downloaded_bytes > 0
+        {
+            item.downloaded_bytes = 0;
+            item.progress = 0.0;
+        }
+    }
     (persisted.items, persisted.runtimes)
 }
 
 pub fn ytdlp_video_sort_spec(target_height: Option<u32>, out_ext: &str) -> String {
     if out_ext.eq_ignore_ascii_case("webm") {
         return match target_height {
-            Some(h) => format!("res:{},fps,ext:webm,tbr", h),
-            None => "res,fps,ext:webm,tbr".to_string(),
+            Some(h) => format!("res:{},ext:webm,fps,tbr", h),
+            None => "res,ext:webm,fps,tbr".to_string(),
         };
     }
     match target_height {
@@ -391,6 +422,332 @@ pub fn format_netscape_cookies(cookies: &[NetscapeCookie]) -> String {
     out
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignedInSite {
+    pub key: String,
+    pub label: String,
+    pub domains: Vec<String>,
+}
+
+const KNOWN_SITE_AUTHS: &[(&str, &str, &[&str], &[&str])] = &[
+    ("pixiv", "Pixiv", &["pixiv.net"], &["PHPSESSID"]),
+    ("x", "X", &["x.com", "twitter.com"], &["auth_token"]),
+    (
+        "tiktok",
+        "TikTok",
+        &["tiktok.com"],
+        &["sessionid", "sid_tt", "sessionid_ss"],
+    ),
+    (
+        "youtube",
+        "YouTube",
+        &["youtube.com", "accounts.google.com", "google.com"],
+        &["LOGIN_INFO", "SAPISID", "__Secure-3PAPISID"],
+    ),
+    ("instagram", "Instagram", &["instagram.com"], &["sessionid"]),
+    (
+        "reddit",
+        "Reddit",
+        &["reddit.com"],
+        &["reddit_session", "token_v2"],
+    ),
+    (
+        "gdrive",
+        "Google Drive",
+        &["drive.google.com", "docs.google.com", "google.com"],
+        &["SID", "__Secure-3PSID", "SAPISID"],
+    ),
+];
+
+const IGNORED_COOKIE_DOMAINS: &[&str] = &[
+    "doubleclick.net",
+    "googlesyndication.com",
+    "googleadservices.com",
+    "googletagmanager.com",
+    "google-analytics.com",
+    "gstatic.com",
+    "googleapis.com",
+    "cloudflare.com",
+    "challenges.cloudflare.com",
+    "hcaptcha.com",
+    "recaptcha.net",
+    "sentry.io",
+    "datadoghq.com",
+    "facebook.net",
+    "fbcdn.net",
+    "twimg.com",
+    "pximg.net",
+    "tiktokcdn.com",
+    "ytimg.com",
+    "ggpht.com",
+    "akamaized.net",
+    "cloudfront.net",
+    "fastly.net",
+    "stripe.com",
+    "appleid.apple.com",
+    "apple.com",
+    "microsoftonline.com",
+    "live.com",
+    "bing.com",
+    "yahoo.com",
+    "youtu.be",
+];
+
+fn domain_matches_suffix(domain: &str, suffix: &str) -> bool {
+    let d = domain.trim_start_matches('.').to_ascii_lowercase();
+    let s = suffix.trim_start_matches('.').to_ascii_lowercase();
+    d == s || (d.len() > s.len() && d.ends_with(&s) && d.as_bytes()[d.len() - s.len() - 1] == b'.')
+}
+
+pub fn registrable_host(domain: &str) -> String {
+    let clean = domain
+        .trim_start_matches('.')
+        .trim_start_matches("www.")
+        .to_ascii_lowercase();
+    let parts: Vec<&str> = clean.split('.').filter(|p| !p.is_empty()).collect();
+    if parts.len() <= 2 {
+        return clean;
+    }
+    let last2 = format!("{}.{}", parts[parts.len() - 2], parts[parts.len() - 1]);
+    if matches!(
+        last2.as_str(),
+        "co.jp" | "ne.jp" | "or.jp" | "co.uk" | "org.uk" | "ac.uk" | "com.vn" | "net.vn" | "com.au"
+    ) && parts.len() >= 3
+    {
+        format!("{}.{}", parts[parts.len() - 3], last2)
+    } else {
+        last2
+    }
+}
+
+fn now_unix_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn cookie_is_live(c: &NetscapeCookie, now_unix: i64) -> bool {
+    !c.value.is_empty() && (c.expires == 0 || c.expires >= now_unix)
+}
+
+pub fn list_signed_in_sites_from_cookies(
+    cookies: &[NetscapeCookie],
+    now_unix: i64,
+) -> Vec<SignedInSite> {
+    let mut sites = Vec::new();
+    let has_cookie = |dom_suffix: &str, names: &[&str]| -> bool {
+        cookies.iter().any(|c| {
+            cookie_is_live(c, now_unix)
+                && domain_matches_suffix(&c.domain, dom_suffix)
+                && names.iter().any(|n| c.name == *n)
+        })
+    };
+    let has_drive_domain = cookies
+        .iter()
+        .any(|c| {
+            cookie_is_live(c, now_unix)
+                && (domain_matches_suffix(&c.domain, "drive.google.com")
+                    || domain_matches_suffix(&c.domain, "docs.google.com"))
+        });
+
+    for &(key, label, domains, auth_names) in KNOWN_SITE_AUTHS {
+        let matched = match key {
+            "youtube" => has_cookie("youtube.com", auth_names),
+            "gdrive" => has_drive_domain && (has_cookie("google.com", auth_names) || has_cookie("drive.google.com", auth_names)),
+            _ => domains.iter().any(|d| has_cookie(d, auth_names)),
+        };
+        if matched {
+            sites.push(SignedInSite {
+                key: key.to_string(),
+                label: label.to_string(),
+                domains: domains.iter().map(|s| (*s).to_string()).collect(),
+            });
+        }
+    }
+
+    let mut custom_seen = std::collections::BTreeSet::new();
+    for c in cookies {
+        if !cookie_is_live(c, now_unix) {
+            continue;
+        }
+        let known = KNOWN_SITE_AUTHS
+            .iter()
+            .any(|(_, _, doms, _)| doms.iter().any(|d| domain_matches_suffix(&c.domain, d)));
+        if known
+            || IGNORED_COOKIE_DOMAINS
+                .iter()
+                .any(|d| domain_matches_suffix(&c.domain, d))
+        {
+            continue;
+        }
+        let name_l = c.name.to_ascii_lowercase();
+        let looks_auth = c.http_only
+            || name_l.contains("sess")
+            || name_l.contains("sid")
+            || name_l.contains("token")
+            || name_l.contains("auth")
+            || name_l.contains("login")
+            || name_l.contains("user");
+        if looks_auth {
+            let root = registrable_host(&c.domain);
+            if !root.is_empty() && root.contains('.') {
+                custom_seen.insert(root);
+            }
+        }
+    }
+    for dom in custom_seen {
+        sites.push(SignedInSite {
+            key: format!("host:{}", dom),
+            label: dom.clone(),
+            domains: vec![dom],
+        });
+    }
+    sites
+}
+
+fn list_signed_in_sites_unlocked(core: &AppCore) -> Vec<SignedInSite> {
+    let Some(path) = configured_cookies_path(core) else {
+        return Vec::new();
+    };
+    let Ok(meta) = fs::metadata(&path) else {
+        return Vec::new();
+    };
+    if !meta.is_file() || meta.len() > MAX_COOKIES_FILE_BYTES {
+        return Vec::new();
+    }
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    let parsed = parse_netscape_cookies(&raw);
+    list_signed_in_sites_from_cookies(&parsed, now_unix_secs())
+}
+
+pub fn list_signed_in_sites(core: &AppCore) -> Vec<SignedInSite> {
+    let _op = crate::state::lock_unpoison(&COOKIE_OP_LOCK);
+    list_signed_in_sites_unlocked(core)
+}
+
+static COOKIE_OP_LOCK: std::sync::LazyLock<Mutex<()>> =
+    std::sync::LazyLock::new(|| Mutex::new(()));
+
+pub fn pending_clear_domains_path(core: &AppCore) -> PathBuf {
+    core.app_data_dir.join("pending_clear_domains.json")
+}
+
+fn append_pending_clear_domains(core: &AppCore, domains: &[String]) {
+    let path = pending_clear_domains_path(core);
+    let mut list: Vec<String> = fs::read_to_string(&path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    for d in domains {
+        if !list.iter().any(|x| x.eq_ignore_ascii_case(d)) {
+            list.push(d.clone());
+        }
+    }
+    if let Ok(json) = serde_json::to_string(&list) {
+        let _ = crate::state::write_file_atomic(&path, json.as_bytes());
+    }
+}
+
+pub fn sign_out_site(core: &AppCore, site_key: &str) -> Vec<SignedInSite> {
+    let _op = crate::state::lock_unpoison(&COOKIE_OP_LOCK);
+    let domains: Vec<String> = if let Some(host) = site_key.strip_prefix("host:") {
+        vec![host.to_ascii_lowercase()]
+    } else if let Some((_, _, doms, _)) = KNOWN_SITE_AUTHS.iter().find(|(k, _, _, _)| *k == site_key)
+    {
+        doms.iter().map(|s| (*s).to_string()).collect()
+    } else {
+        return list_signed_in_sites_unlocked(core);
+    };
+
+    let managed = session_cookies_path(core);
+    if let Some(path) = configured_cookies_path(core) {
+        if let Ok(raw) = fs::read_to_string(&path) {
+            let mut cookies = parse_netscape_cookies(&raw);
+            cookies.retain(|c| !domains.iter().any(|d| domain_matches_suffix(&c.domain, d)));
+            if cookies.is_empty() {
+                if path == managed {
+                    let _ = fs::remove_file(&path);
+                }
+                clear_cookies_file(core);
+            } else {
+                let target = if path == managed { path } else { managed };
+                let formatted = format_netscape_cookies(&cookies);
+                if crate::state::write_file_atomic(&target, formatted.as_bytes()).is_ok() {
+                    let target_str = target.to_string_lossy().to_string();
+                    let mut cfg = crate::state::lock_unpoison(&core.config);
+                    cfg.cookies_file = Some(target_str);
+                    let _ = core.save_config(&cfg);
+                    drop(cfg);
+                    set_active_cookies_path(Some(target));
+                }
+            }
+        }
+    }
+    append_pending_clear_domains(core, &domains);
+    list_signed_in_sites_unlocked(core)
+}
+
+pub fn has_auth_cookie_in_header(url: &str, cookie_header: &str) -> bool {
+    let parsed = Url::parse(url).or_else(|_| Url::parse(&format!("https://{}", url)));
+    let Ok(u) = parsed else {
+        return false;
+    };
+    let host = u.host_str().unwrap_or("").to_ascii_lowercase();
+    let has_non_empty = |names: &[&str]| -> bool {
+        cookie_header.split(';').any(|part| {
+            let t = part.trim();
+            names.iter().any(|name| {
+                t.strip_prefix(name)
+                    .and_then(|r| r.strip_prefix('='))
+                    .is_some_and(|v| !v.is_empty())
+            })
+        })
+    };
+    if domain_matches_suffix(&host, "pixiv.net") {
+        has_non_empty(&["PHPSESSID"])
+    } else if domain_matches_suffix(&host, "x.com") || domain_matches_suffix(&host, "twitter.com") {
+        has_non_empty(&["auth_token"])
+    } else if domain_matches_suffix(&host, "tiktok.com") {
+        has_non_empty(&["sessionid", "sid_tt", "sessionid_ss"])
+    } else if domain_matches_suffix(&host, "instagram.com") {
+        has_non_empty(&["sessionid"])
+    } else if domain_matches_suffix(&host, "reddit.com") {
+        has_non_empty(&["reddit_session", "token_v2"])
+    } else if domain_matches_suffix(&host, "youtube.com")
+        || host == "youtu.be"
+        || domain_matches_suffix(&host, "drive.google.com")
+        || domain_matches_suffix(&host, "drive.usercontent.google.com")
+        || domain_matches_suffix(&host, "docs.google.com")
+    {
+        has_non_empty(&[
+            "SAPISID",
+            "__Secure-3PAPISID",
+            "SID",
+            "__Secure-3PSID",
+            "LOGIN_INFO",
+        ])
+    } else {
+        !cookie_header.trim().is_empty()
+    }
+}
+
+pub fn has_auth_cookie_for_url(cookies_path: &Path, target_url: &str) -> bool {
+    let check_url = if Url::parse(target_url)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.eq_ignore_ascii_case("youtu.be")))
+        .unwrap_or(false)
+    {
+        "https://www.youtube.com/"
+    } else {
+        target_url
+    };
+    cookie_header_for_url(cookies_path, check_url)
+        .is_some_and(|hdr| has_auth_cookie_in_header(check_url, &hdr))
+}
+
 pub fn site_display_name(raw_url: &str) -> String {
     let trimmed = raw_url.trim();
     if trimmed.is_empty() {
@@ -420,7 +777,10 @@ pub fn site_display_name(raw_url: &str) -> String {
         "Instagram".into()
     } else if host == "reddit.com" || host.ends_with(".reddit.com") {
         "Reddit".into()
-    } else if host == "drive.google.com" || host == "docs.google.com" {
+    } else if host == "drive.google.com"
+        || host == "drive.usercontent.google.com"
+        || host == "docs.google.com"
+    {
         "Google Drive".into()
     } else if host == "onedrive.live.com" || host == "1drv.ms" {
         "OneDrive".into()
@@ -471,6 +831,12 @@ pub fn signin_url_for_link(raw_url: &str) -> String {
         "https://www.instagram.com/accounts/login/".into()
     } else if host == "youtube.com" || host.ends_with(".youtube.com") || host == "youtu.be" {
         "https://accounts.google.com/ServiceLogin?service=youtube&continue=https://www.youtube.com/".into()
+    } else if host == "drive.google.com"
+        || host == "drive.usercontent.google.com"
+        || host == "docs.google.com"
+    {
+        "https://accounts.google.com/ServiceLogin?service=wise&continue=https://drive.google.com/"
+            .into()
     } else if host == "reddit.com" || host.ends_with(".reddit.com") {
         "https://www.reddit.com/login/".into()
     } else {
@@ -683,13 +1049,17 @@ pub fn ensure_filename_ext(fname: String, content_type: &str, url: &str) -> Stri
         .extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| !e.is_empty());
-    let is_placeholder = fname == "download" || fname == "cloud-file";
+    let is_placeholder = fname == "download" || fname == "cloud-file" || fname == "download.bin";
     if has_ext && !is_placeholder {
         return fname;
     }
     if let Some(ext) = mime_to_ext(content_type).or_else(|| query_format_ext(url)) {
         if is_placeholder {
-            return format!("{}.{}", fname, ext);
+            let stem = Path::new(&fname)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("download");
+            return format!("{}.{}", stem, ext);
         }
         return format!("{}.{}", fname.trim_end_matches('.'), ext);
     }
@@ -766,8 +1136,30 @@ pub async fn detect_dl_tools() -> Result<Vec<DlToolStatus>, String> {
         .map_err(|e| e.to_string())
 }
 
-pub fn normalize_download_url(raw: &str) -> Result<String, String> {
+pub fn extract_first_url_token(raw: &str) -> String {
     let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Some(tok) = trimmed
+        .split_whitespace()
+        .find(|s| s.starts_with("http://") || s.starts_with("https://"))
+    {
+        return tok.chars().take(2048).collect();
+    }
+    trimmed
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("")
+        .chars()
+        .take(2048)
+        .collect()
+}
+
+pub fn normalize_download_url(raw: &str) -> Result<String, String> {
+    let extracted = extract_first_url_token(raw);
+    let trimmed = extracted.trim();
     if trimmed.is_empty() {
         return Err("Enter a URL".into());
     }
@@ -1434,20 +1826,21 @@ async fn resolve_gdrive_direct(
     client: &reqwest::Client,
     url: &str,
 ) -> Result<Option<ProbeResult>, String> {
-    let resp = client
-        .get(url)
-        .header(RANGE, "bytes=0-0")
-        .timeout(Duration::from_secs(15))
-        .send()
-        .await
-        .map_err(|e| format!("Failed to reach Google Drive: {}", e))?;
+    let resp = apply_extra_headers(
+        client.get(url).timeout(Duration::from_secs(15)),
+        url,
+        None,
+    )
+    .send()
+    .await
+    .map_err(|e| format!("Failed to reach Google Drive: {}", e))?;
 
     let status = resp.status();
+    let has_ck = active_cookies_path_existing()
+        .as_deref()
+        .is_some_and(|ck| has_auth_cookie_for_url(ck, url));
     if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
-        return Err(
-            "Private or login-required Google Drive link — Hustfy only downloads public links."
-                .into(),
-        );
+        return Err(signin_required_message(url, has_ck));
     }
     if !status.is_success() {
         return Err(format!("Google Drive returned HTTP {}", status));
@@ -1455,7 +1848,7 @@ async fn resolve_gdrive_direct(
 
     let final_host = resp.url().host_str().unwrap_or("").to_ascii_lowercase();
     if final_host == "accounts.google.com" || resp.url().as_str().contains("ServiceLogin") {
-        return Err("Private or login-required link — Hustfy only downloads public links.".into());
+        return Err(signin_required_message(url, has_ck));
     }
     let initial_probe = probe_from_response(&resp);
     let ct = initial_probe.content_type.to_ascii_lowercase();
@@ -1483,7 +1876,15 @@ async fn resolve_gdrive_direct(
         }
     }
     let html = String::from_utf8_lossy(&html_bytes);
-    let confirm_url = parse_gdrive_confirm_form(&html)?
+    let confirm_url = parse_gdrive_confirm_form(&html)
+        .map_err(|e| {
+            let l = e.to_ascii_lowercase();
+            if l.contains("login-required") || l.contains("access") || l.contains("private") {
+                signin_required_message(url, has_ck)
+            } else {
+                e
+            }
+        })?
         .ok_or_else(|| "Google Drive file is not publicly downloadable.".to_string())?;
 
     let confirmed_probe = probe_url(client, &confirm_url).await.unwrap_or(ProbeResult {
@@ -1573,16 +1974,23 @@ async fn resolve_mediafire_direct(
     client: &reqwest::Client,
     url: &str,
 ) -> Result<Option<ProbeResult>, String> {
-    let resp = client
-        .get(url)
-        .header(ACCEPT_ENCODING, "identity")
-        .timeout(Duration::from_secs(15))
-        .send()
-        .await
-        .map_err(|e| format!("Failed to reach MediaFire: {}", e))?;
+    let resp = apply_extra_headers(
+        client
+            .get(url)
+            .header(ACCEPT_ENCODING, "identity")
+            .timeout(Duration::from_secs(15)),
+        url,
+        None,
+    )
+    .send()
+    .await
+    .map_err(|e| format!("Failed to reach MediaFire: {}", e))?;
     let status = resp.status();
+    let has_ck = active_cookies_path_existing()
+        .as_deref()
+        .is_some_and(|ck| has_auth_cookie_for_url(ck, url));
     if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
-        return Err("Private or blocked MediaFire link.".into());
+        return Err(signin_required_message(url, has_ck));
     }
     if !status.is_success() {
         return Err(format!("MediaFire returned HTTP {}", status));
@@ -1650,11 +2058,14 @@ async fn resolve_onedrive_direct(
             .ok()
             .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
             .unwrap_or_default();
+        let has_ck = active_cookies_path_existing()
+            .as_deref()
+            .is_some_and(|ck| has_auth_cookie_for_url(ck, url));
         if p.status == 401
             || ph.contains("login.live.com")
             || ph.contains("login.microsoftonline.com")
         {
-            return Err("Private or login-required OneDrive link — Hustfy only downloads public links.".into());
+            return Err(signin_required_message(url, has_ck));
         }
     }
 
@@ -1663,12 +2074,16 @@ async fn resolve_onedrive_direct(
     let host = candidate.host_str().unwrap_or("").to_ascii_lowercase();
     if host == "1drv.ms" {
         let mut expanded = None;
-        if let Ok(resp) = client
-            .head(url)
-            .header(ACCEPT_ENCODING, "identity")
-            .timeout(Duration::from_secs(12))
-            .send()
-            .await
+        if let Ok(resp) = apply_extra_headers(
+            client
+                .head(url)
+                .header(ACCEPT_ENCODING, "identity")
+                .timeout(Duration::from_secs(12)),
+            url,
+            None,
+        )
+        .send()
+        .await
         {
             let h = resp.url().host_str().unwrap_or("").to_ascii_lowercase();
             if !h.is_empty() && h != "1drv.ms" {
@@ -1676,13 +2091,17 @@ async fn resolve_onedrive_direct(
             }
         }
         if expanded.is_none() {
-            if let Ok(resp) = client
-                .get(url)
-                .header(ACCEPT_ENCODING, "identity")
-                .header(RANGE, "bytes=0-0")
-                .timeout(Duration::from_secs(12))
-                .send()
-                .await
+            if let Ok(resp) = apply_extra_headers(
+                client
+                    .get(url)
+                    .header(ACCEPT_ENCODING, "identity")
+                    .header(RANGE, "bytes=0-0")
+                    .timeout(Duration::from_secs(12)),
+                url,
+                None,
+            )
+            .send()
+            .await
             {
                 let h = resp.url().host_str().unwrap_or("").to_ascii_lowercase();
                 if !h.is_empty() && h != "1drv.ms" {
@@ -1696,7 +2115,10 @@ async fn resolve_onedrive_direct(
     }
     let resolved_host = candidate.host_str().unwrap_or("").to_ascii_lowercase();
     if resolved_host.contains("login.live.com") || resolved_host.contains("login.microsoftonline.com") {
-        return Err("Private or login-required OneDrive link — Hustfy only downloads public links.".into());
+        let has_ck = active_cookies_path_existing()
+            .as_deref()
+            .is_some_and(|ck| has_auth_cookie_for_url(ck, url));
+        return Err(signin_required_message(url, has_ck));
     }
     if resolved_host.contains("onedrive.live.com") {
         let mut pairs: Vec<(String, String)> = candidate
@@ -1725,7 +2147,10 @@ async fn resolve_onedrive_direct(
             || ph.contains("login.live.com")
             || ph.contains("login.microsoftonline.com")
         {
-            return Err("Private or login-required OneDrive link — Hustfy only downloads public links.".into());
+            let has_ck = active_cookies_path_existing()
+                .as_deref()
+                .is_some_and(|ck| has_auth_cookie_for_url(ck, url));
+            return Err(signin_required_message(url, has_ck));
         }
         return Err("Private, expired, or unsupported OneDrive link — Hustfy only downloads direct public files.".into());
     }
@@ -1802,6 +2227,9 @@ async fn resolve_pixiv_artwork(
         .send()
         .await
         .map_err(|e| format!("Failed to reach Pixiv: {}", e))?;
+    if meta_resp.status() == StatusCode::NOT_FOUND {
+        return Err("Pixiv artwork not found or deleted.".into());
+    }
     if meta_resp.status() == StatusCode::UNAUTHORIZED || meta_resp.status() == StatusCode::FORBIDDEN {
         return Err(signin_required_message(url, has_pixiv_cookie));
     }
@@ -2211,16 +2639,19 @@ async fn resolve_tiktok_photos(
                 .map(|u| u.path().to_ascii_lowercase())
                 .unwrap_or_default();
             let ext = if path_lower.ends_with(".webp") {
-                "webp"
+                Some("webp")
             } else if path_lower.ends_with(".png") {
-                "png"
+                Some("png")
+            } else if path_lower.ends_with(".jpg") || path_lower.ends_with(".jpeg") {
+                Some("jpg")
             } else {
-                "jpg"
+                None
             };
-            let filename = if multi {
-                format!("tiktok_{}_p{}.{}", post_id, idx + 1, ext)
-            } else {
-                format!("tiktok_{}.{}", post_id, ext)
+            let filename = match (multi, ext) {
+                (true, Some(e)) => format!("tiktok_{}_p{}.{}", post_id, idx + 1, e),
+                (false, Some(e)) => format!("tiktok_{}.{}", post_id, e),
+                (true, None) => format!("tiktok_{}_p{}", post_id, idx + 1),
+                (false, None) => format!("tiktok_{}", post_id),
             };
             GalleryImage {
                 url: img_url.to_string(),
@@ -2242,11 +2673,53 @@ async fn resolve_tiktok_photos(
     }))
 }
 
+async fn resolve_cloud_preview(core: &Arc<AppCore>, normalized: String) -> Result<LinkPreview, String> {
+    let probe = if is_gdrive_url(&normalized) {
+        resolve_gdrive_direct(&core.download_client, &normalized).await?
+    } else if is_mediafire_url(&normalized) {
+        resolve_mediafire_direct(&core.download_client, &normalized).await?
+    } else {
+        resolve_onedrive_direct(&core.download_client, &normalized).await?
+    };
+    let p = probe
+        .as_ref()
+        .ok_or_else(|| "Cloud share link could not be resolved to a direct public file.".to_string())?;
+    if !is_valid_cloud_file_probe(p) {
+        return Err(
+            "Cloud share link returned an HTML/error page or login prompt instead of a public file.".into(),
+        );
+    }
+    let raw_fname = p
+        .content_disposition
+        .as_deref()
+        .and_then(parse_content_disposition_filename)
+        .unwrap_or_else(|| {
+            let f = filename_from_url(&p.final_url);
+            if f == "download" || f == "download.bin" {
+                "cloud-file".into()
+            } else {
+                f
+            }
+        });
+    let fname = ensure_filename_ext(raw_fname, &p.content_type, &p.final_url);
+    let is_image = is_convertible_image(&fname, &p.content_type);
+    Ok(LinkPreview {
+        url: normalized,
+        kind: LinkKind::DirectFile {
+            filename: fname,
+            total_bytes: p.total_bytes,
+            accept_ranges: p.accept_ranges,
+            is_image,
+        },
+        probe,
+    })
+}
+
 pub async fn inspect_download_url(
     core: Arc<AppCore>,
     raw_url: String,
 ) -> Result<LinkPreview, String> {
-    let normalized = normalize_download_url(&raw_url)?;
+    let mut normalized = normalize_download_url(&raw_url)?;
 
     if parse_pixiv_artwork_id(&normalized).is_some() {
         let ck = configured_cookies_path(&core);
@@ -2265,49 +2738,49 @@ pub async fn inspect_download_url(
 
     // Always resolve Google Drive / MediaFire / OneDrive directly as files (never send to yt-dlp).
     if is_gdrive_url(&normalized) || is_mediafire_url(&normalized) || is_onedrive_url(&normalized) {
-        let probe = if is_gdrive_url(&normalized) {
-            resolve_gdrive_direct(&core.download_client, &normalized).await?
-        } else if is_mediafire_url(&normalized) {
-            resolve_mediafire_direct(&core.download_client, &normalized).await?
-        } else {
-            resolve_onedrive_direct(&core.download_client, &normalized).await?
-        };
-        let p = probe
-            .as_ref()
-            .ok_or_else(|| "Cloud share link could not be resolved to a direct public file.".to_string())?;
-        if !is_valid_cloud_file_probe(p) {
-            return Err(
-                "Cloud share link returned an HTML/error page or login prompt instead of a public file.".into(),
-            );
-        }
-        let raw_fname = p
-            .content_disposition
-            .as_deref()
-            .and_then(parse_content_disposition_filename)
-            .unwrap_or_else(|| {
-                let f = filename_from_url(&p.final_url);
-                if f == "download" || f == "download.bin" {
-                    "cloud-file".into()
-                } else {
-                    f
-                }
-            });
-        let fname = ensure_filename_ext(raw_fname, &p.content_type, &p.final_url);
-        let is_image = is_convertible_image(&fname, &p.content_type);
-        return Ok(LinkPreview {
-            url: normalized,
-            kind: LinkKind::DirectFile {
-                filename: fname,
-                total_bytes: p.total_bytes,
-                accept_ranges: p.accept_ranges,
-                is_image,
-            },
-            probe,
-        });
+        return resolve_cloud_preview(&core, normalized).await;
     }
 
     if !is_manifest_url(&normalized) {
         if let Some(p) = probe_url(&core.download_client, &normalized).await {
+            if !p.final_url.is_empty() && p.final_url != normalized {
+                if parse_pixiv_artwork_id(&p.final_url).is_some() {
+                    let ck = configured_cookies_path(&core);
+                    return resolve_pixiv_artwork(
+                        &core.download_client,
+                        &p.final_url,
+                        ck.as_deref(),
+                    )
+                    .await;
+                }
+                if let Some((_, _, true)) = parse_x_status(&p.final_url) {
+                    if let Ok(Some(preview)) =
+                        resolve_x_photos(&core.download_client, &p.final_url).await
+                    {
+                        return Ok(preview);
+                    }
+                }
+                if parse_tiktok_url(&p.final_url) == Some(true) {
+                    if let Ok(Some(preview)) =
+                        resolve_tiktok_photos(&core.download_client, &p.final_url).await
+                    {
+                        return Ok(preview);
+                    }
+                }
+                if is_gdrive_url(&p.final_url)
+                    || is_mediafire_url(&p.final_url)
+                    || is_onedrive_url(&p.final_url)
+                {
+                    let cloud_url = normalize_download_url(&p.final_url)
+                        .unwrap_or_else(|_| p.final_url.clone());
+                    return resolve_cloud_preview(&core, cloud_url).await;
+                }
+                if parse_x_status(&p.final_url).is_some()
+                    || parse_tiktok_url(&p.final_url).is_some()
+                {
+                    normalized = p.final_url.clone();
+                }
+            }
             let final_host = Url::parse(&p.final_url)
                 .ok()
                 .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
@@ -2316,10 +2789,10 @@ pub async fn inspect_download_url(
                 || final_host == "accounts.google.com"
                 || p.final_url.contains("ServiceLogin")
             {
-                return Err(signin_required_message(
-                    &normalized,
-                    configured_cookies_path(&core).is_some(),
-                ));
+                let has_ck = configured_cookies_path(&core)
+                    .as_deref()
+                    .is_some_and(|ck| has_auth_cookie_for_url(ck, &normalized));
+                return Err(signin_required_message(&normalized, has_ck));
             }
             let ct = p.content_type.to_ascii_lowercase();
             let is_attachment = p
@@ -2401,10 +2874,7 @@ pub async fn inspect_download_url(
             .find(|l| l.contains("ERROR:"))
             .or_else(|| stderr.lines().rev().find(|l| !l.trim().is_empty()))
             .unwrap_or("");
-        let lower_err = raw_err.to_ascii_lowercase();
-        if parse_x_status(&normalized).is_some()
-            && (lower_err.contains("is not a video") || lower_err.contains("no video could be found"))
-        {
+        if parse_x_status(&normalized).is_some() {
             if let Ok(Some(preview)) = resolve_x_photos(&core.download_client, &normalized).await {
                 return Ok(preview);
             }
@@ -2414,11 +2884,14 @@ pub async fn inspect_download_url(
                 return Ok(preview);
             }
         }
+        let has_domain_ck = cookies_file
+            .as_deref()
+            .is_some_and(|ck| has_auth_cookie_for_url(ck, &normalized));
         return Err(classify_ytdlp_error_for_url(
             &normalized,
             raw_err,
             has_ffmpeg,
-            cookies_file.is_some(),
+            has_domain_ck,
         ));
     }
 
@@ -2664,35 +3137,45 @@ pub async fn start_download_from_preview(
             ),
         };
 
-    let can_start = active_count(&core) < MAX_CONCURRENT_DOWNLOADS;
     let id = Uuid::new_v4().to_string();
-    let item = DownloadItem {
-        id: id.clone(),
-        title: initial_title,
-        url: preview.url,
-        engine: engine.clone(),
-        format: resolved_format,
-        status: if can_start { "active" } else { "queued" }.into(),
-        downloaded_bytes: 0,
-        total_bytes,
-        progress: 0.0,
-        speed_bps: 0.0,
-        file_path: String::new(),
-        error: None,
-        playlist: resolved_playlist,
-        threads: match threads {
-            8 | 16 | 32 => threads,
-            _ => 0,
-        },
+    let (item, cancel_rx_opt) = {
+        let mut guard = crate::state::lock_unpoison(&core.downloads);
+        if guard
+            .iter()
+            .any(|d| d.url == preview.url && matches!(d.status.as_str(), "active" | "queued"))
+        {
+            return Err("This link is already downloading.".into());
+        }
+        let can_start = guard.iter().filter(|d| d.status == "active").count()
+            < MAX_CONCURRENT_DOWNLOADS;
+        let item = DownloadItem {
+            id: id.clone(),
+            title: initial_title,
+            url: preview.url,
+            engine: engine.clone(),
+            format: resolved_format,
+            status: if can_start { "active" } else { "queued" }.into(),
+            downloaded_bytes: 0,
+            total_bytes,
+            progress: 0.0,
+            speed_bps: 0.0,
+            file_path: String::new(),
+            error: None,
+            playlist: resolved_playlist,
+            threads: match threads {
+                8 | 16 | 32 => threads,
+                _ => 0,
+            },
+            stage: None,
+        };
+        let rx = if can_start {
+            Some(insert_cancel_entry(&core.dl_cancels, id.clone()))
+        } else {
+            None
+        };
+        guard.insert(0, item.clone());
+        (item, rx)
     };
-
-    let cancel_rx_opt = if can_start {
-        Some(insert_cancel_entry(&core.dl_cancels, id.clone()))
-    } else {
-        None
-    };
-
-    crate::state::lock_unpoison(&core.downloads).insert(0, item.clone());
     emit_update(&core.events, &item);
     persist_downloads(&core);
 
@@ -2797,7 +3280,10 @@ pub fn decide_engine_from_probe(
     }
     if let Some(p) = probe {
         if p.status == 401 {
-            return Err(signin_required_message(url, false));
+            let has_ck = active_cookies_path_existing()
+                .as_deref()
+                .is_some_and(|ck| has_auth_cookie_for_url(ck, url));
+            return Err(signin_required_message(url, has_ck));
         }
         let ct = p.content_type.to_ascii_lowercase();
         if ct.contains("mpegurl") || ct.contains("dash+xml") {
@@ -3099,8 +3585,15 @@ fn is_ytdlp_temp_track(name_lower: &str, stem_lower: Option<&str>) -> bool {
     if ext.is_empty() || parts.next().is_none() {
         return false;
     }
-    if let Some(digits) = penult.strip_prefix('f') {
-        return (1..=5).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit());
+    if let Some(rest) = penult.strip_prefix('f') {
+        let ok_len = (1..=24).contains(&rest.len());
+        let ok_chars = rest
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+        let ok_prefix = rest.bytes().next().is_some_and(|b| b.is_ascii_digit())
+            || rest.starts_with("hls")
+            || rest.starts_with("dash");
+        return ok_len && ok_chars && ok_prefix;
     }
     false
 }
@@ -3142,6 +3635,7 @@ fn update_item_and_emit(
     }
 }
 
+#[cfg(test)]
 fn parse_human_size(raw: &str) -> Option<u64> {
     let s = raw.trim().replace('~', "");
     let s = s.trim().trim_end_matches("/s").trim();
@@ -3168,13 +3662,6 @@ fn parse_human_size(raw: &str) -> Option<u64> {
 
 pub fn list_downloads(core: &Arc<AppCore>) -> Vec<DownloadItem> {
     crate::state::lock_unpoison(&core.downloads).clone()
-}
-
-fn active_count(core: &AppCore) -> usize {
-    crate::state::lock_unpoison(&core.downloads)
-        .iter()
-        .filter(|d| d.status == "active")
-        .count()
 }
 
 fn pump_download_queue(core: &Arc<AppCore>) {
@@ -3236,35 +3723,45 @@ pub async fn start_download(
         "Auto"
     };
 
-    let can_start = active_count(&core) < MAX_CONCURRENT_DOWNLOADS;
     let id = Uuid::new_v4().to_string();
-    let item = DownloadItem {
-        id: id.clone(),
-        title: format!("Preparing {}", parsed.host_str().unwrap_or("link")),
-        url: normalized,
-        engine: initial_engine.into(),
-        format,
-        status: if can_start { "active" } else { "queued" }.into(),
-        downloaded_bytes: 0,
-        total_bytes: 0,
-        progress: 0.0,
-        speed_bps: 0.0,
-        file_path: String::new(),
-        error: None,
-        playlist,
-        threads: match threads {
-            8 | 16 | 32 => threads,
-            _ => 0,
-        },
+    let (item, cancel_rx_opt) = {
+        let mut guard = crate::state::lock_unpoison(&core.downloads);
+        if guard
+            .iter()
+            .any(|d| d.url == normalized && matches!(d.status.as_str(), "active" | "queued"))
+        {
+            return Err("This link is already downloading.".into());
+        }
+        let can_start = guard.iter().filter(|d| d.status == "active").count()
+            < MAX_CONCURRENT_DOWNLOADS;
+        let item = DownloadItem {
+            id: id.clone(),
+            title: format!("Preparing {}", parsed.host_str().unwrap_or("link")),
+            url: normalized,
+            engine: initial_engine.into(),
+            format,
+            status: if can_start { "active" } else { "queued" }.into(),
+            downloaded_bytes: 0,
+            total_bytes: 0,
+            progress: 0.0,
+            speed_bps: 0.0,
+            file_path: String::new(),
+            error: None,
+            playlist,
+            threads: match threads {
+                8 | 16 | 32 => threads,
+                _ => 0,
+            },
+            stage: None,
+        };
+        let rx = if can_start {
+            Some(insert_cancel_entry(&core.dl_cancels, id.clone()))
+        } else {
+            None
+        };
+        guard.insert(0, item.clone());
+        (item, rx)
     };
-
-    let cancel_rx_opt = if can_start {
-        Some(insert_cancel_entry(&core.dl_cancels, id.clone()))
-    } else {
-        None
-    };
-
-    crate::state::lock_unpoison(&core.downloads).insert(0, item.clone());
     emit_update(&core.events, &item);
     persist_downloads(&core);
 
@@ -3387,9 +3884,10 @@ pub async fn start_single_gallery_image_download(
 }
 
 pub async fn resume_download(core: Arc<AppCore>, id: String) -> Result<(), String> {
-    let can_start = active_count(&core) < MAX_CONCURRENT_DOWNLOADS;
-    let (item, is_resume) = {
+    let (item, is_resume, cancel_rx_opt) = {
         let mut guard = crate::state::lock_unpoison(&core.downloads);
+        let can_start = guard.iter().filter(|d| d.status == "active").count()
+            < MAX_CONCURRENT_DOWNLOADS;
         let Some(found) = guard.iter_mut().find(|d| d.id == id) else {
             return Err("Download item not found".into());
         };
@@ -3411,17 +3909,20 @@ pub async fn resume_download(core: Arc<AppCore>, id: String) -> Result<(), Strin
         found.status = if can_start { "active" } else { "queued" }.into();
         found.error = None;
         found.speed_bps = 0.0;
-        (found.clone(), resume_mode)
+        found.stage = None;
+        let rx = if can_start {
+            Some(insert_cancel_entry(&core.dl_cancels, id.clone()))
+        } else {
+            None
+        };
+        (found.clone(), resume_mode, rx)
     };
 
     emit_update(&core.events, &item);
-    if can_start {
-        let (run_gen, cancel_rx) = insert_cancel_entry(&core.dl_cancels, id);
-        persist_downloads(&core);
+    persist_downloads(&core);
+    if let Some((run_gen, cancel_rx)) = cancel_rx_opt {
         let core_clone = Arc::clone(&core);
         tokio::spawn(run_download_dispatch(core_clone, item, is_resume, run_gen, cancel_rx));
-    } else {
-        persist_downloads(&core);
     }
     Ok(())
 }
@@ -3438,7 +3939,10 @@ pub fn remove_download(core: &Arc<AppCore>, id: &str) -> Result<(), String> {
         pos.map(|idx| guard.remove(idx))
     };
     let cleanup_info = removed_item.map(|item| {
-        let is_ytdlp = item.engine.starts_with("yt-dlp");
+        let is_ytdlp = item.engine.starts_with("yt-dlp")
+            || item.playlist
+            || item.format.starts_with("Video")
+            || item.format.starts_with("Audio");
         let is_done = item.status == "done";
         (is_ytdlp, item.playlist, is_done, item.file_path)
     });
@@ -3571,18 +4075,17 @@ pub async fn launch_signin_window(
     target_url: String,
     dark: bool,
     owner_hwnd: u64,
+    mut cancel_rx: watch::Receiver<bool>,
 ) -> Result<SignInOutcome, String> {
     let exe = std::env::current_exe()
         .map_err(|e| format!("Failed to locate Hustfy executable: {}", e))?;
     let profile_dir = webview_profile_dir(&core);
     let out_cookies = session_cookies_path(&core);
+    let clear_domains_path = pending_clear_domains_path(&core);
     fs::create_dir_all(&profile_dir)
         .map_err(|e| format!("Failed to prepare sign-in profile: {}", e))?;
     let start_url = signin_url_for_link(&target_url);
     let site_name = site_display_name(&target_url);
-    let mtime_before = fs::metadata(&out_cookies)
-        .ok()
-        .and_then(|m| m.modified().ok());
 
     let mut cmd = Command::new(&exe);
     cmd.arg("--sign-in")
@@ -3592,64 +4095,117 @@ pub async fn launch_signin_window(
         .arg(if dark { "dark" } else { "light" })
         .arg(owner_hwnd.to_string())
         .arg(&site_name)
+        .arg(&clear_domains_path)
         .kill_on_drop(true)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped());
 
     let local_job = crate::state::ScopedJob::new();
-    let child = cmd
+    let mut child = cmd
         .spawn()
         .map_err(|e| format!("Failed to open sign-in popup: {}", e))?;
     crate::state::attach_tokio_child_jobs(&child, local_job.as_ref());
 
-    let output = child
-        .wait_with_output()
-        .await
+    let stderr_task = child.stderr.take().map(|mut se| {
+        tokio::spawn(async move {
+            use tokio::io::AsyncReadExt;
+            let mut buf = Vec::new();
+            let _ = se.read_to_end(&mut buf).await;
+            buf
+        })
+    });
+    let wait_res = tokio::select! {
+        res = child.wait() => Some(res),
+        _ = cancel_rx.changed() => {
+            if *cancel_rx.borrow() {
+                let _ = child.kill().await;
+                if let Some(t) = stderr_task {
+                    t.abort();
+                }
+                drop(local_job);
+                return Ok(SignInOutcome::Closed);
+            }
+            Some(child.wait().await)
+        }
+    };
+    let status = wait_res
+        .unwrap()
         .map_err(|e| format!("Sign-in popup failed: {}", e))?;
+    let stderr_buf = match stderr_task {
+        Some(t) => tokio::time::timeout(Duration::from_secs(2), t)
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_default(),
+        None => Vec::new(),
+    };
     drop(local_job);
 
-    if output.status.code() == Some(2) {
-        sign_out_session(&core);
-        return Ok(SignInOutcome::SignedOut);
-    }
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let msg = stderr
-            .lines()
-            .find(|l| !l.trim().is_empty())
-            .unwrap_or("Sign-in popup could not start (make sure Microsoft Edge WebView2 Runtime is installed).");
-        return Err(msg.trim().to_string());
+    match status.code() {
+        Some(2) => {
+            sign_out_session(&core);
+            return Ok(SignInOutcome::SignedOut);
+        }
+        Some(3) => {
+            return Ok(SignInOutcome::Closed);
+        }
+        Some(0) => {}
+        _ => {
+            let stderr = String::from_utf8_lossy(&stderr_buf);
+            let msg = stderr
+                .lines()
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or("Sign-in popup could not start (make sure Microsoft Edge WebView2 Runtime is installed).");
+            return Err(msg.trim().to_string());
+        }
     }
 
     if out_cookies.is_file() {
-        let path_for_val = out_cookies.clone();
-        let val_res = tokio::task::spawn_blocking(move || validate_cookies_file(&path_for_val))
-            .await
-            .map_err(|e| e.to_string())?;
-        if let Ok(count) = val_res {
-            let out_str = out_cookies.to_string_lossy().to_string();
-            let mut cfg = crate::state::lock_unpoison(&core.config);
+        let core_c = Arc::clone(&core);
+        let out_c = out_cookies.clone();
+        let val_res = tokio::task::spawn_blocking(move || -> Result<Option<(String, usize)>, String> {
+            let _op = crate::state::lock_unpoison(&COOKIE_OP_LOCK);
+            let Ok(count) = validate_cookies_file(&out_c) else {
+                return Ok(None);
+            };
+            let out_str = out_c.to_string_lossy().to_string();
+            let mut cfg = crate::state::lock_unpoison(&core_c.config);
             cfg.cookies_file = Some(out_str.clone());
-            core.save_config(&cfg)?;
+            core_c.save_config(&cfg)?;
             drop(cfg);
-            set_active_cookies_path(Some(out_cookies));
-            return Ok(SignInOutcome::Saved {
-                path: out_str,
-                count,
-            });
-        } else if mtime_before.is_none() {
-            return Ok(SignInOutcome::Closed);
+            set_active_cookies_path(Some(out_c));
+            Ok(Some((out_str, count)))
+        })
+        .await
+        .map_err(|e| e.to_string())??;
+        if let Some((path, count)) = val_res {
+            return Ok(SignInOutcome::Saved { path, count });
         }
     }
     Ok(SignInOutcome::Closed)
 }
 
 pub fn sign_out_session(core: &AppCore) {
+    let _op = crate::state::lock_unpoison(&COOKIE_OP_LOCK);
     clear_cookies_file(core);
     let _ = fs::remove_file(session_cookies_path(core));
-    let _ = fs::remove_dir_all(webview_profile_dir(core));
+    let profile = webview_profile_dir(core);
+    let mut removed = !profile.exists();
+    for attempt in 0..6 {
+        if attempt > 0 {
+            std::thread::sleep(Duration::from_millis(120));
+        }
+        if !profile.exists() || fs::remove_dir_all(&profile).is_ok() {
+            removed = true;
+            break;
+        }
+    }
+    if !removed {
+        append_pending_clear_domains(core, &["*".to_string()]);
+    } else {
+        let _ = fs::remove_file(pending_clear_domains_path(core));
+    }
 }
 
 pub fn clear_cookies_file(core: &AppCore) {
@@ -3712,18 +4268,6 @@ pub fn open_path_in_explorer(path: &str) -> Result<(), String> {
 fn decode_lossy_line(buf: &[u8]) -> String {
     let s = String::from_utf8_lossy(buf);
     s.trim_end_matches(&['\r', '\n'][..]).to_string()
-}
-
-fn parse_ytdlp_progress_fields(rest: &str) -> Option<(Option<f64>, f64, u64, u64)> {
-    let parts: Vec<&str> = rest.split('|').collect();
-    if parts.len() < 4 {
-        return None;
-    }
-    let pct = parts[0].trim().trim_end_matches('%').parse::<f64>().ok();
-    let speed = parse_human_size(parts[1]).unwrap_or(0) as f64;
-    let total = parse_human_size(parts[2]).unwrap_or(0);
-    let dl = parse_human_size(parts.get(3).copied().unwrap_or("")).unwrap_or(0);
-    Some((pct, speed, total, dl))
 }
 
 fn probe_from_response(resp: &reqwest::Response) -> ProbeResult {
@@ -3939,16 +4483,14 @@ async fn run_download_dispatch(
         || item.format.starts_with("Image ·")
     {
         "Rust HTTP"
+    } else if item.playlist || item.format.starts_with("Video") || item.format.starts_with("Audio") {
+        "yt-dlp"
     } else if is_resume && item.engine != "Auto" {
         if item.engine.starts_with("yt-dlp") {
             "yt-dlp"
         } else {
             "Rust HTTP"
         }
-    } else if item.format == "Direct HTTP" {
-        "Rust HTTP"
-    } else if item.playlist || item.format.starts_with("Video") || item.format.starts_with("Audio") {
-        "yt-dlp"
     } else {
         if *cancel_rx.borrow() || !is_download_present(&core.downloads, &item.id) {
             if remove_cancel_if_gen(&core.dl_cancels, &item.id, run_gen)
@@ -4110,8 +4652,8 @@ async fn run_ytdlp_download(
     if !has_ffmpeg
         && match parsed_fmt {
             ParsedMediaFormat::Audio { ext, .. } => matches!(ext, "mp3" | "wav" | "flac"),
-            ParsedMediaFormat::Video { height, out_ext } => {
-                height.is_some() || matches!(out_ext, "mkv" | "mov" | "webm" | "gif")
+            ParsedMediaFormat::Video { out_ext, .. } => {
+                matches!(out_ext, "mkv" | "mov" | "webm" | "gif")
             }
         }
     {
@@ -4265,7 +4807,7 @@ async fn run_ytdlp_download(
                             "-S",
                             &sort_spec,
                             "-f",
-                            "bv*+ba/b",
+                            "bv*[ext=webm]+ba[ext=webm]/bv*[vcodec~='^(vp0?8|vp0?9|av01)']+ba[acodec~='^(opus|vorbis)']/bv*+ba/b",
                             "--merge-output-format",
                             "webm",
                         ]);
@@ -4287,9 +4829,15 @@ async fn run_ytdlp_download(
     } else if matches!(parsed_fmt, ParsedMediaFormat::Audio { ext: "m4a", .. }) {
         cmd.args(["-f", "ba[ext=m4a]/ba/b"]);
     } else {
+        let sort_spec = match parsed_fmt {
+            ParsedMediaFormat::Video { height: Some(h), .. } => {
+                format!("res:{},vcodec:h264,ext:mp4,tbr", h)
+            }
+            _ => "vcodec:h264,ext:mp4,tbr".to_string(),
+        };
         cmd.args([
             "-S",
-            "vcodec:h264,ext:mp4,tbr",
+            &sort_spec,
             "-f",
             "b[ext=mp4]/b/bv*[ext=mp4]/bv*",
         ]);
@@ -4354,6 +4902,7 @@ async fn run_ytdlp_download(
     let mut playlist_done_bytes: u64 = 0;
     let mut playlist_count: usize = 0;
     let mut playlist_expected: usize = 0;
+    let mut playlist_stage_prefix: Option<String> = None;
     let mut cancelled = false;
     let mut last_persist = Instant::now();
 
@@ -4385,9 +4934,10 @@ async fn run_ytdlp_download(
                                         playlist_expected = tot;
                                     }
                                     if idx_s != "NA" && !idx_s.is_empty() && total_s != "NA" && !total_s.is_empty() {
-                                        let label = format!("{} · [{}/{}]", base_engine_label, idx_s, total_s);
+                                        let prefix = format!("[{}/{}]", idx_s, total_s);
+                                        playlist_stage_prefix = Some(prefix.clone());
                                         update_item_and_emit(app, downloads, &item.id, |d| {
-                                            d.engine = label;
+                                            d.stage = Some(prefix);
                                         });
                                     }
                                 }
@@ -4397,17 +4947,22 @@ async fn run_ytdlp_download(
                                 let pp_name = parts.get(1).copied().unwrap_or("").trim();
                                 if st_s == "started" || st_s == "processing" {
                                     let phase = if pp_name.to_ascii_lowercase().contains("audio") {
-                                        "Extracting audio"
+                                        "Extracting audio..."
                                     } else {
-                                        "Merging"
+                                        "Merging..."
+                                    };
+                                    let stage_lbl = match &playlist_stage_prefix {
+                                        Some(p) => format!("{} {}", p, phase),
+                                        None => phase.to_string(),
                                     };
                                     update_item_and_emit(app, downloads, &item.id, |d| {
                                         d.speed_bps = 0.0;
-                                        d.engine = format!("{} · {}", base_engine_label, phase);
+                                        d.stage = Some(stage_lbl);
                                     });
                                 } else if st_s == "finished" {
+                                    let next_stage = playlist_stage_prefix.clone();
                                     update_item_and_emit(app, downloads, &item.id, |d| {
-                                        d.engine = base_engine_label.clone();
+                                        d.stage = next_stage;
                                     });
                                 }
                             } else if let Some(title) = line.strip_prefix("HUSTFY_TITLE|") {
@@ -4430,6 +4985,7 @@ async fn run_ytdlp_download(
                                                 chunks: None,
                                                 etag: None,
                                                 last_modified: None,
+                                                gallery_done: Vec::new(),
                                             },
                                         );
                                     }
@@ -4499,24 +5055,28 @@ async fn run_ytdlp_download(
                                             t.parse::<f64>().ok().filter(|v| v.is_finite() && *v >= 0.0)
                                         }
                                     };
-                                    let parsed_numeric = parse_num(fields[0]).is_some()
-                                        || parse_num(fields[1]).is_some()
-                                        || parse_num(fields[2]).is_some();
-                                    let (pct, speed, total, dl) = if parsed_numeric {
-                                        let dl = parse_num(fields[0]).unwrap_or(0.0) as u64;
-                                        let total = parse_num(fields[1]).unwrap_or(0.0) as u64;
-                                        let speed = parse_num(fields[2]).unwrap_or(0.0);
-                                        let pct = (total > 0).then(|| (dl as f64 / total as f64 * 100.0).clamp(0.0, 100.0));
-                                        (pct, speed, total, dl)
-                                    } else if let Some(tup) = parse_ytdlp_progress_fields(rest) {
-                                        tup
+                                    let dl = parse_num(fields[0]).unwrap_or(0.0) as u64;
+                                    let total = parse_num(fields[1]).unwrap_or(0.0) as u64;
+                                    let speed = parse_num(fields[2]).unwrap_or(0.0);
+                                    let item_frac = (total > 0)
+                                        .then(|| (dl as f64 / total as f64).clamp(0.0, 1.0));
+                                    let pct = if item.playlist && playlist_expected > 0 {
+                                        let f = item_frac.unwrap_or(0.0);
+                                        Some(
+                                            ((playlist_count as f64 + f)
+                                                / playlist_expected as f64
+                                                * 100.0)
+                                                .clamp(0.0, 100.0),
+                                        )
                                     } else {
-                                        (None, 0.0, 0, 0)
+                                        item_frac.map(|f| (f * 100.0).clamp(0.0, 100.0))
                                     };
                                     if dl > 0 || total > 0 || pct.is_some() {
                                         update_item_and_emit(app, downloads, &item.id, |d| {
                                             if let Some(p) = pct {
-                                                d.progress = p.clamp(0.0, 100.0);
+                                                d.progress = p;
+                                            } else if d.progress >= 99.9 && total == 0 {
+                                                d.progress = 0.0;
                                             }
                                             d.speed_bps = speed;
                                             if total > 0 {
@@ -4553,6 +5113,7 @@ async fn run_ytdlp_download(
         update_item_and_emit(app, downloads, &item.id, |d| {
             d.status = "paused".into();
             d.speed_bps = 0.0;
+            d.stage = None;
         });
         persist_downloads(core);
         return;
@@ -4602,7 +5163,7 @@ async fn run_ytdlp_download(
                             unique_path_reserved(&parent, &format!("{}.{}", stem, target_ext));
                         let stage_label = format!("Converting to {}...", target_ext.to_uppercase());
                         update_item_and_emit(app, downloads, &item.id, |d| {
-                            d.engine = stage_label;
+                            d.stage = Some(stage_label);
                             d.speed_bps = 0.0;
                         });
                         let ff_c = ff.clone();
@@ -4651,6 +5212,9 @@ async fn run_ytdlp_download(
                             }
                             Err(e) if e == "Cancelled" => {
                                 let _ = fs::remove_file(&dst_file);
+                                if !is_download_present(downloads, &item.id) {
+                                    let _ = fs::remove_file(&src_file);
+                                }
                                 break;
                             }
                             Err(e) => {
@@ -4668,6 +5232,8 @@ async fn run_ytdlp_download(
                             update_item_and_emit(app, downloads, &item.id, |d| {
                                 d.status = "paused".into();
                                 d.speed_bps = 0.0;
+                                d.stage = None;
+                                d.engine = base_engine_label.clone();
                             });
                             persist_downloads(core);
                         }
@@ -4680,6 +5246,8 @@ async fn run_ytdlp_download(
                             update_item_and_emit(app, downloads, &item.id, |d| {
                                 d.status = "error".into();
                                 d.speed_bps = 0.0;
+                                d.stage = None;
+                                d.engine = base_engine_label.clone();
                                 d.error = Some(err);
                             });
                             persist_downloads(core);
@@ -4716,6 +5284,7 @@ async fn run_ytdlp_download(
                 d.status = "done".into();
                 d.progress = 100.0;
                 d.speed_bps = 0.0;
+                d.stage = None;
                 d.engine = base_engine_label.clone();
                 if let Some(fp) = final_path_opt {
                     if !item.playlist {
@@ -4749,15 +5318,20 @@ async fn run_ytdlp_download(
             } else {
                 crate::state::lock_unpoison(&last_err).clone()
             };
+            let has_domain_ck = cookies_file
+                .as_deref()
+                .is_some_and(|ck| has_auth_cookie_for_url(ck, &item.url));
             let friendly = classify_ytdlp_error_for_url(
                 &item.url,
                 &raw_err,
                 has_ffmpeg,
-                cookies_file.is_some(),
+                has_domain_ck,
             );
             update_item_and_emit(app, downloads, &item.id, |d| {
                 d.status = "error".into();
                 d.speed_bps = 0.0;
+                d.stage = None;
+                d.engine = base_engine_label.clone();
                 d.error = Some(friendly);
             });
             persist_downloads(core);
@@ -4772,6 +5346,7 @@ impl Drop for TempDirGuard {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn encode_ugoira_zip_to_file(
     ffmpeg_bin: &Path,
     zip_path: &Path,
@@ -4780,6 +5355,7 @@ fn encode_ugoira_zip_to_file(
     out_ext: &str,
     high_quality: bool,
     cancel: &Arc<AtomicBool>,
+    on_progress: &mut dyn FnMut(f64),
 ) -> Result<(), String> {
     if frames.is_empty() {
         return Err("Pixiv Ugoira has no frames".into());
@@ -4895,23 +5471,101 @@ fn encode_ugoira_zip_to_file(
             ]);
         }
     }
-    cmd.arg(dst);
-    let out = crate::state::run_command_with_timeout_cancel(
-        &mut cmd,
-        Duration::from_secs(180),
-        "FFmpeg Ugoira",
-        Some(cancel),
-    )?;
-    if !out.status.success() {
+    let total_ms: u64 = frames.iter().map(|f| f.delay_ms.max(10) as u64).sum();
+    let total_us = (total_ms.max(1) as f64) * 1000.0;
+    cmd.args(["-nostats", "-progress", "pipe:1"]).arg(dst);
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+
+    let local_job = crate::state::ScopedJob::new();
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to start FFmpeg Ugoira: {}", e))?;
+    crate::state::attach_child_jobs(&child, local_job.as_ref());
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+
+    let stderr_handle = stderr.map(|err_pipe| {
+        std::thread::spawn(move || {
+            use std::io::Read;
+            let mut r = err_pipe;
+            let mut buf = Vec::new();
+            let _ = r.read_to_end(&mut buf);
+            if buf.len() > 65_536 {
+                buf.drain(..buf.len() - 65_536);
+            }
+            buf
+        })
+    });
+
+    let (line_tx, line_rx) = std::sync::mpsc::channel::<String>();
+    let stdout_handle = stdout.map(|out_pipe| {
+        std::thread::spawn(move || {
+            use std::io::BufRead;
+            let reader = std::io::BufReader::new(out_pipe);
+            for line in reader.lines().map_while(Result::ok) {
+                if line_tx.send(line).is_err() {
+                    break;
+                }
+            }
+        })
+    });
+
+    let start = Instant::now();
+    let timeout = Duration::from_secs(180);
+    let mut last_bucket = -1i32;
+    let mut killed_reason: Option<&'static str> = None;
+    loop {
+        if cancel.load(Ordering::Acquire) {
+            let _ = child.kill();
+            killed_reason = Some("Cancelled");
+            break;
+        }
+        if start.elapsed() > timeout {
+            let _ = child.kill();
+            killed_reason = Some("FFmpeg Ugoira timed out");
+            break;
+        }
+        match line_rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(line) => {
+                if let Some(us) = crate::converter::parse_ffmpeg_out_time_us(&line) {
+                    let frac = (us as f64 / total_us).clamp(0.0, 1.0);
+                    let bucket = (frac * 100.0) as i32;
+                    if bucket != last_bucket {
+                        last_bucket = bucket;
+                        on_progress(frac);
+                    }
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    let status = child
+        .wait()
+        .map_err(|e| format!("Failed waiting for FFmpeg Ugoira: {}", e))?;
+    if let Some(h) = stdout_handle {
+        let _ = h.join();
+    }
+    let stderr_bytes = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    if let Some(reason) = killed_reason {
         let _ = fs::remove_file(dst);
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        let msg = stderr
+        return Err(reason.into());
+    }
+    if !status.success() {
+        let _ = fs::remove_file(dst);
+        let stderr_txt = String::from_utf8_lossy(&stderr_bytes);
+        let msg = stderr_txt
             .lines()
             .rev()
             .find(|l| !l.trim().is_empty())
             .unwrap_or("Ugoira encoding failed");
         return Err(format!("FFmpeg Ugoira: {}", msg.trim()));
     }
+    on_progress(1.0);
     Ok(())
 }
 
@@ -5002,20 +5656,37 @@ async fn run_gallery_download(
 
     let img_conv = parse_image_format(&item.format);
     let total_imgs = images.len();
-    let mut first_saved: Option<PathBuf> = None;
-    let mut total_downloaded: u64 = 0;
+    let mut done_set: std::collections::HashSet<usize> =
+        crate::state::lock_unpoison(&core.dl_runtime)
+            .get(&item.id)
+            .map(|rt| rt.gallery_done.iter().copied().collect())
+            .unwrap_or_default();
+    let mut first_saved: Option<PathBuf> = (!item.file_path.is_empty())
+        .then(|| PathBuf::from(&item.file_path))
+        .filter(|p| p.is_file());
+    let mut total_downloaded: u64 = if done_set.is_empty() {
+        0
+    } else {
+        item.downloaded_bytes
+    };
+    let mut last_bytes = total_downloaded;
+    let mut last_emit = Instant::now();
     let mut ema_speed = 0.0f64;
     let mut cancelled = false;
     let mut last_err: Option<String> = None;
 
     for (idx, img) in images.into_iter().enumerate() {
+        if done_set.contains(&idx) {
+            continue;
+        }
         if *cancel_rx.borrow() || !is_download_present(downloads, &item.id) {
             cancelled = true;
             break;
         }
-        let engine_label = format!("Image Gallery · [{}/{}]", idx + 1, total_imgs);
+        let stage_label = format!("[{}/{}]", idx + 1, total_imgs);
         update_item_and_emit(app, downloads, &item.id, |d| {
-            d.engine = engine_label;
+            d.engine = "Image Gallery".into();
+            d.stage = Some(stage_label);
         });
 
         let req = apply_extra_headers(
@@ -5052,7 +5723,14 @@ async fn run_gallery_download(
             .get(CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
             .unwrap_or("");
-        let resolved_name = ensure_filename_ext(img.filename, resp_ct, &img.url);
+        let mut resolved_name = ensure_filename_ext(img.filename, resp_ct, &img.url);
+        if Path::new(&resolved_name)
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_none_or(|e| e.is_empty())
+        {
+            resolved_name = format!("{}.jpg", resolved_name.trim_end_matches('.'));
+        }
         let final_target_name = if let Some((target_ext, _)) = img_conv {
             let stem = Path::new(&resolved_name)
                 .file_stem()
@@ -5080,8 +5758,6 @@ async fn run_gallery_download(
         let mut writer = BufWriter::with_capacity(FILE_BUFFER_BYTES, file);
         let mut stream = resp.bytes_stream();
         let mut img_done = 0u64;
-        let mut last_bytes = total_downloaded;
-        let mut last_emit = Instant::now();
         let mut stream_err = None;
 
         loop {
@@ -5113,7 +5789,7 @@ async fn run_gallery_download(
                                 } else {
                                     0.0
                                 };
-                                let pct = ((idx as f64 + img_frac) / total_imgs as f64 * 100.0).clamp(0.0, 100.0);
+                                let pct = ((done_set.len() as f64 + img_frac) / total_imgs as f64 * 100.0).clamp(0.0, 100.0);
                                 update_item_and_emit(app, downloads, &item.id, |d| {
                                     d.downloaded_bytes = total_downloaded;
                                     d.progress = pct;
@@ -5134,7 +5810,13 @@ async fn run_gallery_download(
                 }
             }
         }
-        let _ = writer.flush();
+        if !cancelled && stream_err.is_none() {
+            if let Err(e) = writer.flush() {
+                stream_err = Some(e.to_string());
+            }
+        } else {
+            let _ = writer.flush();
+        }
         drop(writer);
 
         if cancelled {
@@ -5176,10 +5858,33 @@ async fn run_gallery_download(
         if first_saved.is_none() {
             first_saved = Some(final_path);
         }
-        let done_pct = ((idx + 1) as f64 / total_imgs as f64 * 100.0).clamp(0.0, 100.0);
+        done_set.insert(idx);
+        let mut done_vec: Vec<usize> = done_set.iter().copied().collect();
+        done_vec.sort_unstable();
+        if is_download_present(downloads, &item.id) {
+            crate::state::lock_unpoison(&core.dl_runtime).insert(
+                item.id.clone(),
+                DownloadRuntime {
+                    part_path: PathBuf::new(),
+                    chunks: None,
+                    etag: None,
+                    last_modified: None,
+                    gallery_done: done_vec,
+                },
+            );
+        }
+        let dt = last_emit.elapsed().as_secs_f64();
+        if dt >= 0.05 && total_downloaded > last_bytes {
+            let inst = (total_downloaded - last_bytes) as f64 / dt;
+            ema_speed = smooth_ema_speed(ema_speed, inst);
+            last_bytes = total_downloaded;
+            last_emit = Instant::now();
+        }
+        let done_pct = (done_set.len() as f64 / total_imgs as f64 * 100.0).clamp(0.0, 100.0);
         update_item_and_emit(app, downloads, &item.id, |d| {
             d.downloaded_bytes = total_downloaded;
             d.progress = done_pct;
+            d.speed_bps = ema_speed;
             if let Some(ref fp) = first_saved {
                 d.file_path = fp.to_string_lossy().to_string();
             }
@@ -5193,15 +5898,19 @@ async fn run_gallery_download(
         update_item_and_emit(app, downloads, &item.id, |d| {
             d.status = "paused".into();
             d.speed_bps = 0.0;
+            d.stage = None;
         });
+        persist_downloads(core);
         return;
     }
     if let Some(err) = last_err {
         update_item_and_emit(app, downloads, &item.id, |d| {
             d.status = "error".into();
             d.speed_bps = 0.0;
+            d.stage = None;
             d.error = Some(err);
         });
+        persist_downloads(core);
         return;
     }
     crate::state::lock_unpoison(&core.dl_runtime).remove(&item.id);
@@ -5211,6 +5920,7 @@ async fn run_gallery_download(
         d.total_bytes = total_downloaded;
         d.progress = 100.0;
         d.speed_bps = 0.0;
+        d.stage = None;
         d.engine = "Image Gallery".into();
         if let Some(fp) = first_saved {
             d.file_path = fp.to_string_lossy().to_string();
@@ -5414,7 +6124,13 @@ async fn run_ugoira_download(
             }
         }
     }
-    let _ = writer.flush();
+    if !cancelled && dl_err.is_none() {
+        if let Err(e) = writer.flush() {
+            dl_err = Some(e.to_string());
+        }
+    } else {
+        let _ = writer.flush();
+    }
     drop(writer);
 
     if cancelled {
@@ -5423,6 +6139,7 @@ async fn run_ugoira_download(
             update_item_and_emit(app, downloads, &item.id, |d| {
                 d.status = "paused".into();
                 d.speed_bps = 0.0;
+                d.stage = None;
             });
         }
         return;
@@ -5433,16 +6150,28 @@ async fn run_ugoira_download(
             update_item_and_emit(app, downloads, &item.id, |d| {
                 d.status = "error".into();
                 d.speed_bps = 0.0;
+                d.stage = None;
                 d.error = Some(err);
             });
         }
         return;
     }
 
+    let final_dl_total = dl_bytes.max(zip_total);
+    let post_dl_pct = if ffmpeg_opt.is_some() { 55.0 } else { 100.0 };
+    update_item_and_emit(app, downloads, &item.id, |d| {
+        d.downloaded_bytes = dl_bytes;
+        d.total_bytes = final_dl_total;
+        d.progress = post_dl_pct;
+        d.speed_bps = 0.0;
+    });
+
     if let Some(ff) = ffmpeg_opt {
+        let stage_label = format!("Encoding {}...", out_ext.to_uppercase());
         update_item_and_emit(app, downloads, &item.id, |d| {
-            d.engine = format!("Encoding {}...", out_ext.to_uppercase());
-            d.progress = 60.0;
+            d.engine = "Pixiv Ugoira".into();
+            d.stage = Some(stage_label);
+            d.progress = 55.0;
             d.speed_bps = 0.0;
         });
         let cancel_flag = Arc::new(AtomicBool::new(false));
@@ -5459,8 +6188,26 @@ async fn run_ugoira_download(
         let tmp_zip_c = tmp_zip.clone();
         let dst_c = dst_path.clone();
         let cf = Arc::clone(&cancel_flag);
+        let app_c = app.clone();
+        let dl_c = Arc::clone(downloads);
+        let id_c = item.id.clone();
         let enc_res = tokio::task::spawn_blocking(move || {
-            encode_ugoira_zip_to_file(&ff, &tmp_zip_c, &frames, &dst_c, out_ext, high_q, &cf)
+            encode_ugoira_zip_to_file(
+                &ff,
+                &tmp_zip_c,
+                &frames,
+                &dst_c,
+                out_ext,
+                high_q,
+                &cf,
+                &mut |frac| {
+                    let pct = (55.0 + frac * 44.0).clamp(55.0, 99.0);
+                    update_item_and_emit(&app_c, &dl_c, &id_c, |d| {
+                        d.progress = pct;
+                        d.speed_bps = 0.0;
+                    });
+                },
+            )
         })
         .await
         .unwrap_or_else(|e| Err(e.to_string()));
@@ -5477,6 +6224,7 @@ async fn run_ugoira_download(
                 update_item_and_emit(app, downloads, &item.id, |d| {
                     d.status = "paused".into();
                     d.speed_bps = 0.0;
+                    d.stage = None;
                 });
                 return;
             }
@@ -5560,7 +6308,14 @@ async fn finalize_http_download(
         };
         let stage = format!("Converting to {}...", target_ext.to_uppercase());
         update_item_and_emit(app, downloads, &item.id, |d| {
-            d.engine = stage;
+            d.downloaded_bytes = downloaded;
+            d.total_bytes = d.total_bytes.max(downloaded);
+            d.progress = if d.total_bytes > 0 {
+                (downloaded as f64 / d.total_bytes as f64 * 100.0).clamp(0.0, 100.0)
+            } else {
+                100.0
+            };
+            d.stage = Some(stage);
             d.speed_bps = 0.0;
         });
         let pp = part_path.to_path_buf();
@@ -5589,6 +6344,7 @@ async fn finalize_http_download(
                     d.total_bytes = out_size;
                     d.progress = 100.0;
                     d.speed_bps = 0.0;
+                    d.stage = None;
                 });
                 return;
             }
@@ -5597,6 +6353,7 @@ async fn finalize_http_download(
                 update_item_and_emit(app, downloads, &item.id, |d| {
                     d.status = "error".into();
                     d.speed_bps = 0.0;
+                    d.stage = None;
                     d.error = Some(format!("Image conversion failed: {}", e));
                 });
                 return;
@@ -5609,6 +6366,7 @@ async fn finalize_http_download(
         update_item_and_emit(app, downloads, &item.id, |d| {
             d.status = "error".into();
             d.speed_bps = 0.0;
+            d.stage = None;
             d.error = Some(format!("Failed to finalize file: {}", e));
         });
         return;
@@ -5620,6 +6378,7 @@ async fn finalize_http_download(
         d.total_bytes = downloaded;
         d.progress = 100.0;
         d.speed_bps = 0.0;
+        d.stage = None;
     });
 }
 
@@ -5898,7 +6657,7 @@ async fn run_http_download(
         None
     };
 
-    let (final_path, _dl_reservation, part_path, total_bytes, accept_ranges, mut resume_chunks, mut saved_etag, mut saved_lm) =
+    let (final_path, _dl_reservation, part_path, total_bytes, accept_ranges, mut resume_chunks, mut saved_etag, mut saved_lm, restarted_clean) =
         if let Some(rt) = existing_rt {
             let fp = PathBuf::from(&item.file_path);
             let total = item.total_bytes;
@@ -5908,21 +6667,29 @@ async fn run_http_download(
                 && fs::metadata(&rt.part_path)
                     .map(|m| m.len() >= total)
                     .unwrap_or(false);
-            let (chunks_opt, effective_resume_chunks) = if rt.chunks.is_some() && !chunks_valid {
-                // .part vanished or shrunk — discard stale chunk offsets to avoid zero-filled output.
-                (None, false)
+            let restarted_clean = rt.chunks.is_some() && !chunks_valid;
+            let chunks_opt = if restarted_clean {
+                // .part vanished or shrunk — discard stale chunk offsets and restart clean.
+                let _ = fs::remove_file(&rt.part_path);
+                None
             } else {
-                (rt.chunks, rt.part_path.is_file())
+                rt.chunks
+            };
+            let resv = {
+                let key = dl_path_key(&fp);
+                crate::state::lock_unpoison(&RESERVED_DL_PATHS).insert(key.clone());
+                DlPathReservation(key)
             };
             (
                 fp,
-                None,
+                Some(resv),
                 rt.part_path,
                 total,
-                chunks_opt.is_some() || !effective_resume_chunks,
+                chunks_opt.is_some(),
                 chunks_opt,
                 rt.etag,
                 rt.last_modified,
+                restarted_clean,
             )
         } else {
             let mut total = initial_probe.as_ref().map(|p| p.total_bytes).unwrap_or(0);
@@ -6133,10 +6900,10 @@ async fn run_http_download(
             fname = ensure_filename_ext(fname, &ct, &active_url);
             let (fp, resv) = unique_path_reserved(&dl_dir, &fname);
             let pp = PathBuf::from(format!("{}.part", fp.display()));
-            (fp, Some(resv), pp, total, ranges, None, etag, lm)
+            (fp, Some(resv), pp, total, ranges, None, etag, lm, false)
         };
 
-    let mut fallback_to_single = false;
+    let mut fallback_to_single = restarted_clean;
     let use_multipart = accept_ranges && total_bytes >= MIN_MULTIPART_BYTES;
     let conn_count = if use_multipart {
         choose_http_conns(total_bytes, item.threads)
@@ -6263,6 +7030,7 @@ async fn run_http_download(
                     chunks: Some(initial_chunks),
                     etag: saved_etag.clone(),
                     last_modified: saved_lm.clone(),
+                    gallery_done: Vec::new(),
                 },
             );
             persist_downloads_state_locked(&app_data_dir, &downloads, &runtime, Some(&persist_lock));
@@ -6297,6 +7065,7 @@ async fn run_http_download(
             }
             let client = client.clone();
             let shared_url = Arc::clone(&shared_url);
+            let worker_item_url = item.url.clone();
             let gdrive_origin = gdrive_origin.clone();
             let part_path = part_path.clone();
             let slots = Arc::clone(&slots);
@@ -6447,6 +7216,13 @@ async fn run_http_download(
                         }
 
                         // Server ignored Range or file changed (If-Range -> 200 OK): fall back to single-stream.
+                        if status == StatusCode::UNAUTHORIZED {
+                            let has_ck = active_cookies_path_existing()
+                                .as_deref()
+                                .is_some_and(|ck| has_auth_cookie_for_url(ck, &worker_item_url));
+                            let _ = worker_abort.send(true);
+                            return Err(signin_required_message(&worker_item_url, has_ck));
+                        }
                         if status == StatusCode::OK {
                             range_rejected.store(true, Ordering::Release);
                             let _ = worker_abort.send(true);
@@ -6630,6 +7406,7 @@ async fn run_http_download(
                                     chunks: Some(snap),
                                     etag: rep_etag.clone(),
                                     last_modified: rep_lm.clone(),
+                                    gallery_done: Vec::new(),
                                 },
                             );
                             persist_downloads_state_locked(
@@ -6663,10 +7440,8 @@ async fn run_http_download(
             }
         }
         cancel_forwarder.abort();
-        let _ = rep_stop_tx.send(true);
-        let _ = reporter.await;
 
-        // Finish any pending ranges left by rate-limited workers before deciding finalization/fallback.
+        // Finish any pending ranges left by rate-limited workers before stopping the reporter.
         if !range_rejected.load(Ordering::Acquire)
             && !cancelled
             && first_err.is_none()
@@ -6715,6 +7490,8 @@ async fn run_http_download(
                 }
             }
         }
+        let _ = rep_stop_tx.send(true);
+        let _ = reporter.await;
 
         if range_rejected.load(Ordering::Acquire) && !*cancel_rx.borrow() {
             let _ = fs::remove_file(&part_path);
@@ -6722,27 +7499,33 @@ async fn run_http_download(
             saved_lm = None;
             fallback_to_single = true;
         } else {
-            if !remove_cancel_if_gen(&cancels, &item.id, run_gen)
-                || !is_download_present(&downloads, &item.id)
-            {
-                if !is_download_present(&downloads, &item.id) {
-                    let _ = fs::remove_file(&part_path);
-                }
+            let present = is_download_present(&downloads, &item.id);
+            if !present {
+                let _ = remove_cancel_if_gen(&cancels, &item.id, run_gen);
+                let _ = fs::remove_file(&part_path);
                 return;
             }
-
-            if cancelled || *cancel_rx.borrow() {
+            if cancelled || *cancel_rx.borrow() || first_err.is_some() {
+                // Persist exact offsets BEFORE remove_cancel_if_gen so an immediate Resume inherits them.
                 let saved = snapshot_chunks(&slots, &pending);
-                let done_now: u64 = total_done.load(Ordering::Relaxed);
                 crate::state::lock_unpoison(&runtime).insert(
                     item.id.clone(),
                     DownloadRuntime {
-                        part_path,
+                        part_path: part_path.clone(),
                         chunks: Some(saved),
-                        etag: saved_etag,
-                        last_modified: saved_lm,
+                        etag: saved_etag.clone(),
+                        last_modified: saved_lm.clone(),
+                        gallery_done: Vec::new(),
                     },
                 );
+                persist_downloads_state_locked(&app_data_dir, &downloads, &runtime, Some(&persist_lock));
+            }
+            if !remove_cancel_if_gen(&cancels, &item.id, run_gen) {
+                return;
+            }
+
+            if *cancel_rx.borrow() || (cancelled && first_err.is_none()) {
+                let done_now: u64 = total_done.load(Ordering::Relaxed);
                 update_item_and_emit(&app, &downloads, &item.id, |d| {
                     d.status = "paused".into();
                     d.downloaded_bytes = done_now;
@@ -6757,20 +7540,15 @@ async fn run_http_download(
             }
 
             if let Some(err) = first_err {
-                let saved = snapshot_chunks(&slots, &pending);
                 let done_now = total_done.load(Ordering::Relaxed);
-                crate::state::lock_unpoison(&runtime).insert(
-                    item.id.clone(),
-                    DownloadRuntime {
-                        part_path,
-                        chunks: Some(saved),
-                        etag: saved_etag,
-                        last_modified: saved_lm,
-                    },
-                );
                 update_item_and_emit(&app, &downloads, &item.id, |d| {
                     d.status = "error".into();
                     d.downloaded_bytes = done_now;
+                    d.progress = if total_bytes > 0 {
+                        (done_now as f64 / total_bytes as f64 * 100.0).clamp(0.0, 100.0)
+                    } else {
+                        0.0
+                    };
                     d.speed_bps = 0.0;
                     d.error = Some(err);
                 });
@@ -6791,6 +7569,7 @@ async fn run_http_download(
                         chunks: Some(saved),
                         etag: saved_etag,
                         last_modified: saved_lm,
+                        gallery_done: Vec::new(),
                     },
                 );
                 update_item_and_emit(&app, &downloads, &item.id, |d| {
@@ -6826,6 +7605,7 @@ async fn run_http_download(
                 chunks: None,
                 etag: saved_etag.clone(),
                 last_modified: saved_lm.clone(),
+                gallery_done: Vec::new(),
             },
         );
     }
@@ -6932,9 +7712,10 @@ async fn run_http_download(
         }
 
         if status == StatusCode::UNAUTHORIZED {
-            last_err = Some(
-                "Private or login-required link — Hustfy only downloads public links.".into(),
-            );
+            let has_ck = active_cookies_path_existing()
+                .as_deref()
+                .is_some_and(|ck| has_auth_cookie_for_url(ck, &item.url));
+            last_err = Some(signin_required_message(&item.url, has_ck));
             break;
         }
         if !status.is_success() {
@@ -7000,6 +7781,8 @@ async fn run_http_download(
             total = resp.content_length().unwrap_or(0);
             update_item_and_emit(&app, &downloads, &item.id, |d| {
                 d.total_bytes = total;
+                d.downloaded_bytes = 0;
+                d.progress = 0.0;
             });
         } else if total == 0 {
             total = resp.content_length().map(|l| l + existing_len).unwrap_or(0);
@@ -7055,6 +7838,7 @@ async fn run_http_download(
                             }
                             if !bytes.is_empty() {
                                 has_started = true;
+                                fallback_to_single = false;
                             }
                             downloaded += bytes.len() as u64;
                             if last_emit.elapsed() >= Duration::from_millis(200) {
@@ -7090,7 +7874,13 @@ async fn run_http_download(
             }
         }
 
-        let _ = writer.flush();
+        if !cancelled && stream_err.is_none() {
+            if let Err(e) = writer.flush() {
+                stream_err = Some(e.to_string());
+            }
+        } else {
+            let _ = writer.flush();
+        }
         drop(writer);
 
         if cancelled {
@@ -7119,46 +7909,52 @@ async fn run_http_download(
         }
     }
 
-    if !remove_cancel_if_gen(&cancels, &item.id, run_gen)
-        || !is_download_present(&downloads, &item.id)
-    {
-        if !is_download_present(&downloads, &item.id) {
-            let _ = fs::remove_file(&part_path);
-        }
+    let present = is_download_present(&downloads, &item.id);
+    if !present {
+        let _ = remove_cancel_if_gen(&cancels, &item.id, run_gen);
+        let _ = fs::remove_file(&part_path);
+        return;
+    }
+    if cancelled || last_err.is_some() {
+        crate::state::lock_unpoison(&runtime).insert(
+            item.id.clone(),
+            DownloadRuntime {
+                part_path: part_path.clone(),
+                chunks: None,
+                etag: saved_etag.clone(),
+                last_modified: saved_lm.clone(),
+                gallery_done: Vec::new(),
+            },
+        );
+        persist_downloads_state_locked(&app_data_dir, &downloads, &runtime, Some(&persist_lock));
+    }
+    if !remove_cancel_if_gen(&cancels, &item.id, run_gen) {
         return;
     }
 
     if cancelled {
-        crate::state::lock_unpoison(&runtime).insert(
-            item.id.clone(),
-            DownloadRuntime {
-                part_path,
-                chunks: None,
-                etag: saved_etag,
-                last_modified: saved_lm,
-            },
-        );
         update_item_and_emit(&app, &downloads, &item.id, |d| {
             d.status = "paused".into();
             d.downloaded_bytes = downloaded;
+            d.progress = if total > 0 {
+                (downloaded as f64 / total as f64 * 100.0).clamp(0.0, 100.0)
+            } else {
+                0.0
+            };
             d.speed_bps = 0.0;
         });
         return;
     }
 
     if let Some(err) = last_err {
-        crate::state::lock_unpoison(&runtime).insert(
-            item.id.clone(),
-            DownloadRuntime {
-                part_path,
-                chunks: None,
-                etag: saved_etag,
-                last_modified: saved_lm,
-            },
-        );
         update_item_and_emit(&app, &downloads, &item.id, |d| {
             d.status = "error".into();
             d.downloaded_bytes = downloaded;
+            d.progress = if total > 0 {
+                (downloaded as f64 / total as f64 * 100.0).clamp(0.0, 100.0)
+            } else {
+                0.0
+            };
             d.speed_bps = 0.0;
             d.error = Some(err);
         });
@@ -7541,6 +8337,7 @@ mod tests {
             error: None,
             playlist: false,
             threads: 0,
+            stage: None,
         };
         core.downloads.lock().unwrap().push(make("done"));
         assert!(!has_active_download_for_url(&core, "https://example.com/same.zip"));
@@ -7639,6 +8436,7 @@ mod tests {
             error: None,
             playlist: false,
             threads: 1,
+            stage: None,
         };
         downloads.lock().unwrap().push(item.clone());
         cancels.lock().unwrap().insert(item.id.clone(), (1u64, cancel_tx));
@@ -7675,9 +8473,6 @@ mod tests {
         let non_utf8 = b"HUSTFY_TITLE|Ki\xeap n\xb9n\r\n";
         let decoded = decode_lossy_line(non_utf8);
         assert!(decoded.starts_with("HUSTFY_TITLE|Ki"));
-        let parsed = parse_ytdlp_progress_fields(" 42.5%| 5.00MiB/s| 100.00MiB| 42.50MiB").unwrap();
-        assert_eq!(parsed.0, Some(42.5));
-        assert!(parsed.1 > 5_000_000.0);
     }
 
     async fn spawn_range_server(
@@ -7809,6 +8604,7 @@ mod tests {
             error: None,
             playlist: false,
             threads: 8,
+            stage: None,
         };
         downloads.lock().unwrap().push(item.clone());
         cancels.lock().unwrap().insert(item.id.clone(), (1u64, cancel_tx));
@@ -7876,6 +8672,7 @@ mod tests {
             error: None,
             playlist: false,
             threads: 8,
+            stage: None,
         };
         downloads.lock().unwrap().push(item.clone());
         cancels.lock().unwrap().insert(item.id.clone(), (1u64, cancel_tx.clone()));
@@ -8030,6 +8827,7 @@ mod tests {
             error: None,
             playlist: false,
             threads: 4,
+            stage: None,
         };
         downloads.lock().unwrap().push(item.clone());
         cancels.lock().unwrap().insert(item.id.clone(), (1u64, cancel_tx));
@@ -8045,6 +8843,7 @@ mod tests {
                 }]),
                 etag: None,
                 last_modified: None,
+                gallery_done: Vec::new(),
             },
         );
 
@@ -8079,8 +8878,8 @@ mod tests {
             assert!(spec.contains(",fps"), "spec={}", spec);
             assert!(spec.contains(",ext:mp4:m4a,tbr"), "spec={}", spec);
         }
-        assert!(ytdlp_video_sort_spec(Some(1080), "webm").contains("ext:webm,tbr"));
-        assert!(ytdlp_video_sort_spec(None, "webm").contains("ext:webm,tbr"));
+        assert_eq!(ytdlp_video_sort_spec(Some(1080), "webm"), "res:1080,ext:webm,fps,tbr");
+        assert_eq!(ytdlp_video_sort_spec(None, "webm"), "res,ext:webm,fps,tbr");
     }
 
     #[test]
@@ -8268,6 +9067,7 @@ mod tests {
             error: None,
             playlist: false,
             threads: 4,
+            stage: None,
         };
         core.downloads.lock().unwrap().push(item.clone());
         core.dl_cancels
@@ -8370,6 +9170,7 @@ mod tests {
             error: None,
             playlist: false,
             threads: 1,
+            stage: None,
         };
         downloads.lock().unwrap().push(item.clone());
         cancels.lock().unwrap().insert(item.id.clone(), (1u64, cancel_tx));
@@ -8380,6 +9181,7 @@ mod tests {
                 chunks: None,
                 etag: Some("\"old\"".into()),
                 last_modified: None,
+                gallery_done: Vec::new(),
             },
         );
 
@@ -8526,6 +9328,7 @@ mod tests {
             error: None,
             playlist: false,
             threads: 1,
+            stage: None,
         };
         downloads.lock().unwrap().push(item.clone());
         cancels.lock().unwrap().insert(item.id.clone(), (1u64, cancel_tx));
@@ -8536,6 +9339,7 @@ mod tests {
                 chunks: None,
                 etag: None,
                 last_modified: None,
+                gallery_done: Vec::new(),
             },
         );
         run_http_download(
@@ -8639,6 +9443,7 @@ mod tests {
             error: None,
             playlist: false,
             threads: 1,
+            stage: None,
         };
         downloads2.lock().unwrap().push(item2.clone());
         cancels2.lock().unwrap().insert(item2.id.clone(), (1u64, ctx2));
@@ -8775,6 +9580,7 @@ mod tests {
             error: None,
             playlist: false,
             threads: 0,
+            stage: None,
         };
         assert_eq!(dispatch_engine_shortcut(&paused_gallery), Some("Image Gallery"));
         let cloud_item = DownloadItem {
@@ -8939,7 +9745,14 @@ mod tests {
         let cancel = Arc::new(AtomicBool::new(false));
         for ext in ["mp4", "gif", "webp"] {
             let out = dir.path().join(format!("out.{}", ext));
-            encode_ugoira_zip_to_file(&ff, &zip_path, &frames, &out, ext, true, &cancel).unwrap();
+            let mut progress_hits = 0usize;
+            encode_ugoira_zip_to_file(&ff, &zip_path, &frames, &out, ext, true, &cancel, &mut |p| {
+                if p > 0.0 {
+                    progress_hits += 1;
+                }
+            })
+            .unwrap();
+            assert!(progress_hits > 0, "expected progress updates for {}", ext);
             assert!(fs::metadata(&out).unwrap().len() > 200, "empty {}", ext);
         }
     }
@@ -9211,5 +10024,240 @@ mod tests {
             );
             println!("PIXIV R-18 GATE OK: {} -> {}", r18_url, err);
         }
+    }
+
+    #[test]
+    fn v146_dm_fixes_stage_cookies_urls_temp_tracks_and_webm() {
+        // 1) Multi-line clipboard URL extraction & WHATWG concat prevention
+        assert_eq!(
+            extract_first_url_token("Check this:\nhttps://www.pixiv.net/en/artworks/12345\nhttps://other.com/b"),
+            "https://www.pixiv.net/en/artworks/12345"
+        );
+        assert_eq!(
+            normalize_download_url("https://example.com/a\nhttps://example.com/b").unwrap(),
+            "https://example.com/a"
+        );
+
+        // 2) download.bin placeholder replaced by MIME extension
+        assert_eq!(
+            ensure_filename_ext("download.bin".into(), "application/pdf", "https://example.com/?id=1"),
+            "download.pdf"
+        );
+
+        // 3) Extended yt-dlp temp track patterns
+        assert!(is_ytdlp_temp_track("video.f251-drc.webm", Some("video")));
+        assert!(is_ytdlp_temp_track("video.f140-1.m4a", Some("video")));
+        assert!(is_ytdlp_temp_track("video.f100026.mp4", Some("video")));
+        assert!(is_ytdlp_temp_track("video.fhls-2500.mp4", Some("video")));
+        assert!(!is_ytdlp_temp_track("01 - clip.f1.race [id].mp4", None));
+
+        // 4) Per-domain auth cookie detection (no cross-site false expired prompt)
+        let dir = tempfile::tempdir().unwrap();
+        let ck_path = dir.path().join("session_cookies.txt");
+        let future = now_unix_secs() + 3600;
+        let cookies = vec![
+            NetscapeCookie {
+                domain: "pixiv.net".into(),
+                include_subdomains: true,
+                path: "/".into(),
+                secure: true,
+                http_only: true,
+                expires: future,
+                name: "PHPSESSID".into(),
+                value: "pix_tok_123".into(),
+            },
+            NetscapeCookie {
+                domain: "pixiv.net".into(),
+                include_subdomains: true,
+                path: "/".into(),
+                secure: true,
+                http_only: false,
+                expires: future,
+                name: "p_ab_id".into(),
+                value: "anon".into(),
+            },
+            NetscapeCookie {
+                domain: "doubleclick.net".into(),
+                include_subdomains: true,
+                path: "/".into(),
+                secure: true,
+                http_only: true,
+                expires: future,
+                name: "IDE".into(),
+                value: "tracker".into(),
+            },
+            NetscapeCookie {
+                domain: "x.com".into(),
+                include_subdomains: true,
+                path: "/".into(),
+                secure: true,
+                http_only: true,
+                expires: future,
+                name: "guest_id".into(),
+                value: "anon_x".into(),
+            },
+            NetscapeCookie {
+                domain: "fanbox.cc".into(),
+                include_subdomains: true,
+                path: "/".into(),
+                secure: true,
+                http_only: true,
+                expires: future,
+                name: "FANBOXSESSID".into(),
+                value: "fb_tok".into(),
+            },
+        ];
+        fs::write(&ck_path, format_netscape_cookies(&cookies)).unwrap();
+        assert!(has_auth_cookie_for_url(&ck_path, "https://www.pixiv.net/en/artworks/1"));
+        assert!(!has_auth_cookie_for_url(&ck_path, "https://www.youtube.com/watch?v=abc"));
+        assert!(!has_auth_cookie_for_url(&ck_path, "https://x.com/user/status/1"));
+
+        // 5) list_signed_in_sites filters trackers/guests and sign_out_site removes only chosen site
+        let listed = list_signed_in_sites_from_cookies(&cookies, now_unix_secs());
+        let keys: Vec<&str> = listed.iter().map(|s| s.key.as_str()).collect();
+        assert_eq!(keys, vec!["pixiv", "host:fanbox.cc"]);
+
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let cfg = crate::state::AppConfig {
+            cookies_file: Some(ck_path.to_string_lossy().to_string()),
+            download_dir: dir.path().to_string_lossy().to_string(),
+            ..Default::default()
+        };
+        let core = crate::state::AppCore {
+            config: Mutex::new(cfg),
+            http_client: reqwest::Client::builder().user_agent("Hustfy").build().unwrap(),
+            download_client: reqwest::Client::builder()
+                .user_agent("Hustfy")
+                .no_gzip()
+                .build()
+                .unwrap(),
+            downloads: Arc::new(Mutex::new(Vec::new())),
+            dl_cancels: Arc::new(Mutex::new(HashMap::new())),
+            dl_runtime: Arc::new(Mutex::new(HashMap::new())),
+            ytdlp_in_use: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            persist_lock: Arc::new(Mutex::new(())),
+            converter_jobs: Arc::new(Mutex::new(Vec::new())),
+            conv_cancels: Arc::new(Mutex::new(HashMap::new())),
+            app_data_dir: dir.path().to_path_buf(),
+            events: tx,
+        };
+        let remaining = sign_out_site(&core, "pixiv");
+        let rem_keys: Vec<&str> = remaining.iter().map(|s| s.key.as_str()).collect();
+        assert_eq!(rem_keys, vec!["host:fanbox.cc"]);
+        let pending_raw = fs::read_to_string(pending_clear_domains_path(&core)).unwrap();
+        assert!(pending_raw.contains("pixiv.net"));
+
+        // 6) load_persisted_downloads normalizes legacy engine strings & drops orphan runtimes
+        let legacy_json = serde_json::json!({
+            "items": [
+                {
+                    "id": "yt1",
+                    "title": "v",
+                    "url": "https://www.youtube.com/watch?v=abc",
+                    "engine": "Converting to MOV...",
+                    "format": "Video · 1080p · MOV",
+                    "status": "active",
+                    "downloaded_bytes": 100,
+                    "total_bytes": 200,
+                    "progress": 50.0,
+                    "speed_bps": 10.0,
+                    "file_path": "",
+                    "error": null,
+                    "playlist": false,
+                    "threads": 0
+                },
+                {
+                    "id": "ht1",
+                    "title": "f",
+                    "url": "https://example.com/f.zip",
+                    "engine": "Rust HTTP",
+                    "format": "Direct HTTP",
+                    "status": "paused",
+                    "downloaded_bytes": 150,
+                    "total_bytes": 200,
+                    "progress": 75.0,
+                    "speed_bps": 0.0,
+                    "file_path": "",
+                    "error": null,
+                    "playlist": false,
+                    "threads": 0
+                }
+            ],
+            "runtimes": {
+                "orphan": { "part_path": "Z:/does_not_exist.part", "chunks": null }
+            }
+        });
+        fs::write(dir.path().join("downloads.json"), legacy_json.to_string()).unwrap();
+        let (items, rts) = load_persisted_downloads(dir.path());
+        assert_eq!(items[0].engine, "yt-dlp");
+        assert_eq!(items[0].status, "paused");
+        assert_eq!(items[1].downloaded_bytes, 0);
+        assert_eq!(items[1].progress, 0.0);
+        assert!(rts.is_empty());
+
+        // 7) Round 1 audit regressions: Google Drive sign-in URL, registrable_host, external cookies.txt protection
+        assert_eq!(
+            signin_url_for_link("https://drive.usercontent.google.com/download?id=abc&export=download&confirm=t"),
+            "https://accounts.google.com/ServiceLogin?service=wise&continue=https://drive.google.com/"
+        );
+        assert_eq!(registrable_host("files.example.com"), "example.com");
+        assert_eq!(registrable_host("cdn.site.co.jp"), "site.co.jp");
+        let ext_ck = dir.path().join("external_cookies.txt");
+        let ext_cookies = vec![
+            NetscapeCookie {
+                domain: "pixiv.net".into(),
+                include_subdomains: true,
+                path: "/".into(),
+                secure: true,
+                http_only: true,
+                expires: future,
+                name: "PHPSESSID".into(),
+                value: "ext_pix".into(),
+            },
+            NetscapeCookie {
+                domain: "x.com".into(),
+                include_subdomains: true,
+                path: "/".into(),
+                secure: true,
+                http_only: true,
+                expires: future,
+                name: "auth_token".into(),
+                value: "ext_x".into(),
+            },
+        ];
+        let ext_raw = format_netscape_cookies(&ext_cookies);
+        fs::write(&ext_ck, &ext_raw).unwrap();
+        let (tx2, _rx2) = tokio::sync::mpsc::unbounded_channel();
+        let cfg2 = crate::state::AppConfig {
+            cookies_file: Some(ext_ck.to_string_lossy().to_string()),
+            download_dir: dir.path().to_string_lossy().to_string(),
+            ..Default::default()
+        };
+        let core2 = crate::state::AppCore {
+            config: Mutex::new(cfg2),
+            http_client: reqwest::Client::builder().user_agent("Hustfy").build().unwrap(),
+            download_client: reqwest::Client::builder().user_agent("Hustfy").no_gzip().build().unwrap(),
+            downloads: Arc::new(Mutex::new(Vec::new())),
+            dl_cancels: Arc::new(Mutex::new(HashMap::new())),
+            dl_runtime: Arc::new(Mutex::new(HashMap::new())),
+            ytdlp_in_use: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            persist_lock: Arc::new(Mutex::new(())),
+            converter_jobs: Arc::new(Mutex::new(Vec::new())),
+            conv_cancels: Arc::new(Mutex::new(HashMap::new())),
+            app_data_dir: dir.path().join("data2"),
+            events: tx2,
+        };
+        fs::create_dir_all(&core2.app_data_dir).unwrap();
+        let after = sign_out_site(&core2, "pixiv");
+        assert_eq!(after.iter().map(|s| s.key.as_str()).collect::<Vec<_>>(), vec!["x"]);
+        assert_eq!(fs::read_to_string(&ext_ck).unwrap(), ext_raw);
+        assert_eq!(
+            site_display_name("https://drive.usercontent.google.com/download?id=1"),
+            "Google Drive"
+        );
+        assert!(!has_auth_cookie_in_header(
+            "https://drive.usercontent.google.com/download?id=1",
+            "NID=abc; AEC=xyz"
+        ));
     }
 }

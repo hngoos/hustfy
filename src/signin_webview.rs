@@ -6,6 +6,7 @@ pub fn run_signin_window(
     _dark: bool,
     _owner_hwnd: u64,
     _site_name: &str,
+    _clear_domains_path: &str,
 ) -> i32 {
     eprintln!("Built-in sign-in popup is currently supported on Windows only.");
     1
@@ -19,10 +20,19 @@ pub fn run_signin_window(
     dark: bool,
     owner_hwnd: u64,
     site_name: &str,
+    clear_domains_path: &str,
 ) -> i32 {
-    match imp::run(initial_url, profile_dir, out_cookies, dark, owner_hwnd, site_name) {
-        Ok(true) => 2,  // Signed out
-        Ok(false) => 0, // Saved / closed normally
+    match imp::run(
+        initial_url,
+        profile_dir,
+        out_cookies,
+        dark,
+        owner_hwnd,
+        site_name,
+        clear_domains_path,
+    ) {
+        Ok(true) => 0,  // Saved (auto-detected login or user confirmed)
+        Ok(false) => 3, // Cancelled / closed without saving
         Err(e) => {
             eprintln!("{}", e);
             1
@@ -32,7 +42,7 @@ pub fn run_signin_window(
 
 #[cfg(windows)]
 mod imp {
-    use hustfy_lib::downloader::{format_netscape_cookies, NetscapeCookie};
+    use hustfy_lib::downloader::{format_netscape_cookies, registrable_host, NetscapeCookie};
     use hustfy_lib::state::{bundled_tool_search_dirs, write_file_atomic};
     use std::cell::{Cell, RefCell};
     use std::ffi::c_void;
@@ -41,13 +51,19 @@ mod imp {
     use std::rc::Rc;
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
+    use url::Url;
     use webview2_com::Microsoft::Web::WebView2::Win32::{
-        ICoreWebView2, ICoreWebView2Controller, ICoreWebView2CookieList, ICoreWebView2Environment,
-        ICoreWebView2_2,
+        ICoreWebView2, ICoreWebView2Controller, ICoreWebView2Controller2, ICoreWebView2CookieList,
+        ICoreWebView2CookieManager, ICoreWebView2Environment, ICoreWebView2_13, ICoreWebView2_2,
+        COREWEBVIEW2_COLOR, COREWEBVIEW2_KEY_EVENT_KIND, COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN,
+        COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC, COREWEBVIEW2_PREFERRED_COLOR_SCHEME_DARK,
+        COREWEBVIEW2_PREFERRED_COLOR_SCHEME_LIGHT,
     };
     use webview2_com::{
-        take_pwstr, CreateCoreWebView2ControllerCompletedHandler,
+        take_pwstr, AcceleratorKeyPressedEventHandler,
+        CreateCoreWebView2ControllerCompletedHandler,
         CreateCoreWebView2EnvironmentCompletedHandler, GetCookiesCompletedHandler,
+        NavigationCompletedEventHandler,
     };
     use windows::core::{w, Interface, HRESULT, PCWSTR, PWSTR};
     use windows::Win32::Foundation::{BOOL, COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -59,12 +75,13 @@ mod imp {
         BeginPaint, ClientToScreen, CreateFontW, CreatePen, CreateSolidBrush, DeleteObject,
         DrawTextW, EndPaint, FillRect, InvalidateRect, LineTo, MoveToEx, RoundRect, ScreenToClient,
         SelectObject, SetBkMode, SetTextColor, UpdateWindow, CLEARTYPE_QUALITY,
-        CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT,
+        CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DT_CENTER, DT_END_ELLIPSIS,
         DT_SINGLELINE, DT_VCENTER, FF_DONTCARE, FW_BOLD, FW_SEMIBOLD, HFONT, OUT_DEFAULT_PRECIS,
         PAINTSTRUCT, PS_SOLID, TRANSPARENT,
     };
     use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::System::WinRT::EventRegistrationToken;
     use windows::Win32::UI::HiDpi::{
         GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
     };
@@ -78,12 +95,17 @@ mod imp {
         RegisterClassW, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
         CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HTCAPTION, HTCLIENT, IDC_ARROW, MSG, PM_REMOVE,
         QS_ALLINPUT, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_SHOW,
-        SW_SHOWNOACTIVATE, WINDOW_EX_STYLE, WM_CLOSE, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONUP,
-        WM_MOUSEMOVE, WM_NCHITTEST, WM_PAINT, WM_QUIT, WM_SIZE, WM_TIMER, WNDCLASSW,
-        WS_CLIPCHILDREN, WS_EX_TOOLWINDOW, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
+        SW_SHOWNOACTIVATE, WM_APP, WM_CLOSE, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+        WM_NCHITTEST, WM_PAINT, WM_QUIT, WM_SETFOCUS, WM_SIZE, WM_TIMER, WNDCLASSW,
+        WS_CLIPCHILDREN, WS_EX_TOOLWINDOW, WS_POPUP, WS_THICKFRAME, WS_VISIBLE,
     };
 
     const WM_MOUSELEAVE: u32 = 0x02A3;
+    const WM_DPICHANGED: u32 = 0x02E0;
+    const WM_APP_SAVE_AND_CLOSE: u32 = WM_APP + 1;
+    const WM_APP_CANCEL_AND_CLOSE: u32 = WM_APP + 2;
+    const TIMER_OWNER_TRACK: usize = 1;
+    const TIMER_LOGIN_POLL: usize = 2;
 
     type CreateEnvFn = unsafe extern "system" fn(
         browser_executable_folder: PCWSTR,
@@ -94,28 +116,24 @@ mod imp {
 
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum HeaderBtn {
-        SignOut,
-        Done,
+        Confirm,
         Close,
     }
 
     struct HeaderLayout {
-        sign_out: RECT,
-        done: RECT,
+        confirm: Option<RECT>,
         close: RECT,
         title: RECT,
     }
 
     struct ThemeColors {
         header_bg: COLORREF,
+        header_rgb: (u8, u8, u8),
         border: COLORREF,
         text: COLORREF,
         muted: COLORREF,
         hover: COLORREF,
-        primary_bg: COLORREF,
-        primary_fg: COLORREF,
-        primary_hover: COLORREF,
-        danger: COLORREF,
+        success: COLORREF,
     }
 
     fn colors(dark: bool) -> ThemeColors {
@@ -123,28 +141,168 @@ mod imp {
         if dark {
             ThemeColors {
                 header_bg: COLORREF(0x0014_1414),
+                header_rgb: (0x14, 0x14, 0x14),
                 border: COLORREF(0x002E_2A2A),
                 text: COLORREF(0x00F5_F4F4),
                 muted: COLORREF(0x0093_8A8A),
                 hover: COLORREF(0x0025_2222),
-                primary_bg: COLORREF(0x00F5_F4F4),
-                primary_fg: COLORREF(0x000A_0A0A),
-                primary_hover: COLORREF(0x00E0_DCDC),
-                danger: COLORREF(0x0073_73E5),
+                success: COLORREF(0x0080_DE4A), // #4ADE80
             }
         } else {
             ThemeColors {
                 header_bg: COLORREF(0x00F8_F7F7),
+                header_rgb: (0xF7, 0xF7, 0xF8),
                 border: COLORREF(0x00D8_D4D4),
                 text: COLORREF(0x0011_1111),
                 muted: COLORREF(0x0063_5A5A),
                 hover: COLORREF(0x00EB_E8E8),
-                primary_bg: COLORREF(0x0011_1111),
-                primary_fg: COLORREF(0x00FF_FFFF),
-                primary_hover: COLORREF(0x002E_2A2A),
-                danger: COLORREF(0x0018_23B4),
+                success: COLORREF(0x003D_8015), // #15803D
             }
         }
+    }
+
+    #[derive(Clone)]
+    enum SiteTarget {
+        Known {
+            host_suffixes: &'static [&'static str],
+            auth_cookies: &'static [&'static str],
+        },
+        Other {
+            host_suffix: String,
+        },
+    }
+
+    fn domain_matches(domain: &str, suffix: &str) -> bool {
+        let d = domain.trim_start_matches('.').to_ascii_lowercase();
+        let s = suffix.trim_start_matches('.').to_ascii_lowercase();
+        d == s
+            || (d.len() > s.len() && d.ends_with(&s) && d.as_bytes()[d.len() - s.len() - 1] == b'.')
+    }
+
+    fn classify_target(initial_url: &str) -> SiteTarget {
+        let parsed = Url::parse(initial_url)
+            .or_else(|_| Url::parse(&format!("https://{}", initial_url.trim())));
+        let Ok(u) = parsed else {
+            return SiteTarget::Other {
+                host_suffix: String::new(),
+            };
+        };
+        let host = u.host_str().unwrap_or("").to_ascii_lowercase();
+        let query = u.query().unwrap_or("").to_ascii_lowercase();
+        if domain_matches(&host, "pixiv.net") {
+            SiteTarget::Known {
+                host_suffixes: &["pixiv.net"],
+                auth_cookies: &["PHPSESSID"],
+            }
+        } else if domain_matches(&host, "x.com") || domain_matches(&host, "twitter.com") {
+            SiteTarget::Known {
+                host_suffixes: &["x.com", "twitter.com"],
+                auth_cookies: &["auth_token"],
+            }
+        } else if domain_matches(&host, "tiktok.com") {
+            SiteTarget::Known {
+                host_suffixes: &["tiktok.com"],
+                auth_cookies: &["sessionid", "sid_tt", "sessionid_ss"],
+            }
+        } else if domain_matches(&host, "youtube.com")
+            || host == "youtu.be"
+            || query.contains("service=youtube")
+        {
+            SiteTarget::Known {
+                host_suffixes: &["youtube.com"],
+                auth_cookies: &["LOGIN_INFO", "SAPISID", "__Secure-3PAPISID"],
+            }
+        } else if domain_matches(&host, "instagram.com") {
+            SiteTarget::Known {
+                host_suffixes: &["instagram.com"],
+                auth_cookies: &["sessionid"],
+            }
+        } else if domain_matches(&host, "reddit.com") {
+            SiteTarget::Known {
+                host_suffixes: &["reddit.com"],
+                auth_cookies: &["reddit_session", "token_v2"],
+            }
+        } else if domain_matches(&host, "drive.google.com")
+            || domain_matches(&host, "drive.usercontent.google.com")
+            || domain_matches(&host, "docs.google.com")
+            || query.contains("service=wise")
+        {
+            SiteTarget::Known {
+                host_suffixes: &["drive.google.com", "docs.google.com", "google.com"],
+                auth_cookies: &["SID", "__Secure-3PSID", "SAPISID"],
+            }
+        } else {
+            let root = registrable_host(&host);
+            SiteTarget::Other { host_suffix: root }
+        }
+    }
+
+    fn is_login_or_oauth_url(raw_url: &str) -> bool {
+        let Ok(u) = Url::parse(raw_url) else {
+            return true;
+        };
+        let host = u.host_str().unwrap_or("").to_ascii_lowercase();
+        let path = u.path().to_ascii_lowercase();
+        if host.is_empty()
+            || host == "accounts.pixiv.net"
+            || host == "accounts.google.com"
+            || host == "appleid.apple.com"
+            || host == "login.live.com"
+            || host == "login.microsoftonline.com"
+            || host == "challenges.cloudflare.com"
+        {
+            return true;
+        }
+        [
+            "/login",
+            "/signin",
+            "/sign-in",
+            "/i/flow/login",
+            "/i/flow/consent",
+            "/accounts/login",
+            "/oauth",
+            "/challenge",
+            "/account/login",
+            "/servicelogin",
+            "/two-factor",
+            "/2fa",
+        ]
+        .iter()
+        .any(|p| path.contains(p))
+    }
+
+    fn snapshot_relevant_cookies(
+        cookies: &[NetscapeCookie],
+        target: &SiteTarget,
+    ) -> Vec<(String, String)> {
+        let mut pairs: Vec<(String, String)> = match target {
+            SiteTarget::Known {
+                host_suffixes,
+                auth_cookies,
+            } => cookies
+                .iter()
+                .filter(|c| {
+                    !c.value.is_empty()
+                        && host_suffixes.iter().any(|s| domain_matches(&c.domain, s))
+                        && auth_cookies.iter().any(|n| c.name == *n)
+                })
+                .map(|c| (c.name.clone(), c.value.clone()))
+                .collect(),
+            SiteTarget::Other { host_suffix } => {
+                if host_suffix.is_empty() {
+                    Vec::new()
+                } else {
+                    cookies
+                        .iter()
+                        .filter(|c| !c.value.is_empty() && domain_matches(&c.domain, host_suffix))
+                        .map(|c| (c.name.clone(), c.value.clone()))
+                        .collect()
+                }
+            }
+        };
+        pairs.sort();
+        pairs.dedup();
+        pairs
     }
 
     struct WindowState {
@@ -154,16 +312,22 @@ mod imp {
         webview: RefCell<Option<ICoreWebView2>>,
         out_cookies: PathBuf,
         site_title: String,
+        target: SiteTarget,
         dark: bool,
         header_h: Cell<i32>,
         dpi: Cell<i32>,
-        font_title: HFONT,
-        font_btn: HFONT,
+        font_title: Cell<HFONT>,
+        font_btn: Cell<HFONT>,
         hovered: Cell<Option<HeaderBtn>>,
         tracking_leave: Cell<bool>,
         closing: Cell<bool>,
-        signed_out: Cell<bool>,
-        signed_out_flag: Rc<Cell<bool>>,
+        saved_flag: Rc<Cell<bool>>,
+        closing_flag: Rc<Cell<bool>>,
+        can_confirm: Cell<bool>,
+        pre_snapshot: RefCell<Vec<(String, String)>>,
+        pending_cookies: RefCell<Option<Vec<NetscapeCookie>>>,
+        stable_auth_hits: Cell<u32>,
+        cookie_check_inflight: Cell<bool>,
         last_rect: Cell<(i32, i32, i32, i32)>,
         owner_hidden: Cell<bool>,
     }
@@ -221,6 +385,47 @@ mod imp {
         (px * dpi + 48) / 96
     }
 
+    fn create_header_fonts(dpi: i32) -> (HFONT, HFONT) {
+        let font_name = to_wide("Segoe UI");
+        let font_title = unsafe {
+            CreateFontW(
+                -scale_px(13, dpi),
+                0,
+                0,
+                0,
+                FW_BOLD.0 as i32,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET.0 as u32,
+                OUT_DEFAULT_PRECIS.0 as u32,
+                CLIP_DEFAULT_PRECIS.0 as u32,
+                CLEARTYPE_QUALITY.0 as u32,
+                (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32,
+                PCWSTR::from_raw(font_name.as_ptr()),
+            )
+        };
+        let font_btn = unsafe {
+            CreateFontW(
+                -scale_px(12, dpi),
+                0,
+                0,
+                0,
+                FW_SEMIBOLD.0 as i32,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET.0 as u32,
+                OUT_DEFAULT_PRECIS.0 as u32,
+                CLIP_DEFAULT_PRECIS.0 as u32,
+                CLEARTYPE_QUALITY.0 as u32,
+                (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32,
+                PCWSTR::from_raw(font_name.as_ptr()),
+            )
+        };
+        (font_title, font_btn)
+    }
+
     fn compute_in_owner_rect(owner: HWND, dpi: i32) -> (i32, i32, i32, i32) {
         let mut crect = RECT::default();
         let _ = unsafe { GetClientRect(owner, &mut crect) };
@@ -238,44 +443,35 @@ mod imp {
         (px, py, pw, ph)
     }
 
-    fn header_layout(client_w: i32, header_h: i32, dpi: i32) -> HeaderLayout {
-        let pad_x = scale_px(12, dpi);
-        let gap = scale_px(6, dpi);
-        let btn_h = scale_px(26, dpi).min(header_h - 8);
+    fn header_layout(client_w: i32, header_h: i32, dpi: i32, show_confirm: bool) -> HeaderLayout {
+        let pad_x = scale_px(10, dpi);
+        let gap = scale_px(4, dpi);
+        let btn_h = scale_px(26, dpi).min((header_h - 8).max(18));
         let btn_y = (header_h - btn_h) / 2;
-
-        let close_w = scale_px(28, dpi);
-        let done_w = scale_px(56, dpi);
-        let sign_out_w = scale_px(66, dpi);
+        let btn_w = scale_px(28, dpi);
 
         let close_right = client_w - pad_x;
         let close = RECT {
-            left: close_right - close_w,
+            left: close_right - btn_w,
             top: btn_y,
             right: close_right,
             bottom: btn_y + btn_h,
         };
-        let done = RECT {
-            left: close.left - gap - done_w,
+        let confirm = show_confirm.then_some(RECT {
+            left: close.left - gap - btn_w,
             top: btn_y,
             right: close.left - gap,
             bottom: btn_y + btn_h,
-        };
-        let sign_out = RECT {
-            left: done.left - gap - sign_out_w,
-            top: btn_y,
-            right: done.left - gap,
-            bottom: btn_y + btn_h,
-        };
+        });
+        let side_reserve = pad_x + btn_w + if show_confirm { gap + btn_w } else { 0 } + scale_px(8, dpi);
         let title = RECT {
-            left: pad_x + scale_px(2, dpi),
+            left: side_reserve.min(client_w / 2),
             top: 0,
-            right: (sign_out.left - gap).max(pad_x),
+            right: (client_w - side_reserve).max(client_w / 2),
             bottom: header_h,
         };
         HeaderLayout {
-            sign_out,
-            done,
+            confirm,
             close,
             title,
         }
@@ -285,17 +481,38 @@ mod imp {
         x >= r.left && x < r.right && y >= r.top && y < r.bottom
     }
 
-    fn hit_test_header(client_w: i32, header_h: i32, dpi: i32, x: i32, y: i32) -> Option<HeaderBtn> {
-        let l = header_layout(client_w, header_h, dpi);
+    fn hit_test_header(state: &WindowState, client_w: i32, x: i32, y: i32) -> Option<HeaderBtn> {
+        let l = header_layout(
+            client_w,
+            state.header_h.get(),
+            state.dpi.get(),
+            state.can_confirm.get(),
+        );
         if pt_in_rect(&l.close, x, y) {
             Some(HeaderBtn::Close)
-        } else if pt_in_rect(&l.done, x, y) {
-            Some(HeaderBtn::Done)
-        } else if pt_in_rect(&l.sign_out, x, y) {
-            Some(HeaderBtn::SignOut)
+        } else if l.confirm.as_ref().is_some_and(|r| pt_in_rect(r, x, y)) {
+            Some(HeaderBtn::Confirm)
         } else {
             None
         }
+    }
+
+    fn update_dpi_metrics(state: &WindowState, new_dpi: i32) {
+        let new_dpi = new_dpi.max(96);
+        if new_dpi == state.dpi.get() {
+            return;
+        }
+        state.dpi.set(new_dpi);
+        state.header_h.set(scale_px(42, new_dpi).max(38));
+        let (nt, nb) = create_header_fonts(new_dpi);
+        let ot = state.font_title.replace(nt);
+        let ob = state.font_btn.replace(nb);
+        unsafe {
+            let _ = DeleteObject(ot);
+            let _ = DeleteObject(ob);
+        }
+        resize_controller(state);
+        invalidate_header(state);
     }
 
     fn paint_header(state: &WindowState) {
@@ -311,11 +528,10 @@ mod imp {
         let hh = state.header_h.get();
         let dpi = state.dpi.get();
         let c = colors(state.dark);
-        let l = header_layout(w, hh, dpi);
+        let l = header_layout(w, hh, dpi, state.can_confirm.get());
         let hov = state.hovered.get();
 
         unsafe {
-            // Fill header strip and outer frame background
             let hdr_brush = CreateSolidBrush(c.header_bg);
             FillRect(
                 hdc,
@@ -331,10 +547,8 @@ mod imp {
 
             let border_pen = CreatePen(PS_SOLID, 1, c.border);
             let old_pen = SelectObject(hdc, border_pen);
-            // Bottom divider under header
             let _ = MoveToEx(hdc, 0, hh - 1, None);
             let _ = LineTo(hdc, w, hh - 1);
-            // Outer 1px border around popup
             let _ = MoveToEx(hdc, 0, 0, None);
             let _ = LineTo(hdc, w - 1, 0);
             let _ = LineTo(hdc, w - 1, h - 1);
@@ -344,7 +558,7 @@ mod imp {
             let _ = DeleteObject(border_pen);
 
             let _ = SetBkMode(hdc, TRANSPARENT);
-            let old_font = SelectObject(hdc, state.font_title);
+            let old_font = SelectObject(hdc, state.font_title.get());
             SetTextColor(hdc, c.text);
             let mut title_w: Vec<u16> = state.site_title.encode_utf16().collect();
             let mut title_rc = l.title;
@@ -352,51 +566,30 @@ mod imp {
                 hdc,
                 &mut title_w,
                 &mut title_rc,
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
             );
 
-            SelectObject(hdc, state.font_btn);
+            SelectObject(hdc, state.font_btn.get());
             let radius = scale_px(6, dpi);
 
-            // Sign out button
-            let so_fill = if hov == Some(HeaderBtn::SignOut) {
-                c.hover
-            } else {
-                c.header_bg
-            };
-            let so_pen = CreatePen(PS_SOLID, 1, if hov == Some(HeaderBtn::SignOut) { c.danger } else { c.border });
-            let so_brush = CreateSolidBrush(so_fill);
-            let op = SelectObject(hdc, so_pen);
-            let ob = SelectObject(hdc, so_brush);
-            let _ = RoundRect(hdc, l.sign_out.left, l.sign_out.top, l.sign_out.right, l.sign_out.bottom, radius, radius);
-            SelectObject(hdc, op);
-            SelectObject(hdc, ob);
-            let _ = DeleteObject(so_pen);
-            let _ = DeleteObject(so_brush);
-            SetTextColor(hdc, if hov == Some(HeaderBtn::SignOut) { c.danger } else { c.muted });
-            let mut so_txt: Vec<u16> = "Sign out".encode_utf16().collect();
-            let mut so_rc = l.sign_out;
-            DrawTextW(hdc, &mut so_txt, &mut so_rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-
-            // Done primary button
-            let d_fill = if hov == Some(HeaderBtn::Done) {
-                c.primary_hover
-            } else {
-                c.primary_bg
-            };
-            let d_pen = CreatePen(PS_SOLID, 1, d_fill);
-            let d_brush = CreateSolidBrush(d_fill);
-            let op = SelectObject(hdc, d_pen);
-            let ob = SelectObject(hdc, d_brush);
-            let _ = RoundRect(hdc, l.done.left, l.done.top, l.done.right, l.done.bottom, radius, radius);
-            SelectObject(hdc, op);
-            SelectObject(hdc, ob);
-            let _ = DeleteObject(d_pen);
-            let _ = DeleteObject(d_brush);
-            SetTextColor(hdc, c.primary_fg);
-            let mut d_txt: Vec<u16> = "Done".encode_utf16().collect();
-            let mut d_rc = l.done;
-            DrawTextW(hdc, &mut d_txt, &mut d_rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            // Optional confirm ✓ button (unknown sites only, once new cookies exist)
+            if let Some(cf_rc) = l.confirm {
+                if hov == Some(HeaderBtn::Confirm) {
+                    let pen = CreatePen(PS_SOLID, 1, c.hover);
+                    let brush = CreateSolidBrush(c.hover);
+                    let op = SelectObject(hdc, pen);
+                    let ob = SelectObject(hdc, brush);
+                    let _ = RoundRect(hdc, cf_rc.left, cf_rc.top, cf_rc.right, cf_rc.bottom, radius, radius);
+                    SelectObject(hdc, op);
+                    SelectObject(hdc, ob);
+                    let _ = DeleteObject(pen);
+                    let _ = DeleteObject(brush);
+                }
+                SetTextColor(hdc, c.success);
+                let mut ok_txt: Vec<u16> = "\u{2713}".encode_utf16().collect();
+                let mut ok_rc = cf_rc;
+                DrawTextW(hdc, &mut ok_txt, &mut ok_rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            }
 
             // Close (×) button
             if hov == Some(HeaderBtn::Close) {
@@ -410,7 +603,14 @@ mod imp {
                 let _ = DeleteObject(x_pen);
                 let _ = DeleteObject(x_brush);
             }
-            SetTextColor(hdc, if hov == Some(HeaderBtn::Close) { c.text } else { c.muted });
+            SetTextColor(
+                hdc,
+                if hov == Some(HeaderBtn::Close) {
+                    c.text
+                } else {
+                    c.muted
+                },
+            );
             let mut x_txt: Vec<u16> = "\u{00D7}".encode_utf16().collect();
             let mut x_rc = l.close;
             DrawTextW(hdc, &mut x_txt, &mut x_rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
@@ -448,6 +648,7 @@ mod imp {
             unsafe {
                 while PeekMessageW(&mut msg, HWND::default(), 0, 0, PM_REMOVE).as_bool() {
                     if msg.message == WM_QUIT {
+                        PostQuitMessage(msg.wParam.0 as i32);
                         return Err("Window closed.".into());
                     }
                     let _ = TranslateMessage(&msg);
@@ -519,15 +720,80 @@ mod imp {
         out
     }
 
-    fn export_cookies_before_close(state: &WindowState) {
-        let Some(wv) = state.webview.borrow().clone() else {
+    fn cookie_manager(wv: &ICoreWebView2) -> Option<ICoreWebView2CookieManager> {
+        let wv2 = wv.cast::<ICoreWebView2_2>().ok()?;
+        unsafe { wv2.CookieManager() }.ok()
+    }
+
+    fn apply_pending_domain_clears(wv: &ICoreWebView2, clear_path: &str) {
+        if clear_path.trim().is_empty() {
+            return;
+        }
+        let path = Path::new(clear_path);
+        if !path.is_file() {
+            return;
+        }
+        let Ok(raw) = fs::read_to_string(path) else {
             return;
         };
-        let Ok(wv2) = wv.cast::<ICoreWebView2_2>() else {
+        let Ok(domains) = serde_json::from_str::<Vec<String>>(&raw) else {
+            let _ = fs::remove_file(path);
             return;
         };
-        let Ok(mgr) = (unsafe { wv2.CookieManager() }) else {
+        let Some(mgr) = cookie_manager(wv) else {
             return;
+        };
+        if domains.iter().any(|d| d == "*") {
+            if unsafe { mgr.DeleteAllCookies() }.is_ok() {
+                let _ = fs::remove_file(path);
+            }
+            return;
+        }
+        let (tx, rx) = mpsc::channel::<bool>();
+        let mgr_c = mgr.clone();
+        let doms_c = domains.clone();
+        let handler = GetCookiesCompletedHandler::create(Box::new(move |res, list_opt| {
+            let ok = if res.is_ok() {
+                if let Some(list) = list_opt.as_ref() {
+                    let mut count = 0u32;
+                    if unsafe { list.Count(&mut count) }.is_ok() {
+                        for i in 0..count {
+                            let Ok(cookie) = (unsafe { list.GetValueAtIndex(i) }) else {
+                                continue;
+                            };
+                            let mut raw_dom = PWSTR::null();
+                            if unsafe { cookie.Domain(&mut raw_dom) }.is_ok() {
+                                let dom = take_pwstr(raw_dom);
+                                if doms_c.iter().any(|suffix| domain_matches(&dom, suffix)) {
+                                    let _ = unsafe { mgr_c.DeleteCookie(&cookie) };
+                                }
+                            } else {
+                                let _ = take_pwstr(raw_dom);
+                            }
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    true
+                }
+            } else {
+                false
+            };
+            let _ = tx.send(ok);
+            Ok(())
+        }));
+        if unsafe { mgr.GetCookies(w!(""), &handler) }.is_ok()
+            && matches!(wait_with_pump(&rx, Duration::from_secs(4)), Ok(true))
+        {
+            let _ = fs::remove_file(path);
+        }
+    }
+
+    fn fetch_cookies_sync(wv: &ICoreWebView2) -> Vec<NetscapeCookie> {
+        let Some(mgr) = cookie_manager(wv) else {
+            return Vec::new();
         };
         let (tx, rx) = mpsc::channel::<Vec<NetscapeCookie>>();
         let handler = GetCookiesCompletedHandler::create(Box::new(move |res, list_opt| {
@@ -543,13 +809,104 @@ mod imp {
             Ok(())
         }));
         if unsafe { mgr.GetCookies(w!(""), &handler) }.is_err() {
+            return Vec::new();
+        }
+        wait_with_pump(&rx, Duration::from_secs(4)).unwrap_or_default()
+    }
+
+    fn export_cookies_before_close(state: &WindowState) -> bool {
+        let Some(wv) = state.webview.borrow().clone() else {
+            return false;
+        };
+        let cookies = fetch_cookies_sync(&wv);
+        if cookies.is_empty() {
+            return false;
+        }
+        let text = format_netscape_cookies(&cookies);
+        write_file_atomic(&state.out_cookies, text.as_bytes()).is_ok()
+    }
+
+    fn current_source_url(wv: &ICoreWebView2) -> String {
+        let mut raw = PWSTR::null();
+        if unsafe { wv.Source(&mut raw) }.is_ok() {
+            take_pwstr(raw)
+        } else {
+            let _ = take_pwstr(raw);
+            String::new()
+        }
+    }
+
+    fn schedule_login_check(state_rc: &Rc<WindowState>) {
+        if state_rc.closing.get() || state_rc.cookie_check_inflight.get() {
             return;
         }
-        if let Ok(cookies) = wait_with_pump(&rx, Duration::from_secs(4)) {
-            if !cookies.is_empty() {
-                let text = format_netscape_cookies(&cookies);
-                let _ = write_file_atomic(&state.out_cookies, text.as_bytes());
+        let Some(wv) = state_rc.webview.borrow().clone() else {
+            return;
+        };
+        let src = current_source_url(&wv);
+        if !src.is_empty() && is_login_or_oauth_url(&src) {
+            state_rc.stable_auth_hits.set(0);
+        }
+        let Some(mgr) = cookie_manager(&wv) else {
+            return;
+        };
+        state_rc.cookie_check_inflight.set(true);
+        let weak = Rc::downgrade(state_rc);
+        let handler = GetCookiesCompletedHandler::create(Box::new(move |res, list_opt| {
+            let Some(st) = weak.upgrade() else {
+                return Ok(());
+            };
+            st.cookie_check_inflight.set(false);
+            if st.closing.get() || res.is_err() {
+                return Ok(());
             }
+            let cookies = list_opt
+                .as_ref()
+                .map(extract_cookies_list)
+                .unwrap_or_default();
+            let cur_snap = snapshot_relevant_cookies(&cookies, &st.target);
+            let pre_snap = st.pre_snapshot.borrow().clone();
+            match &st.target {
+                SiteTarget::Known { host_suffixes, .. } => {
+                    let wv = st.webview.borrow().clone();
+                    let on_target_non_login = wv
+                        .as_ref()
+                        .map(current_source_url)
+                        .is_some_and(|u| {
+                            !u.is_empty()
+                                && !is_login_or_oauth_url(&u)
+                                && Url::parse(&u)
+                                    .ok()
+                                    .and_then(|p| p.host_str().map(str::to_string))
+                                    .is_some_and(|h| {
+                                        host_suffixes.iter().any(|s| domain_matches(&h, s))
+                                    })
+                        });
+                    if on_target_non_login && !cur_snap.is_empty() && cur_snap != pre_snap {
+                        let hits = st.stable_auth_hits.get() + 1;
+                        st.stable_auth_hits.set(hits);
+                        if hits >= 2 {
+                            // Never close controller or pump nested GetCookies inside a COM callback.
+                            *st.pending_cookies.borrow_mut() = Some(cookies);
+                            let _ = unsafe {
+                                PostMessageW(st.hwnd, WM_APP_SAVE_AND_CLOSE, WPARAM(0), LPARAM(0))
+                            };
+                        }
+                    } else {
+                        st.stable_auth_hits.set(0);
+                    }
+                }
+                SiteTarget::Other { .. } => {
+                    let has_new = !cur_snap.is_empty() && cur_snap != pre_snap;
+                    if has_new && !st.can_confirm.replace(true) {
+                        invalidate_header(&st);
+                    }
+                }
+            }
+            Ok(())
+        }));
+        if unsafe { mgr.GetCookies(w!(""), &handler) }.is_err() {
+            state_rc.cookie_check_inflight.set(false);
         }
     }
 
@@ -563,23 +920,36 @@ mod imp {
                 right: (rect.right - 1).max(1),
                 bottom: (rect.bottom - 1).max(top),
             };
-            if let Some(ctrl) = state.controller.borrow().as_ref() {
+            let ctrl = state.controller.borrow().clone();
+            if let Some(ctrl) = ctrl {
                 let _ = unsafe { ctrl.SetBounds(bounds) };
             }
         }
     }
 
-    fn close_window(state: &WindowState, sign_out: bool) {
+    fn close_window(state: &WindowState, save_cookies: bool) {
         if state.closing.replace(true) {
             return;
         }
-        if sign_out {
-            state.signed_out.set(true);
-            state.signed_out_flag.set(true);
-        } else {
-            export_cookies_before_close(state);
+        state.closing_flag.set(true);
+        if save_cookies {
+            let pending = state.pending_cookies.borrow_mut().take();
+            let saved = if let Some(cookies) = pending {
+                if cookies.is_empty() {
+                    false
+                } else {
+                    let text = format_netscape_cookies(&cookies);
+                    write_file_atomic(&state.out_cookies, text.as_bytes()).is_ok()
+                }
+            } else {
+                export_cookies_before_close(state)
+            };
+            if saved {
+                state.saved_flag.set(true);
+            }
         }
-        if let Some(ctrl) = state.controller.borrow_mut().take() {
+        let ctrl = state.controller.borrow_mut().take();
+        if let Some(ctrl) = ctrl {
             let _ = unsafe { ctrl.Close() };
         }
         let _ = state.webview.borrow_mut().take();
@@ -594,11 +964,27 @@ mod imp {
     ) -> LRESULT {
         let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const WindowState;
         if !ptr.is_null() {
-            let state = unsafe { &*ptr };
+            // Keep WindowState alive across synchronous DestroyWindow -> WM_DESTROY inside wndproc.
+            unsafe { Rc::increment_strong_count(ptr) };
+            let state_rc = unsafe { Rc::from_raw(ptr) };
+            let state = &*state_rc;
             match msg {
                 WM_SIZE => {
                     resize_controller(state);
                     invalidate_header(state);
+                    return LRESULT(0);
+                }
+                WM_SETFOCUS => {
+                    let ctrl = state.controller.borrow().clone();
+                    if let Some(ctrl) = ctrl {
+                        let _ =
+                            unsafe { ctrl.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC) };
+                    }
+                    return LRESULT(0);
+                }
+                WM_DPICHANGED => {
+                    let new_dpi = (wparam.0 & 0xFFFF) as i32;
+                    update_dpi_metrics(state, new_dpi);
                     return LRESULT(0);
                 }
                 WM_PAINT => {
@@ -615,8 +1001,7 @@ mod imp {
                             let mut cr = RECT::default();
                             let _ = unsafe { GetClientRect(hwnd, &mut cr) };
                             if state.owner.is_some()
-                                || hit_test_header(cr.right, hh, state.dpi.get(), pt.x, pt.y)
-                                    .is_some()
+                                || hit_test_header(state, cr.right, pt.x, pt.y).is_some()
                             {
                                 return LRESULT(HTCLIENT as isize);
                             }
@@ -638,7 +1023,7 @@ mod imp {
                     let my = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
                     let mut cr = RECT::default();
                     let _ = unsafe { GetClientRect(hwnd, &mut cr) };
-                    let next = hit_test_header(cr.right, state.header_h.get(), state.dpi.get(), mx, my);
+                    let next = hit_test_header(state, cr.right, mx, my);
                     if next != state.hovered.get() {
                         state.hovered.set(next);
                         invalidate_header(state);
@@ -657,12 +1042,10 @@ mod imp {
                     let my = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
                     let mut cr = RECT::default();
                     let _ = unsafe { GetClientRect(hwnd, &mut cr) };
-                    if let Some(btn) =
-                        hit_test_header(cr.right, state.header_h.get(), state.dpi.get(), mx, my)
-                    {
+                    if let Some(btn) = hit_test_header(state, cr.right, mx, my) {
                         match btn {
-                            HeaderBtn::SignOut => close_window(state, true),
-                            HeaderBtn::Done | HeaderBtn::Close => close_window(state, false),
+                            HeaderBtn::Confirm => close_window(state, true),
+                            HeaderBtn::Close => close_window(state, false),
                         }
                     }
                     return LRESULT(0);
@@ -673,46 +1056,67 @@ mod imp {
                         return LRESULT(0);
                     }
                 }
+                WM_APP_SAVE_AND_CLOSE => {
+                    close_window(state, true);
+                    return LRESULT(0);
+                }
+                WM_APP_CANCEL_AND_CLOSE => {
+                    close_window(state, false);
+                    return LRESULT(0);
+                }
                 WM_TIMER => {
-                    if let Some(owner) = state.owner {
-                        if !unsafe { IsWindow(owner) }.as_bool() {
-                            let _ = unsafe { PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0)) };
-                        } else if unsafe { IsIconic(owner) }.as_bool() {
-                            if !state.owner_hidden.replace(true) {
-                                let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
-                            }
-                        } else {
-                            if state.owner_hidden.replace(false) {
-                                let _ = unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
-                            }
-                            let dpi = unsafe { GetDpiForWindow(owner) }.max(96) as i32;
-                            let next = compute_in_owner_rect(owner, dpi);
-                            if next != state.last_rect.get() {
-                                state.last_rect.set(next);
-                                let _ = unsafe {
-                                    SetWindowPos(
-                                        hwnd,
-                                        HWND::default(),
-                                        next.0,
-                                        next.1,
-                                        next.2,
-                                        next.3,
-                                        SWP_NOZORDER | SWP_NOACTIVATE,
-                                    )
-                                };
+                    if wparam.0 == TIMER_OWNER_TRACK {
+                        if let Some(owner) = state.owner {
+                            if !unsafe { IsWindow(owner) }.as_bool() {
+                                let _ = unsafe { PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0)) };
+                            } else if unsafe { IsIconic(owner) }.as_bool() {
+                                if !state.owner_hidden.replace(true) {
+                                    let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
+                                }
+                            } else {
+                                if state.owner_hidden.replace(false) {
+                                    let _ = unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
+                                }
+                                let dpi = unsafe { GetDpiForWindow(owner) }.max(96) as i32;
+                                update_dpi_metrics(state, dpi);
+                                let next = compute_in_owner_rect(owner, dpi);
+                                if next != state.last_rect.get() {
+                                    state.last_rect.set(next);
+                                    let _ = unsafe {
+                                        SetWindowPos(
+                                            hwnd,
+                                            HWND::default(),
+                                            next.0,
+                                            next.1,
+                                            next.2,
+                                            next.3,
+                                            SWP_NOZORDER | SWP_NOACTIVATE,
+                                        )
+                                    };
+                                }
                             }
                         }
+                    } else if wparam.0 == TIMER_LOGIN_POLL {
+                        schedule_login_check(&state_rc);
                     }
                     return LRESULT(0);
                 }
                 WM_CLOSE => {
-                    close_window(state, state.signed_out.get());
+                    close_window(state, false);
                     return LRESULT(0);
                 }
                 WM_DESTROY => {
-                    let _ = unsafe { KillTimer(hwnd, 1) };
-                    let _ = unsafe { DeleteObject(state.font_title) };
-                    let _ = unsafe { DeleteObject(state.font_btn) };
+                    state.closing.set(true);
+                    state.closing_flag.set(true);
+                    let ctrl = state.controller.borrow_mut().take();
+                    if let Some(ctrl) = ctrl {
+                        let _ = unsafe { ctrl.Close() };
+                    }
+                    let _ = state.webview.borrow_mut().take();
+                    let _ = unsafe { KillTimer(hwnd, TIMER_OWNER_TRACK) };
+                    let _ = unsafe { KillTimer(hwnd, TIMER_LOGIN_POLL) };
+                    let _ = unsafe { DeleteObject(state.font_title.get()) };
+                    let _ = unsafe { DeleteObject(state.font_btn.get()) };
                     unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) };
                     let _ = unsafe { Rc::from_raw(ptr) };
                     unsafe { PostQuitMessage(0) };
@@ -731,6 +1135,7 @@ mod imp {
         dark: bool,
         owner_hwnd: u64,
         site_name: &str,
+        clear_domains_path: &str,
     ) -> Result<bool, String> {
         let profile_path = PathBuf::from(profile_dir);
         fs::create_dir_all(&profile_path)
@@ -753,7 +1158,8 @@ mod imp {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         }
 
-        let signed_out_flag = Rc::new(Cell::new(false));
+        let saved_flag = Rc::new(Cell::new(false));
+        let closing_flag = Rc::new(Cell::new(false));
         let res = (|| -> Result<(), String> {
             let hinst = unsafe { GetModuleHandleW(None) }
                 .map_err(|e| format!("GetModuleHandleW failed: {}", e))?;
@@ -791,15 +1197,15 @@ mod imp {
             } else {
                 let sw = unsafe { GetSystemMetrics(SM_CXSCREEN) };
                 let sh = unsafe { GetSystemMetrics(SM_CYSCREEN) };
-                let pw = 900.min((sw - 40).max(460));
-                let ph = 640.min((sh - 60).max(420));
+                let pw = 820.min((sw - 40).max(460));
+                let ph = 620.min((sh - 60).max(420));
                 (
                     ((sw - pw) / 2).max(20),
                     ((sh - ph) / 2).max(20),
                     pw,
                     ph,
-                    WS_OVERLAPPEDWINDOW | WS_VISIBLE,
-                    WINDOW_EX_STYLE::default(),
+                    WS_POPUP | WS_CLIPCHILDREN | WS_VISIBLE | WS_THICKFRAME,
+                    WS_EX_TOOLWINDOW,
                     HWND::default(),
                 )
             };
@@ -831,7 +1237,6 @@ mod imp {
                 format!("Failed to create sign-in popup: {}", e)
             })?;
 
-            // Enable native Windows 11 rounded corners + dark frame where supported.
             unsafe {
                 let pref = DWMWCP_ROUND;
                 let _ = DwmSetWindowAttribute(
@@ -851,43 +1256,14 @@ mod imp {
 
             let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96) as i32;
             let header_h = scale_px(42, dpi).max(38);
-            let font_name = to_wide("Segoe UI");
-            let font_title = unsafe {
-                CreateFontW(
-                    -scale_px(13, dpi),
-                    0,
-                    0,
-                    0,
-                    FW_BOLD.0 as i32,
-                    0,
-                    0,
-                    0,
-                    DEFAULT_CHARSET.0 as u32,
-                    OUT_DEFAULT_PRECIS.0 as u32,
-                    CLIP_DEFAULT_PRECIS.0 as u32,
-                    CLEARTYPE_QUALITY.0 as u32,
-                    (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32,
-                    PCWSTR::from_raw(font_name.as_ptr()),
-                )
+            let (font_title, font_btn) = create_header_fonts(dpi);
+
+            let nav_target = if initial_url.trim().is_empty() {
+                "https://accounts.pixiv.net/login"
+            } else {
+                initial_url.trim()
             };
-            let font_btn = unsafe {
-                CreateFontW(
-                    -scale_px(12, dpi),
-                    0,
-                    0,
-                    0,
-                    FW_SEMIBOLD.0 as i32,
-                    0,
-                    0,
-                    0,
-                    DEFAULT_CHARSET.0 as u32,
-                    OUT_DEFAULT_PRECIS.0 as u32,
-                    CLIP_DEFAULT_PRECIS.0 as u32,
-                    CLEARTYPE_QUALITY.0 as u32,
-                    (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32,
-                    PCWSTR::from_raw(font_name.as_ptr()),
-                )
-            };
+            let target = classify_target(nav_target);
 
             let state = Rc::new(WindowState {
                 hwnd,
@@ -896,22 +1272,28 @@ mod imp {
                 webview: RefCell::new(None),
                 out_cookies: PathBuf::from(out_cookies),
                 site_title,
+                target,
                 dark,
                 header_h: Cell::new(header_h),
                 dpi: Cell::new(dpi),
-                font_title,
-                font_btn,
+                font_title: Cell::new(font_title),
+                font_btn: Cell::new(font_btn),
                 hovered: Cell::new(None),
                 tracking_leave: Cell::new(false),
                 closing: Cell::new(false),
-                signed_out: Cell::new(false),
-                signed_out_flag: Rc::clone(&signed_out_flag),
+                saved_flag: Rc::clone(&saved_flag),
+                closing_flag: Rc::clone(&closing_flag),
+                can_confirm: Cell::new(false),
+                pre_snapshot: RefCell::new(Vec::new()),
+                pending_cookies: RefCell::new(None),
+                stable_auth_hits: Cell::new(0),
+                cookie_check_inflight: Cell::new(false),
                 last_rect: Cell::new((x, y, win_w, win_h)),
                 owner_hidden: Cell::new(false),
             });
             unsafe {
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, Rc::into_raw(Rc::clone(&state)) as isize);
-                let _ = SetTimer(hwnd, 1, 50, None);
+                let _ = SetTimer(hwnd, TIMER_OWNER_TRACK, 50, None);
                 let _ = ShowWindow(hwnd, SW_SHOW);
                 let _ = UpdateWindow(hwnd);
             }
@@ -944,7 +1326,23 @@ mod imp {
                     "Microsoft Edge WebView2 Runtime is required for built-in sign-in.".into(),
                 );
             }
-            let env = wait_with_pump(&env_rx, Duration::from_secs(20))??;
+            let env = match wait_with_pump(&env_rx, Duration::from_secs(20)) {
+                Ok(inner) => {
+                    if closing_flag.get() || !unsafe { IsWindow(hwnd) }.as_bool() {
+                        let _ = unsafe { DeleteObject(bg_brush) };
+                        return Ok(());
+                    }
+                    inner?
+                }
+                Err(_) if closing_flag.get() => {
+                    let _ = unsafe { DeleteObject(bg_brush) };
+                    return Ok(());
+                }
+                Err(e) => {
+                    let _ = unsafe { DeleteObject(bg_brush) };
+                    return Err(e);
+                }
+            };
 
             let (ctrl_tx, ctrl_rx) = mpsc::channel::<Result<ICoreWebView2Controller, String>>();
             let ctrl_handler =
@@ -959,23 +1357,116 @@ mod imp {
                 }));
             unsafe { env.CreateCoreWebView2Controller(hwnd, &ctrl_handler) }
                 .map_err(|e| format!("Failed to create WebView2 controller: {}", e))?;
-            let controller = wait_with_pump(&ctrl_rx, Duration::from_secs(20))??;
+            let controller = match wait_with_pump(&ctrl_rx, Duration::from_secs(20)) {
+                Ok(inner) => {
+                    if closing_flag.get() || !unsafe { IsWindow(hwnd) }.as_bool() {
+                        if let Ok(ctrl) = inner {
+                            let _ = unsafe { ctrl.Close() };
+                        }
+                        let _ = unsafe { DeleteObject(bg_brush) };
+                        return Ok(());
+                    }
+                    inner?
+                }
+                Err(_) if closing_flag.get() => {
+                    let _ = unsafe { DeleteObject(bg_brush) };
+                    return Ok(());
+                }
+                Err(e) => {
+                    let _ = unsafe { DeleteObject(bg_brush) };
+                    return Err(e);
+                }
+            };
             let webview = unsafe { controller.CoreWebView2() }
                 .map_err(|e| format!("Failed to access WebView2 instance: {}", e))?;
 
-            *state.controller.borrow_mut() = Some(controller);
+            // Eliminate bright white flash on dark mode open and hint site color scheme.
+            if let Ok(ctrl2) = controller.cast::<ICoreWebView2Controller2>() {
+                let bg = COREWEBVIEW2_COLOR {
+                    A: 255,
+                    R: c.header_rgb.0,
+                    G: c.header_rgb.1,
+                    B: c.header_rgb.2,
+                };
+                let _ = unsafe { ctrl2.SetDefaultBackgroundColor(bg) };
+            }
+            if let Ok(wv13) = webview.cast::<ICoreWebView2_13>() {
+                if let Ok(profile) = unsafe { wv13.Profile() } {
+                    let scheme = if dark {
+                        COREWEBVIEW2_PREFERRED_COLOR_SCHEME_DARK
+                    } else {
+                        COREWEBVIEW2_PREFERRED_COLOR_SCHEME_LIGHT
+                    };
+                    let _ = unsafe { profile.SetPreferredColorScheme(scheme) };
+                }
+            }
+
+            // Route Esc inside Chromium back to host cancel path.
+            let weak_accel = Rc::downgrade(&state);
+            let mut accel_tok = EventRegistrationToken::default();
+            let accel_handler = AcceleratorKeyPressedEventHandler::create(Box::new(move |_, args| {
+                let Some(st) = weak_accel.upgrade() else {
+                    return Ok(());
+                };
+                let Some(args) = args else {
+                    return Ok(());
+                };
+                let mut kind = COREWEBVIEW2_KEY_EVENT_KIND::default();
+                let mut vk = 0u32;
+                if unsafe { args.KeyEventKind(&mut kind) }.is_ok()
+                    && kind == COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN
+                    && unsafe { args.VirtualKey(&mut vk) }.is_ok()
+                    && vk == VK_ESCAPE.0 as u32
+                {
+                    let _ = unsafe { args.SetHandled(true) };
+                    let _ = unsafe {
+                        PostMessageW(st.hwnd, WM_APP_CANCEL_AND_CLOSE, WPARAM(0), LPARAM(0))
+                    };
+                }
+                Ok(())
+            }));
+            let _ = unsafe { controller.add_AcceleratorKeyPressed(&accel_handler, &mut accel_tok) };
+
+            *state.controller.borrow_mut() = Some(controller.clone());
             *state.webview.borrow_mut() = Some(webview.clone());
             resize_controller(&state);
 
-            let nav_target = if initial_url.trim().is_empty() {
-                "https://accounts.pixiv.net/login"
-            } else {
-                initial_url.trim()
-            };
+            // Apply queued sign-outs inside WebView2 CookieManager BEFORE navigating.
+            apply_pending_domain_clears(&webview, clear_domains_path);
+            if closing_flag.get() || !unsafe { IsWindow(hwnd) }.as_bool() {
+                let _ = unsafe { DeleteObject(bg_brush) };
+                return Ok(());
+            }
+
+            // Snapshot cookies prior to navigation so stale cookies never trigger auto-close.
+            let pre_cookies = fetch_cookies_sync(&webview);
+            if closing_flag.get() || !unsafe { IsWindow(hwnd) }.as_bool() {
+                let _ = unsafe { DeleteObject(bg_brush) };
+                return Ok(());
+            }
+            *state.pre_snapshot.borrow_mut() =
+                snapshot_relevant_cookies(&pre_cookies, &state.target);
+
+            let weak_nav = Rc::downgrade(&state);
+            let mut nav_tok = EventRegistrationToken::default();
+            let nav_handler = NavigationCompletedEventHandler::create(Box::new(move |_, _| {
+                if let Some(st) = weak_nav.upgrade() {
+                    schedule_login_check(&st);
+                }
+                Ok(())
+            }));
+            let _ = unsafe { webview.add_NavigationCompleted(&nav_handler, &mut nav_tok) };
+
             let nav_w = to_wide(nav_target);
             let _ = unsafe { webview.Navigate(PCWSTR::from_raw(nav_w.as_ptr())) };
+            let _ = unsafe { controller.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC) };
+            let _ = unsafe { SetTimer(hwnd, TIMER_LOGIN_POLL, 700, None) };
 
             drop(state);
+            if closing_flag.get() || !unsafe { IsWindow(hwnd) }.as_bool() {
+                let _ = unsafe { DeleteObject(bg_brush) };
+                return Ok(());
+            }
             let mut msg = MSG::default();
             while unsafe { GetMessageW(&mut msg, HWND::default(), 0, 0) }.0 > 0 {
                 unsafe {
@@ -989,6 +1480,6 @@ mod imp {
 
         unsafe { CoUninitialize() };
         drop(lib);
-        res.map(|()| signed_out_flag.get())
+        res.map(|()| saved_flag.get())
     }
 }

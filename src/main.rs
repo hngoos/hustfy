@@ -28,6 +28,7 @@ fn main() -> iced::Result {
             .and_then(|s| s.parse().ok())
             .unwrap_or(0);
         let site_name = args.get(pos + 6).map(String::as_str).unwrap_or("");
+        let clear_domains_path = args.get(pos + 7).map(String::as_str).unwrap_or("");
         let code = signin_webview::run_signin_window(
             initial_url,
             profile_dir,
@@ -35,6 +36,7 @@ fn main() -> iced::Result {
             dark,
             owner_hwnd,
             site_name,
+            clear_domains_path,
         );
         std::process::exit(code);
     }

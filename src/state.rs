@@ -855,13 +855,41 @@ impl AppCore {
 
         let _ = fs::create_dir_all(&app_data_dir);
         let config_path = app_data_dir.join("config.json");
-        let config = fs::read_to_string(&config_path)
+        let mut config = fs::read_to_string(&config_path)
             .ok()
             .and_then(|s| serde_json::from_str::<AppConfig>(&s).ok())
             .map(AppConfig::normalize)
             .unwrap_or_default();
 
         let _ = fs::create_dir_all(&config.download_dir);
+        let managed_cookies = app_data_dir.join("session_cookies.txt");
+        let mut config_changed = false;
+        match config.cookies_file.as_deref() {
+            Some(p) if Path::new(p).is_file() => {}
+            Some(_) => {
+                if managed_cookies.is_file()
+                    && crate::downloader::validate_cookies_file(&managed_cookies).is_ok()
+                {
+                    config.cookies_file = Some(managed_cookies.to_string_lossy().to_string());
+                } else {
+                    config.cookies_file = None;
+                }
+                config_changed = true;
+            }
+            None => {
+                if managed_cookies.is_file()
+                    && crate::downloader::validate_cookies_file(&managed_cookies).is_ok()
+                {
+                    config.cookies_file = Some(managed_cookies.to_string_lossy().to_string());
+                    config_changed = true;
+                }
+            }
+        }
+        if config_changed {
+            if let Ok(json) = serde_json::to_string_pretty(&config) {
+                let _ = write_file_atomic(&config_path, json.as_bytes());
+            }
+        }
         crate::downloader::set_active_cookies_path(
             config.cookies_file.as_deref().map(PathBuf::from),
         );
