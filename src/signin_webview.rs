@@ -4,8 +4,10 @@ pub fn run_signin_window(
     _profile_dir: &str,
     _out_cookies: &str,
     _dark: bool,
+    _owner_hwnd: u64,
+    _site_name: &str,
 ) -> i32 {
-    eprintln!("Built-in sign-in window is currently supported on Windows only.");
+    eprintln!("Built-in sign-in popup is currently supported on Windows only.");
     1
 }
 
@@ -15,9 +17,12 @@ pub fn run_signin_window(
     profile_dir: &str,
     out_cookies: &str,
     dark: bool,
+    owner_hwnd: u64,
+    site_name: &str,
 ) -> i32 {
-    match imp::run(initial_url, profile_dir, out_cookies, dark) {
-        Ok(()) => 0,
+    match imp::run(initial_url, profile_dir, out_cookies, dark, owner_hwnd, site_name) {
+        Ok(true) => 2,  // Signed out
+        Ok(false) => 0, // Saved / closed normally
         Err(e) => {
             eprintln!("{}", e);
             1
@@ -45,21 +50,40 @@ mod imp {
         CreateCoreWebView2EnvironmentCompletedHandler, GetCookiesCompletedHandler,
     };
     use windows::core::{w, Interface, HRESULT, PCWSTR, PWSTR};
-    use windows::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, RECT, WPARAM};
-    use windows::Win32::Graphics::Gdi::{CreateSolidBrush, DeleteObject, UpdateWindow};
+    use windows::Win32::Foundation::{BOOL, COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+    use windows::Win32::Graphics::Dwm::{
+        DwmSetWindowAttribute, DWMWCP_ROUND, DWMWA_USE_IMMERSIVE_DARK_MODE,
+        DWMWA_WINDOW_CORNER_PREFERENCE,
+    };
+    use windows::Win32::Graphics::Gdi::{
+        BeginPaint, CreateFontW, CreatePen, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint,
+        FillRect, InvalidateRect, LineTo, MoveToEx, RoundRect, ScreenToClient, SelectObject,
+        SetBkMode, SetTextColor, UpdateWindow, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
+        DEFAULT_CHARSET, DEFAULT_PITCH, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_SINGLELINE,
+        DT_VCENTER, FF_DONTCARE, FW_BOLD, FW_SEMIBOLD, HFONT, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
+        PS_SOLID, TRANSPARENT,
+    };
     use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::HiDpi::{
-        SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+        GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+    };
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect,
-        GetMessageW, GetSystemMetrics, GetWindowLongPtrW, LoadCursorW, MsgWaitForMultipleObjects,
-        PeekMessageW, PostQuitMessage, RegisterClassW, SetWindowLongPtrW, ShowWindow,
-        TranslateMessage, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, IDC_ARROW, MSG,
-        PM_REMOVE, QS_ALLINPUT, SM_CXSCREEN, SM_CYSCREEN, SW_SHOW, WINDOW_EX_STYLE, WM_CLOSE,
-        WM_DESTROY, WM_QUIT, WM_SIZE, WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+        GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, IsWindow, KillTimer,
+        LoadCursorW, MsgWaitForMultipleObjects, PeekMessageW, PostMessageW, PostQuitMessage,
+        RegisterClassW, SetTimer, SetWindowLongPtrW, ShowWindow, TranslateMessage, CS_HREDRAW,
+        CS_VREDRAW, GWLP_USERDATA, HTCLIENT, HTCAPTION, IDC_ARROW, MSG, PM_REMOVE, QS_ALLINPUT,
+        SM_CXSCREEN, SM_CYSCREEN, SW_SHOW, WINDOW_EX_STYLE, WM_CLOSE, WM_DESTROY, WM_KEYDOWN,
+        WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST, WM_PAINT, WM_QUIT, WM_SIZE,
+        WM_TIMER, WNDCLASSW, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW, WS_OVERLAPPEDWINDOW, WS_POPUP,
+        WS_VISIBLE,
     };
+
+    const WM_MOUSELEAVE: u32 = 0x02A3;
 
     type CreateEnvFn = unsafe extern "system" fn(
         browser_executable_folder: PCWSTR,
@@ -68,12 +92,78 @@ mod imp {
         environment_created_handler: *mut c_void,
     ) -> HRESULT;
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum HeaderBtn {
+        SignOut,
+        Done,
+        Close,
+    }
+
+    struct HeaderLayout {
+        sign_out: RECT,
+        done: RECT,
+        close: RECT,
+        title: RECT,
+    }
+
+    struct ThemeColors {
+        header_bg: COLORREF,
+        border: COLORREF,
+        text: COLORREF,
+        muted: COLORREF,
+        hover: COLORREF,
+        primary_bg: COLORREF,
+        primary_fg: COLORREF,
+        primary_hover: COLORREF,
+        danger: COLORREF,
+    }
+
+    fn colors(dark: bool) -> ThemeColors {
+        // COLORREF is 0x00BBGGRR
+        if dark {
+            ThemeColors {
+                header_bg: COLORREF(0x0014_1414),
+                border: COLORREF(0x002E_2A2A),
+                text: COLORREF(0x00F5_F4F4),
+                muted: COLORREF(0x0093_8A8A),
+                hover: COLORREF(0x0025_2222),
+                primary_bg: COLORREF(0x00F5_F4F4),
+                primary_fg: COLORREF(0x000A_0A0A),
+                primary_hover: COLORREF(0x00E0_DCDC),
+                danger: COLORREF(0x0073_73E5),
+            }
+        } else {
+            ThemeColors {
+                header_bg: COLORREF(0x00F8_F7F7),
+                border: COLORREF(0x00D8_D4D4),
+                text: COLORREF(0x0011_1111),
+                muted: COLORREF(0x0063_5A5A),
+                hover: COLORREF(0x00EB_E8E8),
+                primary_bg: COLORREF(0x0011_1111),
+                primary_fg: COLORREF(0x00FF_FFFF),
+                primary_hover: COLORREF(0x002E_2A2A),
+                danger: COLORREF(0x0018_23B4),
+            }
+        }
+    }
+
     struct WindowState {
         hwnd: HWND,
+        owner: Option<HWND>,
         controller: RefCell<Option<ICoreWebView2Controller>>,
         webview: RefCell<Option<ICoreWebView2>>,
         out_cookies: PathBuf,
+        site_title: String,
+        dark: bool,
+        header_h: Cell<i32>,
+        dpi: Cell<i32>,
+        font_title: HFONT,
+        font_btn: HFONT,
+        hovered: Cell<Option<HeaderBtn>>,
+        tracking_leave: Cell<bool>,
         closing: Cell<bool>,
+        signed_out: Cell<bool>,
+        signed_out_flag: Rc<Cell<bool>>,
     }
 
     fn to_wide(s: &str) -> Vec<u16> {
@@ -98,7 +188,6 @@ mod imp {
                         return Some(rel);
                     }
                 }
-                // Dev fallback: target\{debug,release}\build\webview2-com-sys-*\out\x64\WebView2Loader.dll
                 let build_dir = dir.join("build");
                 if let Ok(entries) = fs::read_dir(&build_dir) {
                     for e in entries.flatten() {
@@ -108,6 +197,16 @@ mod imp {
                             if cand.is_file() {
                                 return Some(cand);
                             }
+                        } else if name == "webview2-com-sys" {
+                            if let Ok(hashes) = fs::read_dir(e.path()) {
+                                for h in hashes.flatten() {
+                                    let cand =
+                                        h.path().join("out").join("x64").join("WebView2Loader.dll");
+                                    if cand.is_file() {
+                                        return Some(cand);
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -116,57 +215,205 @@ mod imp {
         None
     }
 
-    fn launcher_html(dark: bool) -> String {
-        let (bg, fg, card, border, muted, accent, accent_fg) = if dark {
-            (
-                "#0A0A0A", "#F4F4F5", "#141414", "#262626", "#8A8A93", "#F4F4F5", "#0A0A0A",
-            )
-        } else {
-            (
-                "#FFFFFF", "#111111", "#F7F7F8", "#E2E2E6", "#5A5A63", "#111111", "#FFFFFF",
-            )
+    fn scale_px(px: i32, dpi: i32) -> i32 {
+        (px * dpi + 48) / 96
+    }
+
+    fn header_layout(client_w: i32, header_h: i32, dpi: i32) -> HeaderLayout {
+        let pad_x = scale_px(12, dpi);
+        let gap = scale_px(6, dpi);
+        let btn_h = scale_px(26, dpi).min(header_h - 8);
+        let btn_y = (header_h - btn_h) / 2;
+
+        let close_w = scale_px(28, dpi);
+        let done_w = scale_px(56, dpi);
+        let sign_out_w = scale_px(66, dpi);
+
+        let close_right = client_w - pad_x;
+        let close = RECT {
+            left: close_right - close_w,
+            top: btn_y,
+            right: close_right,
+            bottom: btn_y + btn_h,
         };
-        format!(
-            r#"<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<title>Hustfy Sign in</title>
-<style>
-  * {{ box-sizing: border-box; font-family: "Segoe UI", system-ui, sans-serif; }}
-  body {{ margin: 0; background: {bg}; color: {fg}; padding: 42px 32px; display: flex; justify-content: center; }}
-  .wrap {{ width: 100%; max-width: 680px; }}
-  h1 {{ font-size: 22px; margin: 0 0 8px; }}
-  p {{ margin: 0 0 24px; color: {muted}; font-size: 13.5px; line-height: 1.5; }}
-  .grid {{ display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 10px; margin-bottom: 24px; }}
-  a.card {{ display: block; text-decoration: none; color: {fg}; background: {card}; border: 1px solid {border}; border-radius: 8px; padding: 14px 16px; font-weight: 600; font-size: 13.5px; text-align: center; }}
-  a.card:hover {{ border-color: {fg}; }}
-  form {{ display: flex; gap: 8px; }}
-  input {{ flex: 1; background: {card}; color: {fg}; border: 1px solid {border}; border-radius: 7px; padding: 10px 12px; font-size: 13px; }}
-  button {{ background: {accent}; color: {accent_fg}; border: none; border-radius: 7px; padding: 10px 18px; font-weight: 600; font-size: 13px; cursor: pointer; }}
-</style>
-</head>
-<body>
-  <div class="wrap">
-    <h1>Sign in to download advanced links</h1>
-    <p>Choose a site below, sign in normally, then close this window. Hustfy saves your session locally so you won't need to sign in again.</p>
-    <div class="grid">
-      <a class="card" href="https://accounts.pixiv.net/login">Pixiv</a>
-      <a class="card" href="https://x.com/i/flow/login">X / Twitter</a>
-      <a class="card" href="https://www.tiktok.com/login">TikTok</a>
-      <a class="card" href="https://www.instagram.com/accounts/login/">Instagram</a>
-      <a class="card" href="https://www.reddit.com/login/">Reddit</a>
-      <a class="card" href="https://accounts.google.com/ServiceLogin?service=youtube&continue=https://www.youtube.com/">YouTube</a>
-      <a class="card" href="https://accounts.google.com/ServiceLogin?continue=https://drive.google.com/">Google Drive</a>
-    </div>
-    <form onsubmit="var v=document.getElementById('u').value.trim(); if(!v) return false; if(!/^https?:\/\//i.test(v)) v='https://'+v; location.href=v; return false;">
-      <input id="u" placeholder="Or enter another website URL (e.g. https://...)" />
-      <button type="submit">Go</button>
-    </form>
-  </div>
-</body>
-</html>"#
-        )
+        let done = RECT {
+            left: close.left - gap - done_w,
+            top: btn_y,
+            right: close.left - gap,
+            bottom: btn_y + btn_h,
+        };
+        let sign_out = RECT {
+            left: done.left - gap - sign_out_w,
+            top: btn_y,
+            right: done.left - gap,
+            bottom: btn_y + btn_h,
+        };
+        let title = RECT {
+            left: pad_x + scale_px(2, dpi),
+            top: 0,
+            right: (sign_out.left - gap).max(pad_x),
+            bottom: header_h,
+        };
+        HeaderLayout {
+            sign_out,
+            done,
+            close,
+            title,
+        }
+    }
+
+    fn pt_in_rect(r: &RECT, x: i32, y: i32) -> bool {
+        x >= r.left && x < r.right && y >= r.top && y < r.bottom
+    }
+
+    fn hit_test_header(client_w: i32, header_h: i32, dpi: i32, x: i32, y: i32) -> Option<HeaderBtn> {
+        let l = header_layout(client_w, header_h, dpi);
+        if pt_in_rect(&l.close, x, y) {
+            Some(HeaderBtn::Close)
+        } else if pt_in_rect(&l.done, x, y) {
+            Some(HeaderBtn::Done)
+        } else if pt_in_rect(&l.sign_out, x, y) {
+            Some(HeaderBtn::SignOut)
+        } else {
+            None
+        }
+    }
+
+    fn paint_header(state: &WindowState) {
+        let mut ps = PAINTSTRUCT::default();
+        let hdc = unsafe { BeginPaint(state.hwnd, &mut ps) };
+        if hdc.is_invalid() {
+            return;
+        }
+        let mut cr = RECT::default();
+        let _ = unsafe { GetClientRect(state.hwnd, &mut cr) };
+        let w = cr.right;
+        let h = cr.bottom;
+        let hh = state.header_h.get();
+        let dpi = state.dpi.get();
+        let c = colors(state.dark);
+        let l = header_layout(w, hh, dpi);
+        let hov = state.hovered.get();
+
+        unsafe {
+            // Fill header strip and outer frame background
+            let hdr_brush = CreateSolidBrush(c.header_bg);
+            FillRect(
+                hdc,
+                &RECT {
+                    left: 0,
+                    top: 0,
+                    right: w,
+                    bottom: h,
+                },
+                hdr_brush,
+            );
+            let _ = DeleteObject(hdr_brush);
+
+            let border_pen = CreatePen(PS_SOLID, 1, c.border);
+            let old_pen = SelectObject(hdc, border_pen);
+            // Bottom divider under header
+            let _ = MoveToEx(hdc, 0, hh - 1, None);
+            let _ = LineTo(hdc, w, hh - 1);
+            // Outer 1px border around popup
+            let _ = MoveToEx(hdc, 0, 0, None);
+            let _ = LineTo(hdc, w - 1, 0);
+            let _ = LineTo(hdc, w - 1, h - 1);
+            let _ = LineTo(hdc, 0, h - 1);
+            let _ = LineTo(hdc, 0, 0);
+            SelectObject(hdc, old_pen);
+            let _ = DeleteObject(border_pen);
+
+            let _ = SetBkMode(hdc, TRANSPARENT);
+            let old_font = SelectObject(hdc, state.font_title);
+            SetTextColor(hdc, c.text);
+            let mut title_w: Vec<u16> = state.site_title.encode_utf16().collect();
+            let mut title_rc = l.title;
+            DrawTextW(
+                hdc,
+                &mut title_w,
+                &mut title_rc,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+
+            SelectObject(hdc, state.font_btn);
+            let radius = scale_px(6, dpi);
+
+            // Sign out button
+            let so_fill = if hov == Some(HeaderBtn::SignOut) {
+                c.hover
+            } else {
+                c.header_bg
+            };
+            let so_pen = CreatePen(PS_SOLID, 1, if hov == Some(HeaderBtn::SignOut) { c.danger } else { c.border });
+            let so_brush = CreateSolidBrush(so_fill);
+            let op = SelectObject(hdc, so_pen);
+            let ob = SelectObject(hdc, so_brush);
+            let _ = RoundRect(hdc, l.sign_out.left, l.sign_out.top, l.sign_out.right, l.sign_out.bottom, radius, radius);
+            SelectObject(hdc, op);
+            SelectObject(hdc, ob);
+            let _ = DeleteObject(so_pen);
+            let _ = DeleteObject(so_brush);
+            SetTextColor(hdc, if hov == Some(HeaderBtn::SignOut) { c.danger } else { c.muted });
+            let mut so_txt: Vec<u16> = "Sign out".encode_utf16().collect();
+            let mut so_rc = l.sign_out;
+            DrawTextW(hdc, &mut so_txt, &mut so_rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+            // Done primary button
+            let d_fill = if hov == Some(HeaderBtn::Done) {
+                c.primary_hover
+            } else {
+                c.primary_bg
+            };
+            let d_pen = CreatePen(PS_SOLID, 1, d_fill);
+            let d_brush = CreateSolidBrush(d_fill);
+            let op = SelectObject(hdc, d_pen);
+            let ob = SelectObject(hdc, d_brush);
+            let _ = RoundRect(hdc, l.done.left, l.done.top, l.done.right, l.done.bottom, radius, radius);
+            SelectObject(hdc, op);
+            SelectObject(hdc, ob);
+            let _ = DeleteObject(d_pen);
+            let _ = DeleteObject(d_brush);
+            SetTextColor(hdc, c.primary_fg);
+            let mut d_txt: Vec<u16> = "Done".encode_utf16().collect();
+            let mut d_rc = l.done;
+            DrawTextW(hdc, &mut d_txt, &mut d_rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+            // Close (×) button
+            if hov == Some(HeaderBtn::Close) {
+                let x_pen = CreatePen(PS_SOLID, 1, c.hover);
+                let x_brush = CreateSolidBrush(c.hover);
+                let op = SelectObject(hdc, x_pen);
+                let ob = SelectObject(hdc, x_brush);
+                let _ = RoundRect(hdc, l.close.left, l.close.top, l.close.right, l.close.bottom, radius, radius);
+                SelectObject(hdc, op);
+                SelectObject(hdc, ob);
+                let _ = DeleteObject(x_pen);
+                let _ = DeleteObject(x_brush);
+            }
+            SetTextColor(hdc, if hov == Some(HeaderBtn::Close) { c.text } else { c.muted });
+            let mut x_txt: Vec<u16> = "\u{00D7}".encode_utf16().collect();
+            let mut x_rc = l.close;
+            DrawTextW(hdc, &mut x_txt, &mut x_rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+            SelectObject(hdc, old_font);
+            let _ = EndPaint(state.hwnd, &ps);
+        }
+    }
+
+    fn invalidate_header(state: &WindowState) {
+        let mut cr = RECT::default();
+        if unsafe { GetClientRect(state.hwnd, &mut cr) }.is_ok() {
+            let rc = RECT {
+                left: 0,
+                top: 0,
+                right: cr.right,
+                bottom: state.header_h.get(),
+            };
+            unsafe {
+                let _ = InvalidateRect(state.hwnd, Some(&rc), false);
+            }
+        }
     }
 
     fn wait_with_pump<T>(rx: &mpsc::Receiver<T>, timeout: Duration) -> Result<T, String> {
@@ -290,10 +537,34 @@ mod imp {
     fn resize_controller(state: &WindowState) {
         let mut rect = RECT::default();
         if unsafe { GetClientRect(state.hwnd, &mut rect) }.is_ok() {
+            let top = state.header_h.get();
+            let bounds = RECT {
+                left: 1,
+                top,
+                right: (rect.right - 1).max(1),
+                bottom: (rect.bottom - 1).max(top),
+            };
             if let Some(ctrl) = state.controller.borrow().as_ref() {
-                let _ = unsafe { ctrl.SetBounds(rect) };
+                let _ = unsafe { ctrl.SetBounds(bounds) };
             }
         }
+    }
+
+    fn close_window(state: &WindowState, sign_out: bool) {
+        if state.closing.replace(true) {
+            return;
+        }
+        if sign_out {
+            state.signed_out.set(true);
+            state.signed_out_flag.set(true);
+        } else {
+            export_cookies_before_close(state);
+        }
+        if let Some(ctrl) = state.controller.borrow_mut().take() {
+            let _ = unsafe { ctrl.Close() };
+        }
+        let _ = state.webview.borrow_mut().take();
+        let _ = unsafe { DestroyWindow(state.hwnd) };
     }
 
     unsafe extern "system" fn wndproc(
@@ -308,20 +579,94 @@ mod imp {
             match msg {
                 WM_SIZE => {
                     resize_controller(state);
+                    invalidate_header(state);
                     return LRESULT(0);
                 }
-                WM_CLOSE => {
-                    if !state.closing.replace(true) {
-                        export_cookies_before_close(state);
-                        if let Some(ctrl) = state.controller.borrow_mut().take() {
-                            let _ = unsafe { ctrl.Close() };
+                WM_PAINT => {
+                    paint_header(state);
+                    return LRESULT(0);
+                }
+                WM_NCHITTEST => {
+                    let sx = (lparam.0 & 0xFFFF) as i16 as i32;
+                    let sy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                    let mut pt = POINT { x: sx, y: sy };
+                    if unsafe { ScreenToClient(hwnd, &mut pt) }.as_bool() {
+                        let hh = state.header_h.get();
+                        if pt.y >= 0 && pt.y < hh {
+                            let mut cr = RECT::default();
+                            let _ = unsafe { GetClientRect(hwnd, &mut cr) };
+                            if hit_test_header(cr.right, hh, state.dpi.get(), pt.x, pt.y).is_some() {
+                                return LRESULT(HTCLIENT as isize);
+                            }
+                            return LRESULT(HTCAPTION as isize);
                         }
-                        let _ = state.webview.borrow_mut().take();
-                        let _ = unsafe { DestroyWindow(hwnd) };
+                    }
+                }
+                WM_MOUSEMOVE => {
+                    if !state.tracking_leave.replace(true) {
+                        let mut tme = TRACKMOUSEEVENT {
+                            cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                            dwFlags: TME_LEAVE,
+                            hwndTrack: hwnd,
+                            dwHoverTime: 0,
+                        };
+                        let _ = unsafe { TrackMouseEvent(&mut tme) };
+                    }
+                    let mx = (lparam.0 & 0xFFFF) as i16 as i32;
+                    let my = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                    let mut cr = RECT::default();
+                    let _ = unsafe { GetClientRect(hwnd, &mut cr) };
+                    let next = hit_test_header(cr.right, state.header_h.get(), state.dpi.get(), mx, my);
+                    if next != state.hovered.get() {
+                        state.hovered.set(next);
+                        invalidate_header(state);
                     }
                     return LRESULT(0);
                 }
+                WM_MOUSELEAVE => {
+                    state.tracking_leave.set(false);
+                    if state.hovered.replace(None).is_some() {
+                        invalidate_header(state);
+                    }
+                    return LRESULT(0);
+                }
+                WM_LBUTTONUP => {
+                    let mx = (lparam.0 & 0xFFFF) as i16 as i32;
+                    let my = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                    let mut cr = RECT::default();
+                    let _ = unsafe { GetClientRect(hwnd, &mut cr) };
+                    if let Some(btn) =
+                        hit_test_header(cr.right, state.header_h.get(), state.dpi.get(), mx, my)
+                    {
+                        match btn {
+                            HeaderBtn::SignOut => close_window(state, true),
+                            HeaderBtn::Done | HeaderBtn::Close => close_window(state, false),
+                        }
+                    }
+                    return LRESULT(0);
+                }
+                WM_KEYDOWN => {
+                    if wparam.0 == VK_ESCAPE.0 as usize {
+                        close_window(state, false);
+                        return LRESULT(0);
+                    }
+                }
+                WM_TIMER => {
+                    if let Some(owner) = state.owner {
+                        if !unsafe { IsWindow(owner) }.as_bool() {
+                            let _ = unsafe { PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0)) };
+                        }
+                    }
+                    return LRESULT(0);
+                }
+                WM_CLOSE => {
+                    close_window(state, state.signed_out.get());
+                    return LRESULT(0);
+                }
                 WM_DESTROY => {
+                    let _ = unsafe { KillTimer(hwnd, 1) };
+                    let _ = unsafe { DeleteObject(state.font_title) };
+                    let _ = unsafe { DeleteObject(state.font_btn) };
                     unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) };
                     let _ = unsafe { Rc::from_raw(ptr) };
                     unsafe { PostQuitMessage(0) };
@@ -338,7 +683,9 @@ mod imp {
         profile_dir: &str,
         out_cookies: &str,
         dark: bool,
-    ) -> Result<(), String> {
+        owner_hwnd: u64,
+        site_name: &str,
+    ) -> Result<bool, String> {
         let profile_path = PathBuf::from(profile_dir);
         fs::create_dir_all(&profile_path)
             .map_err(|e| format!("Failed to create sign-in profile directory: {}", e))?;
@@ -360,12 +707,13 @@ mod imp {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         }
 
+        let signed_out_flag = Rc::new(Cell::new(false));
         let res = (|| -> Result<(), String> {
             let hinst = unsafe { GetModuleHandleW(None) }
                 .map_err(|e| format!("GetModuleHandleW failed: {}", e))?;
-            let class_name = to_wide("HustfySignInWindow");
-            let bg_color = if dark { 0x000A_0A0A } else { 0x00FF_FFFF };
-            let bg_brush = unsafe { CreateSolidBrush(windows::Win32::Foundation::COLORREF(bg_color)) };
+            let class_name = to_wide("HustfySignInPopup");
+            let c = colors(dark);
+            let bg_brush = unsafe { CreateSolidBrush(c.header_bg) };
 
             let wc = WNDCLASSW {
                 style: CS_HREDRAW | CS_VREDRAW,
@@ -378,25 +726,61 @@ mod imp {
             };
             unsafe { RegisterClassW(&wc) };
 
-            let win_w = 1040;
-            let win_h = 720;
-            let screen_w = unsafe { GetSystemMetrics(SM_CXSCREEN) };
-            let screen_h = unsafe { GetSystemMetrics(SM_CYSCREEN) };
-            let x = ((screen_w - win_w) / 2).max(20);
-            let y = ((screen_h - win_h) / 2).max(20);
-            let title = to_wide("Hustfy — Sign in (close when done)");
+            let owner_opt = (owner_hwnd != 0)
+                .then_some(HWND(owner_hwnd as *mut c_void))
+                .filter(|h| unsafe { IsWindow(*h) }.as_bool());
 
+            let (x, y, win_w, win_h, style, ex_style, parent) = if let Some(owner) = owner_opt {
+                let mut orect = RECT::default();
+                let _ = unsafe { GetWindowRect(owner, &mut orect) };
+                let ow = (orect.right - orect.left).max(480);
+                let oh = (orect.bottom - orect.top).max(420);
+                let pw = ((ow as f32 * 0.88) as i32).clamp(460, 920).min((ow - 20).max(420));
+                let ph = ((oh as f32 * 0.88) as i32).clamp(420, 680).min((oh - 36).max(380));
+                let px = orect.left + (ow - pw) / 2;
+                let py = orect.top + (oh - ph) / 2;
+                (
+                    px,
+                    py,
+                    pw,
+                    ph,
+                    WS_POPUP | WS_CLIPCHILDREN | WS_VISIBLE,
+                    WS_EX_TOOLWINDOW,
+                    owner,
+                )
+            } else {
+                let sw = unsafe { GetSystemMetrics(SM_CXSCREEN) };
+                let sh = unsafe { GetSystemMetrics(SM_CYSCREEN) };
+                let pw = 900.min((sw - 40).max(460));
+                let ph = 640.min((sh - 60).max(420));
+                (
+                    ((sw - pw) / 2).max(20),
+                    ((sh - ph) / 2).max(20),
+                    pw,
+                    ph,
+                    WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                    WINDOW_EX_STYLE::default(),
+                    HWND::default(),
+                )
+            };
+
+            let site_title = if site_name.trim().is_empty() {
+                "Sign in".to_string()
+            } else {
+                format!("Sign in to {}", site_name.trim())
+            };
+            let title_w = to_wide(&site_title);
             let hwnd = unsafe {
                 CreateWindowExW(
-                    WINDOW_EX_STYLE::default(),
+                    ex_style,
                     PCWSTR::from_raw(class_name.as_ptr()),
-                    PCWSTR::from_raw(title.as_ptr()),
-                    WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                    PCWSTR::from_raw(title_w.as_ptr()),
+                    style,
                     x,
                     y,
                     win_w,
                     win_h,
-                    None,
+                    parent,
                     None,
                     hinst,
                     None,
@@ -404,18 +788,88 @@ mod imp {
             }
             .map_err(|e| {
                 let _ = unsafe { DeleteObject(bg_brush) };
-                format!("Failed to create sign-in window: {}", e)
+                format!("Failed to create sign-in popup: {}", e)
             })?;
+
+            // Enable native Windows 11 rounded corners + dark frame where supported.
+            unsafe {
+                let pref = DWMWCP_ROUND;
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_WINDOW_CORNER_PREFERENCE,
+                    &pref as *const _ as *const c_void,
+                    std::mem::size_of_val(&pref) as u32,
+                );
+                let dark_val: i32 = i32::from(dark);
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_USE_IMMERSIVE_DARK_MODE,
+                    &dark_val as *const _ as *const c_void,
+                    std::mem::size_of_val(&dark_val) as u32,
+                );
+            }
+
+            let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96) as i32;
+            let header_h = scale_px(42, dpi).max(38);
+            let font_name = to_wide("Segoe UI");
+            let font_title = unsafe {
+                CreateFontW(
+                    -scale_px(13, dpi),
+                    0,
+                    0,
+                    0,
+                    FW_BOLD.0 as i32,
+                    0,
+                    0,
+                    0,
+                    DEFAULT_CHARSET.0 as u32,
+                    OUT_DEFAULT_PRECIS.0 as u32,
+                    CLIP_DEFAULT_PRECIS.0 as u32,
+                    CLEARTYPE_QUALITY.0 as u32,
+                    (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32,
+                    PCWSTR::from_raw(font_name.as_ptr()),
+                )
+            };
+            let font_btn = unsafe {
+                CreateFontW(
+                    -scale_px(12, dpi),
+                    0,
+                    0,
+                    0,
+                    FW_SEMIBOLD.0 as i32,
+                    0,
+                    0,
+                    0,
+                    DEFAULT_CHARSET.0 as u32,
+                    OUT_DEFAULT_PRECIS.0 as u32,
+                    CLIP_DEFAULT_PRECIS.0 as u32,
+                    CLEARTYPE_QUALITY.0 as u32,
+                    (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32,
+                    PCWSTR::from_raw(font_name.as_ptr()),
+                )
+            };
 
             let state = Rc::new(WindowState {
                 hwnd,
+                owner: owner_opt,
                 controller: RefCell::new(None),
                 webview: RefCell::new(None),
                 out_cookies: PathBuf::from(out_cookies),
+                site_title,
+                dark,
+                header_h: Cell::new(header_h),
+                dpi: Cell::new(dpi),
+                font_title,
+                font_btn,
+                hovered: Cell::new(None),
+                tracking_leave: Cell::new(false),
                 closing: Cell::new(false),
+                signed_out: Cell::new(false),
+                signed_out_flag: Rc::clone(&signed_out_flag),
             });
             unsafe {
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, Rc::into_raw(Rc::clone(&state)) as isize);
+                let _ = SetTimer(hwnd, 1, 500, None);
                 let _ = ShowWindow(hwnd, SW_SHOW);
                 let _ = UpdateWindow(hwnd);
             }
@@ -478,13 +932,13 @@ mod imp {
             *state.webview.borrow_mut() = Some(webview.clone());
             resize_controller(&state);
 
-            if !initial_url.trim().is_empty() {
-                let nav = to_wide(initial_url.trim());
-                let _ = unsafe { webview.Navigate(PCWSTR::from_raw(nav.as_ptr())) };
+            let nav_target = if initial_url.trim().is_empty() {
+                "https://accounts.pixiv.net/login"
             } else {
-                let html = to_wide(&launcher_html(dark));
-                let _ = unsafe { webview.NavigateToString(PCWSTR::from_raw(html.as_ptr())) };
-            }
+                initial_url.trim()
+            };
+            let nav_w = to_wide(nav_target);
+            let _ = unsafe { webview.Navigate(PCWSTR::from_raw(nav_w.as_ptr())) };
 
             drop(state);
             let mut msg = MSG::default();
@@ -500,6 +954,6 @@ mod imp {
 
         unsafe { CoUninitialize() };
         drop(lib);
-        res
+        res.map(|()| signed_out_flag.get())
     }
 }

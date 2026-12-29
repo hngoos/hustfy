@@ -483,3 +483,10 @@ pub fn gallery_thumb_bg_style(p: Palette) -> impl Fn(&Theme) -> container::Style
         ..Default::default()
     }
 }
+
+pub fn modal_scrim_style() -> impl Fn(&Theme) -> container::Style {
+    move |_| container::Style {
+        background: Some(Background::Color(Color::from_rgba(0.0, 0.0, 0.0, 0.52))),
+        ..Default::default()
+    }
+}

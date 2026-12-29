@@ -23,7 +23,19 @@ fn main() -> iced::Result {
         let profile_dir = args.get(pos + 2).map(String::as_str).unwrap_or("");
         let out_cookies = args.get(pos + 3).map(String::as_str).unwrap_or("");
         let dark = args.get(pos + 4).map(String::as_str) != Some("light");
-        let code = signin_webview::run_signin_window(initial_url, profile_dir, out_cookies, dark);
+        let owner_hwnd: u64 = args
+            .get(pos + 5)
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        let site_name = args.get(pos + 6).map(String::as_str).unwrap_or("");
+        let code = signin_webview::run_signin_window(
+            initial_url,
+            profile_dir,
+            out_cookies,
+            dark,
+            owner_hwnd,
+            site_name,
+        );
         std::process::exit(code);
     }
 

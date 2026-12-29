@@ -391,6 +391,62 @@ pub fn format_netscape_cookies(cookies: &[NetscapeCookie]) -> String {
     out
 }
 
+pub fn site_display_name(raw_url: &str) -> String {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() {
+        return "This site".into();
+    }
+    let parsed = Url::parse(trimmed).or_else(|_| Url::parse(&format!("https://{}", trimmed)));
+    let Ok(u) = parsed else {
+        return "This site".into();
+    };
+    let host = u.host_str().unwrap_or("").to_ascii_lowercase();
+    if host.is_empty() {
+        return "This site".into();
+    }
+    if host == "pixiv.net" || host.ends_with(".pixiv.net") {
+        "Pixiv".into()
+    } else if host == "x.com"
+        || host.ends_with(".x.com")
+        || host == "twitter.com"
+        || host.ends_with(".twitter.com")
+    {
+        "X".into()
+    } else if host == "tiktok.com" || host.ends_with(".tiktok.com") {
+        "TikTok".into()
+    } else if host == "youtube.com" || host.ends_with(".youtube.com") || host == "youtu.be" {
+        "YouTube".into()
+    } else if host == "instagram.com" || host.ends_with(".instagram.com") {
+        "Instagram".into()
+    } else if host == "reddit.com" || host.ends_with(".reddit.com") {
+        "Reddit".into()
+    } else if host == "drive.google.com" || host == "docs.google.com" {
+        "Google Drive".into()
+    } else if host == "onedrive.live.com" || host == "1drv.ms" {
+        "OneDrive".into()
+    } else if host == "mediafire.com" || host.ends_with(".mediafire.com") {
+        "MediaFire".into()
+    } else if host == "facebook.com" || host.ends_with(".facebook.com") || host == "fb.watch" {
+        "Facebook".into()
+    } else if host == "bilibili.com" || host.ends_with(".bilibili.com") {
+        "Bilibili".into()
+    } else {
+        host.strip_prefix("www.").unwrap_or(&host).to_string()
+    }
+}
+
+pub fn signin_required_message(url: &str, expired: bool) -> String {
+    let site = site_display_name(url);
+    if expired {
+        format!(
+            "{} sign-in expired — please sign in again to download this link.",
+            site
+        )
+    } else {
+        format!("{} requires sign-in to download this link.", site)
+    }
+}
+
 pub fn signin_url_for_link(raw_url: &str) -> String {
     let trimmed = raw_url.trim();
     if trimmed.is_empty() {
@@ -1744,11 +1800,7 @@ async fn resolve_pixiv_artwork(
         .await
         .map_err(|e| format!("Failed to reach Pixiv: {}", e))?;
     if meta_resp.status() == StatusCode::UNAUTHORIZED || meta_resp.status() == StatusCode::FORBIDDEN {
-        return Err(if has_pixiv_cookie {
-            "Sign in expired or access denied — please sign in again to download advanced links.".into()
-        } else {
-            "Sign in required to download advanced links.".into()
-        });
+        return Err(signin_required_message(url, has_pixiv_cookie));
     }
     let meta_bytes = meta_resp
         .bytes()
@@ -1757,18 +1809,14 @@ async fn resolve_pixiv_artwork(
     let meta_val: serde_json::Value = serde_json::from_slice(&meta_bytes)
         .map_err(|_| "Could not read Pixiv artwork metadata.".to_string())?;
     if meta_val.get("error").and_then(|v| v.as_bool()).unwrap_or(true) {
-        return Err(if has_pixiv_cookie {
-            "Sign in expired or access denied — please sign in again to download advanced links.".into()
-        } else {
-            "Sign in required to download advanced links.".into()
-        });
+        return Err(signin_required_message(url, has_pixiv_cookie));
     }
     let body = meta_val
         .get("body")
-        .ok_or_else(|| "Sign in required to download advanced links.".to_string())?;
+        .ok_or_else(|| signin_required_message(url, has_pixiv_cookie))?;
     let x_restrict = body.get("xRestrict").and_then(|v| v.as_u64()).unwrap_or(0);
     if x_restrict > 0 && !has_pixiv_cookie {
-        return Err("Sign in required to download advanced links.".into());
+        return Err(signin_required_message(url, false));
     }
     let title = body
         .get("title")
@@ -1785,11 +1833,7 @@ async fn resolve_pixiv_artwork(
             .await
             .map_err(|e| format!("Failed to fetch Pixiv animation metadata: {}", e))?;
         if !u_resp.status().is_success() {
-            return Err(if x_restrict > 0 {
-                "Sign in expired or access denied — please sign in again to download advanced links.".into()
-            } else {
-                "Sign in required to download advanced links.".into()
-            });
+            return Err(signin_required_message(url, x_restrict > 0 && has_pixiv_cookie));
         }
         let u_bytes = u_resp
             .bytes()
@@ -1798,11 +1842,7 @@ async fn resolve_pixiv_artwork(
         let u_val: serde_json::Value = serde_json::from_slice(&u_bytes)
             .map_err(|_| "Could not read Pixiv Ugoira metadata.".to_string())?;
         if u_val.get("error").and_then(|v| v.as_bool()).unwrap_or(true) {
-            return Err(if x_restrict > 0 {
-                "Sign in expired or access denied — please sign in again to download advanced links.".into()
-            } else {
-                "Sign in required to download advanced links.".into()
-            });
+            return Err(signin_required_message(url, x_restrict > 0 && has_pixiv_cookie));
         }
         let u_body = u_val
             .get("body")
@@ -1852,11 +1892,7 @@ async fn resolve_pixiv_artwork(
         .await
         .map_err(|e| format!("Failed to fetch Pixiv artwork pages: {}", e))?;
     if !p_resp.status().is_success() {
-        return Err(if x_restrict > 0 {
-            "Sign in expired or access denied — please sign in again to download advanced links.".into()
-        } else {
-            "Sign in required to download advanced links.".into()
-        });
+        return Err(signin_required_message(url, x_restrict > 0 && has_pixiv_cookie));
     }
     let p_bytes = p_resp
         .bytes()
@@ -1896,11 +1932,7 @@ async fn resolve_pixiv_artwork(
         }
     }
     if images.is_empty() {
-        return Err(if x_restrict > 0 {
-            "Sign in expired or access denied — please sign in again to download advanced links.".into()
-        } else {
-            "Sign in required to download advanced links.".into()
-        });
+        return Err(signin_required_message(url, x_restrict > 0 && has_pixiv_cookie));
     }
     Ok(LinkPreview {
         url: url.to_string(),
@@ -2281,7 +2313,10 @@ pub async fn inspect_download_url(
                 || final_host == "accounts.google.com"
                 || p.final_url.contains("ServiceLogin")
             {
-                return Err("Sign in required to download advanced links.".into());
+                return Err(signin_required_message(
+                    &normalized,
+                    configured_cookies_path(&core).is_some(),
+                ));
             }
             let ct = p.content_type.to_ascii_lowercase();
             let is_attachment = p
@@ -2376,7 +2411,8 @@ pub async fn inspect_download_url(
                 return Ok(preview);
             }
         }
-        return Err(classify_ytdlp_error_with_auth(
+        return Err(classify_ytdlp_error_for_url(
+            &normalized,
             raw_err,
             has_ffmpeg,
             cookies_file.is_some(),
@@ -2758,7 +2794,7 @@ pub fn decide_engine_from_probe(
     }
     if let Some(p) = probe {
         if p.status == 401 {
-            return Err("Sign in required to download advanced links.".into());
+            return Err(signin_required_message(url, false));
         }
         let ct = p.content_type.to_ascii_lowercase();
         if ct.contains("mpegurl") || ct.contains("dash+xml") {
@@ -2782,7 +2818,12 @@ pub fn decide_engine_from_probe(
     Ok("yt-dlp")
 }
 
-pub fn classify_ytdlp_error_with_auth(raw: &str, has_ffmpeg: bool, has_cookies: bool) -> String {
+pub fn classify_ytdlp_error_for_url(
+    url: &str,
+    raw: &str,
+    has_ffmpeg: bool,
+    has_cookies: bool,
+) -> String {
     let lower = raw.to_ascii_lowercase();
     const PRIVATE_MARKERS: &[&str] = &[
         "private video",
@@ -2798,11 +2839,7 @@ pub fn classify_ytdlp_error_with_auth(raw: &str, has_ffmpeg: bool, has_cookies: 
         "only available for registered",
     ];
     if PRIVATE_MARKERS.iter().any(|m| lower.contains(m)) {
-        return if has_cookies {
-            "Sign in expired or access denied — please sign in again to download advanced links.".into()
-        } else {
-            "Sign in required to download advanced links.".into()
-        };
+        return signin_required_message(url, has_cookies);
     }
     if lower.contains("is not a video") || lower.contains("no video could be found") {
         return "This post contains images rather than a video (could not fetch photo metadata).".into();
@@ -2821,6 +2858,10 @@ pub fn classify_ytdlp_error_with_auth(raw: &str, has_ffmpeg: bool, has_cookies: 
     } else {
         raw.to_string()
     }
+}
+
+pub fn classify_ytdlp_error_with_auth(raw: &str, has_ffmpeg: bool, has_cookies: bool) -> String {
+    classify_ytdlp_error_for_url("", raw, has_ffmpeg, has_cookies)
 }
 
 pub fn classify_ytdlp_error(raw: &str, has_ffmpeg: bool) -> String {
@@ -3515,11 +3556,19 @@ pub fn webview_profile_dir(core: &AppCore) -> PathBuf {
     core.app_data_dir.join("webview_profile")
 }
 
+#[derive(Debug, Clone)]
+pub enum SignInOutcome {
+    Saved { path: String, count: usize },
+    SignedOut,
+    Closed,
+}
+
 pub async fn launch_signin_window(
     core: Arc<AppCore>,
     target_url: String,
     dark: bool,
-) -> Result<Option<(String, usize)>, String> {
+    owner_hwnd: u64,
+) -> Result<SignInOutcome, String> {
     let exe = std::env::current_exe()
         .map_err(|e| format!("Failed to locate Hustfy executable: {}", e))?;
     let profile_dir = webview_profile_dir(&core);
@@ -3527,6 +3576,7 @@ pub async fn launch_signin_window(
     fs::create_dir_all(&profile_dir)
         .map_err(|e| format!("Failed to prepare sign-in profile: {}", e))?;
     let start_url = signin_url_for_link(&target_url);
+    let site_name = site_display_name(&target_url);
     let mtime_before = fs::metadata(&out_cookies)
         .ok()
         .and_then(|m| m.modified().ok());
@@ -3537,6 +3587,8 @@ pub async fn launch_signin_window(
         .arg(&profile_dir)
         .arg(&out_cookies)
         .arg(if dark { "dark" } else { "light" })
+        .arg(owner_hwnd.to_string())
+        .arg(&site_name)
         .kill_on_drop(true)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
@@ -3545,21 +3597,26 @@ pub async fn launch_signin_window(
     let local_job = crate::state::ScopedJob::new();
     let child = cmd
         .spawn()
-        .map_err(|e| format!("Failed to open sign-in window: {}", e))?;
+        .map_err(|e| format!("Failed to open sign-in popup: {}", e))?;
     crate::state::attach_tokio_child_jobs(&child, local_job.as_ref());
 
     let output = child
         .wait_with_output()
         .await
-        .map_err(|e| format!("Sign-in window failed: {}", e))?;
+        .map_err(|e| format!("Sign-in popup failed: {}", e))?;
     drop(local_job);
+
+    if output.status.code() == Some(2) {
+        sign_out_session(&core);
+        return Ok(SignInOutcome::SignedOut);
+    }
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let msg = stderr
             .lines()
             .find(|l| !l.trim().is_empty())
-            .unwrap_or("Sign-in window could not start (make sure Microsoft Edge WebView2 Runtime is installed).");
+            .unwrap_or("Sign-in popup could not start (make sure Microsoft Edge WebView2 Runtime is installed).");
         return Err(msg.trim().to_string());
     }
 
@@ -3575,12 +3632,15 @@ pub async fn launch_signin_window(
             core.save_config(&cfg)?;
             drop(cfg);
             set_active_cookies_path(Some(out_cookies));
-            return Ok(Some((out_str, count)));
+            return Ok(SignInOutcome::Saved {
+                path: out_str,
+                count,
+            });
         } else if mtime_before.is_none() {
-            return Ok(None);
+            return Ok(SignInOutcome::Closed);
         }
     }
-    Ok(None)
+    Ok(SignInOutcome::Closed)
 }
 
 pub fn sign_out_session(core: &AppCore) {
@@ -4686,7 +4746,8 @@ async fn run_ytdlp_download(
             } else {
                 crate::state::lock_unpoison(&last_err).clone()
             };
-            let friendly = classify_ytdlp_error_with_auth(
+            let friendly = classify_ytdlp_error_for_url(
+                &item.url,
                 &raw_err,
                 has_ffmpeg,
                 cookies_file.is_some(),
@@ -7267,14 +7328,28 @@ mod tests {
     fn classifies_ytdlp_errors_clearly() {
         assert_eq!(
             classify_ytdlp_error("ERROR: Private video. Sign in if you've been granted access", true),
-            "Sign in required to download advanced links."
+            "This site requires sign-in to download this link."
         );
         assert_eq!(
             classify_ytdlp_error("ERROR: Use --cookies-from-browser for authentication", true),
-            "Sign in required to download advanced links."
+            "This site requires sign-in to download this link."
         );
-        assert!(classify_ytdlp_error_with_auth("ERROR: Private video. Sign in", true, true)
-            .contains("Sign in expired or access denied"));
+        assert_eq!(
+            classify_ytdlp_error_for_url(
+                "https://www.youtube.com/watch?v=abc",
+                "ERROR: Private video. Sign in",
+                true,
+                false
+            ),
+            "YouTube requires sign-in to download this link."
+        );
+        assert!(classify_ytdlp_error_for_url(
+            "https://www.youtube.com/watch?v=abc",
+            "ERROR: Private video. Sign in",
+            true,
+            true
+        )
+        .contains("YouTube sign-in expired"));
         assert!(classify_ytdlp_error("ERROR: Unsupported URL: https://example.com/about", true)
             .contains("No downloadable file or media"));
         assert!(classify_ytdlp_error("ERROR: Requested format is not available", false)
@@ -7369,6 +7444,24 @@ mod tests {
             "https://example.org/file"
         );
         assert_eq!(signin_url_for_link(""), "");
+
+        // site_display_name & signin_required_message
+        assert_eq!(site_display_name("https://www.pixiv.net/en/artworks/153837058"), "Pixiv");
+        assert_eq!(site_display_name("https://x.com/user/status/123"), "X");
+        assert_eq!(site_display_name("https://www.tiktok.com/@a/photo/1"), "TikTok");
+        assert_eq!(site_display_name("https://youtu.be/abc"), "YouTube");
+        assert_eq!(site_display_name("https://www.instagram.com/p/abc/"), "Instagram");
+        assert_eq!(site_display_name("https://www.reddit.com/r/rust/"), "Reddit");
+        assert_eq!(site_display_name("https://drive.google.com/file/d/1/view"), "Google Drive");
+        assert_eq!(site_display_name("https://www.example.org/file"), "example.org");
+        assert_eq!(
+            signin_required_message("https://www.pixiv.net/en/artworks/153837058", false),
+            "Pixiv requires sign-in to download this link."
+        );
+        assert_eq!(
+            signin_required_message("https://www.pixiv.net/en/artworks/153837058", true),
+            "Pixiv sign-in expired — please sign in again to download this link."
+        );
     }
 
     #[test]
@@ -9106,7 +9199,7 @@ mod tests {
                 .expect_err("expected R-18 Pixiv error");
             assert_eq!(
                 err,
-                "Sign in required to download advanced links.",
+                "Pixiv requires sign-in to download this link.",
                 "unexpected error for {}: {}",
                 r18_url,
                 err

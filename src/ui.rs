@@ -10,8 +10,8 @@ use hustfy_lib::events::CoreEvent;
 use hustfy_lib::state::AppCore;
 use hustfy_lib::updater::{self, UpdateInfo};
 use iced::widget::{
-    button, column, container, image as iced_image, pick_list, progress_bar, row, scrollable,
-    space, stack, text, text_input, tooltip, Column,
+    button, column, container, image as iced_image, opaque, pick_list, progress_bar, row,
+    scrollable, space, stack, text, text_input, tooltip, Column,
 };
 use iced::{
     clipboard, keyboard, window, Alignment, Element, Length, Padding, Size, Subscription, Task,
@@ -222,14 +222,14 @@ pub enum Message {
     CancelInstallUpdate,
     UpdateLaunched(Result<PathBuf, String>),
     OpenSignIn,
-    SignInFinished(Result<Option<(String, usize)>, String>),
+    SignInFinished(Result<downloader::SignInOutcome, String>),
     CookiesBootChecked(Option<usize>),
-    SignOut,
 }
 
 pub struct App {
     core: Arc<AppCore>,
     main_window: Option<window::Id>,
+    main_hwnd: u64,
     tray_ready: bool,
     win_width: f32,
     win_height: f32,
@@ -401,6 +401,7 @@ impl App {
         let mut app = Self {
             core,
             main_window: None,
+            main_hwnd: 0,
             tray_ready,
             win_width: init_w,
             win_height: init_h,
@@ -686,6 +687,7 @@ impl App {
                 Task::none()
             }
             Message::WindowRawHandle(raw) => {
+                self.main_hwnd = raw;
                 tray::apply_window_taskbar_icon(raw);
                 Task::none()
             }
@@ -744,6 +746,7 @@ impl App {
                 }
                 if self.main_window == Some(id) {
                     self.main_window = None;
+                    self.main_hwnd = 0;
                 }
                 self.drag_hover = false;
                 self.image_ws.release_memory();
@@ -1257,19 +1260,19 @@ impl App {
                     return Task::none();
                 }
                 self.signin_active = true;
-                self.dl_error = None;
                 let core = Arc::clone(&self.core);
                 let target_url = self.dl_url.trim().to_string();
                 let dark = self.dark;
+                let owner_hwnd = self.main_hwnd;
                 Task::perform(
-                    downloader::launch_signin_window(core, target_url, dark),
+                    downloader::launch_signin_window(core, target_url, dark, owner_hwnd),
                     Message::SignInFinished,
                 )
             }
             Message::SignInFinished(res) => {
                 self.signin_active = false;
                 match res {
-                    Ok(Some((path, count))) => {
+                    Ok(downloader::SignInOutcome::Saved { path, count }) => {
                         self.cookies_file = Some(path);
                         self.cookies_count = Some(count);
                         self.dl_error = None;
@@ -1281,7 +1284,13 @@ impl App {
                         }
                         Task::none()
                     }
-                    Ok(None) => Task::none(),
+                    Ok(downloader::SignInOutcome::SignedOut) => {
+                        self.cookies_file = None;
+                        self.cookies_count = None;
+                        self.dl_error = None;
+                        Task::none()
+                    }
+                    Ok(downloader::SignInOutcome::Closed) => Task::none(),
                     Err(e) => {
                         self.dl_error = Some(e);
                         Task::none()
@@ -1290,12 +1299,6 @@ impl App {
             }
             Message::CookiesBootChecked(cnt) => {
                 self.cookies_count = cnt;
-                Task::none()
-            }
-            Message::SignOut => {
-                downloader::sign_out_session(&self.core);
-                self.cookies_file = None;
-                self.cookies_count = None;
                 Task::none()
             }
             Message::DownloadDirPicked(res) => {
@@ -1657,10 +1660,24 @@ impl App {
             .padding(Padding::from([22, 26]))
             .style(theme::content_style(p));
 
-        row![sidebar, divider, body]
+        let base_layout = row![sidebar, divider, body]
             .width(Length::Fill)
-            .height(Length::Fill)
-            .into()
+            .height(Length::Fill);
+
+        if self.signin_active {
+            let scrim = opaque(
+                container(space::horizontal())
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .style(theme::modal_scrim_style()),
+            );
+            stack![base_layout, scrim]
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into()
+        } else {
+            base_layout.into()
+        }
     }
 
     fn view_sidebar(&self, p: theme::Palette) -> Element<'_, Message> {
@@ -1991,10 +2008,8 @@ impl App {
         }
 
         if let Some(err) = &self.dl_error {
-            let needs_signin = err.contains("Sign in")
-                || err.contains("advanced links")
-                || err.contains("R-18")
-                || err.contains("cookies.txt");
+            let needs_signin =
+                err.contains("requires sign-in") || err.contains("sign-in expired");
             let mut err_row = row![
                 icons::alert(14.0, p.error_fg),
                 text(err.as_str()).size(12.0).color(p.error_fg).width(Length::Fill),
@@ -2002,19 +2017,15 @@ impl App {
             .spacing(8)
             .align_y(Alignment::Center);
             if needs_signin {
-                err_row = err_row.push(
-                    button(
-                        text(if self.signin_active {
-                            "Signing in..."
-                        } else {
-                            "Sign in"
-                        })
-                        .size(11.5),
-                    )
-                    .on_press_maybe((!self.signin_active).then_some(Message::OpenSignIn))
-                    .padding(Padding::from([4, 10]))
-                    .style(theme::secondary_btn_style(p)),
-                );
+                err_row = err_row.push(icon_tooltip(
+                    button(icons::external_link(13.0, p.text))
+                        .on_press_maybe((!self.signin_active).then_some(Message::OpenSignIn))
+                        .padding(Padding::from([5, 8]))
+                        .style(theme::secondary_btn_style(p)),
+                    "Sign in",
+                    p,
+                    tooltip::Position::Top,
+                ));
             }
             err_row = err_row.push(
                 button(icons::close(11.0, p.error_fg))
@@ -2059,69 +2070,6 @@ impl App {
 
         if active_count > 0 {
             filters = filters.push(text(format_speed(total_speed)).size(11.5).color(p.muted));
-        }
-        if self.signin_active {
-            filters = filters.push(
-                button(
-                    row![
-                        icons::key(13.0, p.muted),
-                        text("Signing in...").size(12.0).color(p.muted),
-                    ]
-                    .spacing(5)
-                    .align_y(Alignment::Center),
-                )
-                .padding(Padding::from([5, 9]))
-                .style(theme::ghost_btn_style(p)),
-            );
-        } else if self.cookies_file.is_some() {
-            let valid = self.cookies_count.is_some();
-            let col = if valid { p.success } else { p.error_fg };
-            let label = if valid { "Signed in" } else { "Sign in" };
-            let tip = match self.cookies_count {
-                Some(n) => format!("Signed in ({} cookies saved) — click to sign in to another site", n),
-                None => "Saved session missing — click to sign in again".into(),
-            };
-            let out_tip = if valid {
-                "Sign out & clear saved session"
-            } else {
-                "Clear saved session"
-            };
-            filters = filters.push(icon_tooltip(
-                button(
-                    row![icons::key(13.0, col), text(label).size(12.0).color(col)]
-                        .spacing(5)
-                        .align_y(Alignment::Center),
-                )
-                .on_press(Message::OpenSignIn)
-                .padding(Padding::from([5, 9]))
-                .style(theme::ghost_btn_style(p)),
-                tip,
-                p,
-                tooltip::Position::Top,
-            ));
-            filters = filters.push(icon_tooltip(
-                button(icons::close(11.0, p.muted))
-                    .on_press(Message::SignOut)
-                    .padding(Padding::from([5, 5]))
-                    .style(theme::ghost_btn_style(p)),
-                out_tip,
-                p,
-                tooltip::Position::Top,
-            ));
-        } else {
-            filters = filters.push(icon_tooltip(
-                button(
-                    row![icons::key(13.0, p.muted), text("Sign in").size(12.0).color(p.muted)]
-                        .spacing(5)
-                        .align_y(Alignment::Center),
-                )
-                .on_press(Message::OpenSignIn)
-                .padding(Padding::from([5, 9]))
-                .style(theme::ghost_btn_style(p)),
-                "Sign in to download advanced links",
-                p,
-                tooltip::Position::Top,
-            ));
         }
         filters = filters.push(
             button(text("Clear completed").size(12.0))
