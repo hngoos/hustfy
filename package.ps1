@@ -231,6 +231,18 @@ if (-not $SkipDownloads) {
     Copy-Item -Path $cachedPdfium -Destination (Join-Path $pdfiumDir 'pdfium.dll') -Force
 }
 
+# Always bundle WebView2Loader.dll for the built-in Sign-in subprocess (even with -SkipDownloads).
+$wv2Loader = Get-ChildItem -Path (Join-Path $PSScriptRoot 'target\release\build') -Filter 'WebView2Loader.dll' -Recurse -ErrorAction SilentlyContinue |
+    Where-Object { $_.FullName -match 'webview2-com-sys[-\\][^\\]+\\out\\x64\\WebView2Loader\.dll$' } |
+    Sort-Object LastWriteTime -Descending |
+    Select-Object -First 1
+if (-not $wv2Loader) {
+    throw 'WebView2Loader.dll not found under target\release\build\webview2-com-sys\...\out\x64\'
+}
+$wv2Dir = Join-Path $toolsDir 'webview2'
+New-Item -ItemType Directory -Path $wv2Dir -Force | Out-Null
+Copy-Item -LiteralPath $wv2Loader.FullName -Destination (Join-Path $wv2Dir 'WebView2Loader.dll') -Force
+
 $cargoToml = Get-Content -Path (Join-Path $PSScriptRoot 'Cargo.toml') -Raw
 if ($cargoToml -match '(?m)^version\s*=\s*"([^"]+)"') {
     $appVersion = $Matches[1]

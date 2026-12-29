@@ -221,10 +221,10 @@ pub enum Message {
     ConfirmInstallUpdate,
     CancelInstallUpdate,
     UpdateLaunched(Result<PathBuf, String>),
-    PickCookiesFile,
-    CookiesFilePicked(Result<Option<(String, usize)>, String>),
+    OpenSignIn,
+    SignInFinished(Result<Option<(String, usize)>, String>),
     CookiesBootChecked(Option<usize>),
-    ClearCookiesFile,
+    SignOut,
 }
 
 pub struct App {
@@ -243,6 +243,7 @@ pub struct App {
     download_dir: String,
     cookies_file: Option<String>,
     cookies_count: Option<usize>,
+    signin_active: bool,
     dl_url: String,
     dl_inspecting: bool,
     dl_preview: Option<LinkPreview>,
@@ -411,6 +412,7 @@ impl App {
             download_dir: cfg.download_dir,
             cookies_file: cfg.cookies_file.clone(),
             cookies_count: None,
+            signin_active: false,
             dl_url: String::new(),
             dl_inspecting: false,
             dl_preview: None,
@@ -1250,38 +1252,48 @@ impl App {
                     Message::DownloadDirPicked,
                 )
             }
-            Message::PickCookiesFile => {
+            Message::OpenSignIn => {
+                if self.signin_active {
+                    return Task::none();
+                }
+                self.signin_active = true;
+                self.dl_error = None;
                 let core = Arc::clone(&self.core);
+                let target_url = self.dl_url.trim().to_string();
+                let dark = self.dark;
                 Task::perform(
-                    downloader::pick_cookies_file(core),
-                    Message::CookiesFilePicked,
+                    downloader::launch_signin_window(core, target_url, dark),
+                    Message::SignInFinished,
                 )
             }
-            Message::CookiesFilePicked(res) => match res {
-                Ok(Some((path, count))) => {
-                    self.cookies_file = Some(path);
-                    self.cookies_count = Some(count);
-                    self.dl_error = None;
-                    if !self.dl_url.trim().is_empty()
-                        && self.dl_preview.is_none()
-                        && !self.dl_inspecting
-                    {
-                        return self.update(Message::InspectDownloadUrl);
+            Message::SignInFinished(res) => {
+                self.signin_active = false;
+                match res {
+                    Ok(Some((path, count))) => {
+                        self.cookies_file = Some(path);
+                        self.cookies_count = Some(count);
+                        self.dl_error = None;
+                        if !self.dl_url.trim().is_empty()
+                            && self.dl_preview.is_none()
+                            && !self.dl_inspecting
+                        {
+                            return self.update(Message::InspectDownloadUrl);
+                        }
+                        Task::none()
                     }
-                    Task::none()
+                    Ok(None) => Task::none(),
+                    Err(e) => {
+                        self.dl_error = Some(e);
+                        Task::none()
+                    }
                 }
-                Ok(None) => Task::none(),
-                Err(e) => {
-                    self.dl_error = Some(e);
-                    Task::none()
-                }
-            },
+            }
             Message::CookiesBootChecked(cnt) => {
                 self.cookies_count = cnt;
                 Task::none()
             }
-            Message::ClearCookiesFile => {
-                downloader::clear_cookies_file(&self.core);
+            Message::SignOut => {
+                downloader::sign_out_session(&self.core);
                 self.cookies_file = None;
                 self.cookies_count = None;
                 Task::none()
@@ -1979,21 +1991,29 @@ impl App {
         }
 
         if let Some(err) = &self.dl_error {
-            let needs_cookies = err.contains("cookies.txt")
+            let needs_signin = err.contains("Sign in")
+                || err.contains("advanced links")
                 || err.contains("R-18")
-                || err.contains("Login");
+                || err.contains("cookies.txt");
             let mut err_row = row![
                 icons::alert(14.0, p.error_fg),
                 text(err.as_str()).size(12.0).color(p.error_fg).width(Length::Fill),
             ]
             .spacing(8)
             .align_y(Alignment::Center);
-            if needs_cookies {
+            if needs_signin {
                 err_row = err_row.push(
-                    button(text("Load cookies.txt").size(11.5))
-                        .on_press(Message::PickCookiesFile)
-                        .padding(Padding::from([4, 10]))
-                        .style(theme::secondary_btn_style(p)),
+                    button(
+                        text(if self.signin_active {
+                            "Signing in..."
+                        } else {
+                            "Sign in"
+                        })
+                        .size(11.5),
+                    )
+                    .on_press_maybe((!self.signin_active).then_some(Message::OpenSignIn))
+                    .padding(Padding::from([4, 10]))
+                    .style(theme::secondary_btn_style(p)),
                 );
             }
             err_row = err_row.push(
@@ -2040,24 +2060,39 @@ impl App {
         if active_count > 0 {
             filters = filters.push(text(format_speed(total_speed)).size(11.5).color(p.muted));
         }
-        if let Some(ref ck_path) = self.cookies_file {
-            let ck_name = std::path::Path::new(ck_path)
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("cookies.txt");
+        if self.signin_active {
+            filters = filters.push(
+                button(
+                    row![
+                        icons::key(13.0, p.muted),
+                        text("Signing in...").size(12.0).color(p.muted),
+                    ]
+                    .spacing(5)
+                    .align_y(Alignment::Center),
+                )
+                .padding(Padding::from([5, 9]))
+                .style(theme::ghost_btn_style(p)),
+            );
+        } else if self.cookies_file.is_some() {
             let valid = self.cookies_count.is_some();
             let col = if valid { p.success } else { p.error_fg };
+            let label = if valid { "Signed in" } else { "Sign in" };
             let tip = match self.cookies_count {
-                Some(n) => format!("Cookies active: {} ({} cookies) — click to change", ck_name, n),
-                None => format!("Cookies file missing or invalid: {} — click to replace", ck_name),
+                Some(n) => format!("Signed in ({} cookies saved) — click to sign in to another site", n),
+                None => "Saved session missing — click to sign in again".into(),
+            };
+            let out_tip = if valid {
+                "Sign out & clear saved session"
+            } else {
+                "Clear saved session"
             };
             filters = filters.push(icon_tooltip(
                 button(
-                    row![icons::key(13.0, col), text("Cookies").size(12.0).color(col)]
+                    row![icons::key(13.0, col), text(label).size(12.0).color(col)]
                         .spacing(5)
                         .align_y(Alignment::Center),
                 )
-                .on_press(Message::PickCookiesFile)
+                .on_press(Message::OpenSignIn)
                 .padding(Padding::from([5, 9]))
                 .style(theme::ghost_btn_style(p)),
                 tip,
@@ -2066,24 +2101,24 @@ impl App {
             ));
             filters = filters.push(icon_tooltip(
                 button(icons::close(11.0, p.muted))
-                    .on_press(Message::ClearCookiesFile)
+                    .on_press(Message::SignOut)
                     .padding(Padding::from([5, 5]))
                     .style(theme::ghost_btn_style(p)),
-                "Remove cookies.txt",
+                out_tip,
                 p,
                 tooltip::Position::Top,
             ));
         } else {
             filters = filters.push(icon_tooltip(
                 button(
-                    row![icons::key(13.0, p.muted), text("Cookies").size(12.0).color(p.muted)]
+                    row![icons::key(13.0, p.muted), text("Sign in").size(12.0).color(p.muted)]
                         .spacing(5)
                         .align_y(Alignment::Center),
                 )
-                .on_press(Message::PickCookiesFile)
+                .on_press(Message::OpenSignIn)
                 .padding(Padding::from([5, 9]))
                 .style(theme::ghost_btn_style(p)),
-                "Load cookies.txt for Pixiv R-18 & login-required links",
+                "Sign in to download advanced links",
                 p,
                 tooltip::Position::Top,
             ));

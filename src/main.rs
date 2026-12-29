@@ -4,6 +4,7 @@ mod icons;
 mod image_canvas;
 mod image_ui;
 mod notify;
+mod signin_webview;
 mod single_instance;
 mod theme;
 mod tray;
@@ -16,7 +17,17 @@ use tokio::sync::mpsc::unbounded_channel;
 use ui::App;
 
 fn main() -> iced::Result {
-    let start_hidden = std::env::args().any(|a| a == "--tray" || a == "--minimized");
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(pos) = args.iter().position(|a| a == "--sign-in") {
+        let initial_url = args.get(pos + 1).map(String::as_str).unwrap_or("");
+        let profile_dir = args.get(pos + 2).map(String::as_str).unwrap_or("");
+        let out_cookies = args.get(pos + 3).map(String::as_str).unwrap_or("");
+        let dark = args.get(pos + 4).map(String::as_str) != Some("light");
+        let code = signin_webview::run_signin_window(initial_url, profile_dir, out_cookies, dark);
+        std::process::exit(code);
+    }
+
+    let start_hidden = args.iter().any(|a| a == "--tray" || a == "--minimized");
     let Some(mut instance_guard) = single_instance::acquire_or_notify(!start_hidden) else {
         return Ok(());
     };
