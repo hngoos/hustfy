@@ -10,13 +10,14 @@ use hustfy_lib::events::CoreEvent;
 use hustfy_lib::state::AppCore;
 use hustfy_lib::updater::{self, UpdateInfo};
 use iced::widget::{
-    button, column, container, pick_list, progress_bar, row, scrollable, space, text, text_input,
-    tooltip, Column,
+    button, column, container, image as iced_image, pick_list, progress_bar, row, scrollable,
+    space, stack, text, text_input, tooltip, Column,
 };
 use iced::{
     clipboard, keyboard, window, Alignment, Element, Length, Padding, Size, Subscription, Task,
     Theme,
 };
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -73,6 +74,13 @@ pub enum DownloadFilter {
 }
 
 const THREAD_OPTIONS: &[&str] = &["Auto", "8 thr", "16 thr", "32 thr"];
+const MAX_GALLERY_THUMBNAILS: usize = 60;
+
+enum GalleryThumbState {
+    Loading,
+    Ready(iced_image::Handle),
+    Failed,
+}
 
 fn threads_to_label(t: u8) -> String {
     match t {
@@ -123,8 +131,10 @@ pub enum Message {
     WindowOpenedSize(Size),
     WindowRawHandle(u64),
     WindowResized(Size),
+    WindowFocused,
     WindowMaximizedChecked(bool, Size),
     FlushWindowSize(u64),
+    MissingFilesChecked(HashSet<String>),
     PortableUpdateFailure(Option<String>),
     WindowCloseRequested(window::Id),
     FinishExit,
@@ -152,6 +162,17 @@ pub enum Message {
     ClearPreview,
     ConfirmDownload,
     DownloadStarted(Result<DownloadItem, String>),
+    GalleryThumbLoaded {
+        seq: u64,
+        index: usize,
+        result: Result<(u32, u32, Vec<u8>), String>,
+    },
+    DownloadGalleryImage(usize),
+    GalleryImageDownloadStarted {
+        seq: u64,
+        index: usize,
+        res: Result<DownloadItem, String>,
+    },
     PauseDownload(String),
     ResumeDownload(String),
     ResumeFinished(Result<(), String>),
@@ -219,12 +240,17 @@ pub struct App {
     dl_url: String,
     dl_inspecting: bool,
     dl_preview: Option<LinkPreview>,
+    dl_preview_seq: u64,
     dl_preview_format: String,
     dl_preview_output: String,
+    dl_gallery_thumbs: Vec<GalleryThumbState>,
+    dl_gallery_started: HashMap<usize, String>,
+    dl_thumb_cancel: Option<Arc<AtomicBool>>,
     dl_threads: u8,
     dl_playlist: bool,
     dl_filter: DownloadFilter,
     downloads: Vec<DownloadItem>,
+    missing_paths: HashSet<String>,
     dl_error: Option<String>,
     copied_dl: Option<(String, u64)>,
     copy_seq: u64,
@@ -380,12 +406,17 @@ impl App {
             dl_url: String::new(),
             dl_inspecting: false,
             dl_preview: None,
+            dl_preview_seq: 0,
             dl_preview_format: String::new(),
             dl_preview_output: String::new(),
+            dl_gallery_thumbs: Vec::new(),
+            dl_gallery_started: HashMap::new(),
+            dl_thumb_cancel: None,
             dl_threads: cfg.dl_threads,
             dl_playlist: false,
             dl_filter: DownloadFilter::All,
             downloads: persisted_downloads,
+            missing_paths: HashSet::new(),
             dl_error: None,
             copied_dl: None,
             copy_seq: 0,
@@ -444,6 +475,7 @@ impl App {
             },
             |_| Message::StartDeferredUpdateCheck,
         ));
+        tasks.push(app.refresh_missing_files_task());
         (app, Task::batch(tasks))
     }
 
@@ -460,6 +492,7 @@ impl App {
         let resize_sub = window::resize_events().map(|(_id, size)| Message::WindowResized(size));
         let win_events = window::events().filter_map(|(_id, event)| match event {
             window::Event::Opened { size, .. } => Some(Message::WindowOpenedSize(size)),
+            window::Event::Focused => Some(Message::WindowFocused),
             window::Event::FileHovered(_) => Some(Message::FileHovered),
             window::Event::FilesHoveredLeft => Some(Message::FileHoverLeft),
             window::Event::FileDropped(path) => Some(Message::FileDropped(path)),
@@ -501,7 +534,53 @@ impl App {
         let _ = self.core.save_config(&cfg);
     }
 
+    fn clear_download_preview(&mut self) {
+        if let Some(cancel) = self.dl_thumb_cancel.take() {
+            cancel.store(true, Ordering::Release);
+        }
+        self.dl_preview_seq = self.dl_preview_seq.wrapping_add(1);
+        self.dl_preview = None;
+        self.dl_preview_output.clear();
+        self.dl_playlist = false;
+        self.dl_gallery_thumbs.clear();
+        self.dl_gallery_started.clear();
+    }
+
+    fn refresh_missing_files_task(&self) -> Task<Message> {
+        let mut paths = Vec::new();
+        for d in &self.downloads {
+            if d.status == "done" && !d.file_path.is_empty() {
+                paths.push(d.file_path.clone());
+            }
+        }
+        for j in &self.jobs {
+            if j.status == "done" && !j.output_path.is_empty() {
+                paths.push(j.output_path.clone());
+            }
+        }
+        paths.extend(self.image_ws.result_paths());
+        if paths.is_empty() {
+            return Task::none();
+        }
+        Task::perform(
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    paths
+                        .into_iter()
+                        .filter(|p| !std::path::Path::new(p).exists())
+                        .collect::<HashSet<String>>()
+                })
+                .await
+                .unwrap_or_default()
+            },
+            Message::MissingFilesChecked,
+        )
+    }
+
     fn begin_graceful_exit(&self) -> Task<Message> {
+        if let Some(cancel) = &self.dl_thumb_cancel {
+            cancel.store(true, Ordering::Release);
+        }
         self.save_config();
         downloader::cancel_all_downloads(&self.core);
         converter::cancel_all_conversions(&self.core);
@@ -701,6 +780,9 @@ impl App {
                         && item.status == "done"
                         && self.main_window.is_none())
                     .then(|| item.title.clone());
+                    if item.status == "done" && !item.file_path.is_empty() {
+                        self.missing_paths.remove(&item.file_path);
+                    }
                     self.upsert_download(item);
                     if let Some(title) = finished_title {
                         notify::show_background_toast("Hustfy · Download complete", &title);
@@ -721,6 +803,9 @@ impl App {
                         .map(|j| j.status.clone());
                     let just_done = prev_status.as_deref() == Some("converting") && job.status == "done";
                     let done_name = job.name.clone();
+                    if job.status == "done" && !job.output_path.is_empty() {
+                        self.missing_paths.remove(&job.output_path);
+                    }
                     self.upsert_job(job);
                     if just_done
                         && self.main_window.is_none()
@@ -777,13 +862,23 @@ impl App {
             Message::SelectRoute(route) => {
                 self.route = route;
                 self.save_config();
+                let missing_task = self.refresh_missing_files_task();
                 if route == Route::Converter && self.engines.is_empty() {
                     let core = Arc::clone(&self.core);
-                    return Task::perform(
-                        converter::detect_engines_and_sync(core),
-                        Message::EnginesDetected,
-                    );
+                    return Task::batch([
+                        missing_task,
+                        Task::perform(
+                            converter::detect_engines_and_sync(core),
+                            Message::EnginesDetected,
+                        ),
+                    ]);
                 }
+                missing_task
+            }
+            Message::WindowFocused => self.refresh_missing_files_task(),
+            Message::MissingFilesChecked(set) => {
+                self.missing_paths = set.clone();
+                self.image_ws.set_missing_paths(set);
                 Task::none()
             }
             Message::ToggleTheme => {
@@ -803,9 +898,7 @@ impl App {
                     return self.image_ws.update(ImageMessage::BackToHub).map(Message::Image);
                 }
                 if self.route == Route::Downloads && self.dl_preview.is_some() {
-                    self.dl_preview = None;
-                    self.dl_preview_output.clear();
-                    self.dl_playlist = false;
+                    self.clear_download_preview();
                     self.dl_error = None;
                 }
                 Task::none()
@@ -845,8 +938,7 @@ impl App {
                 }
                 self.dl_inspecting = true;
                 self.dl_error = None;
-                self.dl_preview = None;
-                self.dl_playlist = false;
+                self.clear_download_preview();
                 let core = Arc::clone(&self.core);
                 Task::perform(
                     downloader::inspect_download_url(core, url),
@@ -858,6 +950,7 @@ impl App {
                 match res {
                     Ok(preview) => {
                         self.dl_error = None;
+                        self.clear_download_preview();
                         self.dl_playlist = downloader::is_pure_playlist_url(&preview.url);
                         let primary_opts = downloader::primary_options_for_preview(&preview.kind);
                         self.dl_preview_format = primary_opts
@@ -869,15 +962,71 @@ impl App {
                             &self.dl_preview_format,
                         );
                         self.dl_preview_output = out_opts.into_iter().next().unwrap_or_default();
+                        let thumb_task = match &preview.kind {
+                            LinkKind::ImageGallery { images, .. } if images.len() > 1 => {
+                                let cancel = Arc::new(AtomicBool::new(false));
+                                self.dl_thumb_cancel = Some(Arc::clone(&cancel));
+                                let seq = self.dl_preview_seq;
+                                self.dl_gallery_thumbs = (0..images.len())
+                                    .map(|i| {
+                                        if i < MAX_GALLERY_THUMBNAILS {
+                                            GalleryThumbState::Loading
+                                        } else {
+                                            GalleryThumbState::Failed
+                                        }
+                                    })
+                                    .collect();
+                                let sem = Arc::new(tokio::sync::Semaphore::new(4));
+                                let tasks: Vec<Task<Message>> = images
+                                    .iter()
+                                    .take(MAX_GALLERY_THUMBNAILS)
+                                    .enumerate()
+                                    .map(|(idx, img)| {
+                                        let client = self.core.download_client.clone();
+                                        let url = img
+                                            .thumb_url
+                                            .clone()
+                                            .unwrap_or_else(|| img.url.clone());
+                                        let referer = img.referer.clone();
+                                        let cancel_c = Arc::clone(&cancel);
+                                        let sem_c = Arc::clone(&sem);
+                                        Task::perform(
+                                            async move {
+                                                if cancel_c.load(Ordering::Acquire) {
+                                                    return Err("Cancelled".into());
+                                                }
+                                                let Ok(_permit) = sem_c.acquire_owned().await else {
+                                                    return Err("Cancelled".into());
+                                                };
+                                                if cancel_c.load(Ordering::Acquire) {
+                                                    return Err("Cancelled".into());
+                                                }
+                                                downloader::fetch_gallery_thumbnail(
+                                                    client, url, referer, cancel_c,
+                                                )
+                                                .await
+                                            },
+                                            move |result| Message::GalleryThumbLoaded {
+                                                seq,
+                                                index: idx,
+                                                result,
+                                            },
+                                        )
+                                    })
+                                    .collect();
+                                Task::batch(tasks)
+                            }
+                            _ => Task::none(),
+                        };
                         self.dl_preview = Some(preview);
+                        thumb_task
                     }
                     Err(e) => {
-                        self.dl_preview = None;
-                        self.dl_preview_output.clear();
+                        self.clear_download_preview();
                         self.dl_error = Some(e);
+                        Task::none()
                     }
                 }
-                Task::none()
             }
             Message::PreviewFormatChanged(fmt) => {
                 self.dl_preview_format = fmt;
@@ -908,9 +1057,7 @@ impl App {
                 Task::none()
             }
             Message::ClearPreview => {
-                self.dl_preview = None;
-                self.dl_preview_output.clear();
-                self.dl_playlist = false;
+                self.clear_download_preview();
                 Task::none()
             }
             Message::ConfirmDownload => {
@@ -934,9 +1081,7 @@ impl App {
             Message::DownloadStarted(res) => match res {
                 Ok(item) => {
                     self.dl_url.clear();
-                    self.dl_preview = None;
-                    self.dl_preview_output.clear();
-                    self.dl_playlist = false;
+                    self.clear_download_preview();
                     self.dl_error = None;
                     let already_finished = self
                         .downloads
@@ -953,6 +1098,80 @@ impl App {
                     Task::none()
                 }
             },
+            Message::GalleryThumbLoaded { seq, index, result } => {
+                if seq != self.dl_preview_seq {
+                    return Task::none();
+                }
+                if let Some(slot) = self.dl_gallery_thumbs.get_mut(index) {
+                    *slot = match result {
+                        Ok((w, h, rgba)) => {
+                            GalleryThumbState::Ready(iced_image::Handle::from_rgba(w, h, rgba))
+                        }
+                        Err(_) => GalleryThumbState::Failed,
+                    };
+                }
+                Task::none()
+            }
+            Message::DownloadGalleryImage(idx) => {
+                if let Some(dl_id) = self.dl_gallery_started.get(&idx) {
+                    if self
+                        .downloads
+                        .iter()
+                        .any(|d| &d.id == dl_id && matches!(d.status.as_str(), "active" | "queued"))
+                    {
+                        return Task::none();
+                    }
+                }
+                let Some(preview) = self.dl_preview.as_ref() else {
+                    return Task::none();
+                };
+                let LinkKind::ImageGallery { images, .. } = &preview.kind else {
+                    return Task::none();
+                };
+                let Some(img) = images.get(idx).cloned() else {
+                    return Task::none();
+                };
+                let fmt = downloader::compose_preview_format(
+                    &preview.kind,
+                    &self.dl_preview_format,
+                    &self.dl_preview_output,
+                );
+                let seq = self.dl_preview_seq;
+                let core = Arc::clone(&self.core);
+                self.dl_error = None;
+                Task::perform(
+                    downloader::start_single_gallery_image_download(core, img, fmt),
+                    move |res| Message::GalleryImageDownloadStarted {
+                        seq,
+                        index: idx,
+                        res,
+                    },
+                )
+            }
+            Message::GalleryImageDownloadStarted { seq, index, res } => {
+                match res {
+                    Ok(item) => {
+                        if seq == self.dl_preview_seq {
+                            self.dl_gallery_started.insert(index, item.id.clone());
+                        }
+                        if !item.file_path.is_empty() {
+                            self.missing_paths.remove(&item.file_path);
+                        }
+                        let already_finished = self
+                            .downloads
+                            .iter()
+                            .find(|d| d.id == item.id)
+                            .is_some_and(|d| matches!(d.status.as_str(), "done" | "error"));
+                        if !already_finished {
+                            self.upsert_download(item);
+                        }
+                    }
+                    Err(e) => {
+                        self.dl_error = Some(e);
+                    }
+                }
+                Task::none()
+            }
             Message::PauseDownload(id) => {
                 let _ = downloader::pause_download(&self.core, &id);
                 Task::none()
@@ -1026,6 +1245,11 @@ impl App {
                 Task::none()
             }
             Message::OpenPath(path) => {
+                if !std::path::Path::new(&path).exists() {
+                    self.missing_paths.insert(path);
+                    self.image_ws.set_missing_paths(self.missing_paths.clone());
+                    return Task::none();
+                }
                 if let Err(e) = downloader::open_path_in_explorer(&path) {
                     match self.route {
                         Route::Converter => self.conv_error = Some(e),
@@ -1352,7 +1576,7 @@ impl App {
 
         let content_w = (self.viewport_width - 232.0 - 1.0 - 52.0).max(320.0);
         let main_content = match self.route {
-            Route::Downloads => self.view_downloads(p),
+            Route::Downloads => self.view_downloads(p, content_w),
             Route::Converter => self.view_converter(p),
             Route::Image => self.image_ws.view(p, self.dark, content_w).map(Message::Image),
         };
@@ -1408,7 +1632,7 @@ impl App {
             format!("Check update (v{})", updater::CURRENT_VERSION)
         };
         let update_icon = if update_flashing {
-            icons::check(14.0, p.text)
+            icons::check(14.0, p.success)
         } else {
             icons::refresh(
                 14.0,
@@ -1644,7 +1868,7 @@ impl App {
             .into()
     }
 
-    fn view_downloads(&self, p: theme::Palette) -> Element<'_, Message> {
+    fn view_downloads(&self, p: theme::Palette, content_w: f32) -> Element<'_, Message> {
         let active_count = self.downloads.iter().filter(|d| d.status == "active").count();
         let active_tab_count = self
             .downloads
@@ -1693,7 +1917,7 @@ impl App {
         content = content.push(input_bar);
 
         if let Some(preview) = &self.dl_preview {
-            content = content.push(self.view_download_preview(preview, p));
+            content = content.push(self.view_download_preview(preview, p, content_w));
         }
 
         if let Some(err) = &self.dl_error {
@@ -1803,6 +2027,7 @@ impl App {
         &'a self,
         preview: &'a LinkPreview,
         p: theme::Palette,
+        content_w: f32,
     ) -> Element<'a, Message> {
         let threads: Vec<String> = THREAD_OPTIONS.iter().map(|s| s.to_string()).collect();
 
@@ -1873,7 +2098,7 @@ impl App {
                 )
                 .text_size(12.0)
                 .padding(Padding::from([7, 10]))
-                .width(142)
+                .width(108)
                 .style(theme::pick_style(p))
                 .menu_style(theme::menu_style(p)),
             );
@@ -1887,7 +2112,7 @@ impl App {
                 )
                 .text_size(12.0)
                 .padding(Padding::from([7, 10]))
-                .width(126)
+                .width(124)
                 .style(theme::pick_style(p))
                 .menu_style(theme::menu_style(p)),
             );
@@ -1914,9 +2139,15 @@ impl App {
                     .style(theme::filter_btn_style(p, self.dl_playlist)),
             );
         }
+        let download_label = match &preview.kind {
+            LinkKind::ImageGallery { images, .. } if images.len() > 1 => {
+                format!("Download all ({})", images.len())
+            }
+            _ => "Download".into(),
+        };
         action_row = action_row
             .push(
-                button(text("Download").size(12.5))
+                button(text(download_label).size(12.5))
                     .on_press(Message::ConfirmDownload)
                     .padding(Padding::from([8, 16]))
                     .style(theme::primary_btn_style(p)),
@@ -1938,7 +2169,7 @@ impl App {
         .spacing(3)
         .width(Length::Fill);
 
-        let body: Element<'a, Message> = if self.viewport_width < 1040.0 {
+        let header: Element<'a, Message> = if self.viewport_width < 1040.0 {
             column![title_col, action_row]
                 .spacing(8)
                 .width(Length::Fill)
@@ -1948,6 +2179,156 @@ impl App {
                 .spacing(8)
                 .align_y(Alignment::Center)
                 .into()
+        };
+
+        let body: Element<'a, Message> = match &preview.kind {
+            LinkKind::ImageGallery { images, .. } if images.len() > 1 => {
+                let cols: usize = if content_w >= 960.0 {
+                    5
+                } else if content_w >= 740.0 {
+                    4
+                } else {
+                    3
+                };
+                let gap = 10.0_f32;
+                let inner_w = (content_w - 28.0).max(240.0);
+                let cell_w = ((inner_w - gap * (cols.saturating_sub(1) as f32)) / cols as f32)
+                    .floor()
+                    .max(96.0);
+                let thumb_h = cell_w.clamp(96.0, 170.0);
+
+                let mut grid = Column::new().spacing(gap).width(Length::Fill);
+                let indices: Vec<usize> = (0..images.len()).collect();
+                for chunk in indices.chunks(cols) {
+                    let mut grid_row = row![].spacing(gap).width(Length::Fill);
+                    for &idx in chunk {
+                        let thumb_base: Element<'a, Message> = match self.dl_gallery_thumbs.get(idx)
+                        {
+                            Some(GalleryThumbState::Ready(handle)) => container(
+                                iced_image::Image::new(handle.clone())
+                                    .width(Length::Fill)
+                                    .height(Length::Fixed(thumb_h))
+                                    .content_fit(iced::ContentFit::Contain),
+                            )
+                            .width(Length::Fill)
+                            .height(Length::Fixed(thumb_h))
+                            .center_x(Length::Fill)
+                            .center_y(Length::Fixed(thumb_h))
+                            .style(theme::gallery_thumb_bg_style(p))
+                            .into(),
+                            _ => container(icons::image_icon(22.0, p.muted))
+                                .width(Length::Fill)
+                                .height(Length::Fixed(thumb_h))
+                                .center_x(Length::Fill)
+                                .center_y(Length::Fixed(thumb_h))
+                                .style(theme::gallery_thumb_bg_style(p))
+                                .into(),
+                        };
+                        let badge = container(
+                            container(text(format!("{}", idx + 1)).size(11.0).color(iced::Color::WHITE))
+                                .padding(Padding::from([2, 7]))
+                                .style(theme::gallery_badge_style()),
+                        )
+                        .padding(Padding::new(6.0));
+                        let thumb_box = stack![thumb_base, badge]
+                            .width(Length::Fill)
+                            .height(Length::Fixed(thumb_h));
+
+                        let dl_item = self
+                            .dl_gallery_started
+                            .get(&idx)
+                            .and_then(|id| self.downloads.iter().find(|d| &d.id == id));
+                        let btn_el: Element<'a, Message> = match dl_item {
+                            Some(d) if matches!(d.status.as_str(), "active" | "queued") => button(
+                                text("Downloading...")
+                                    .size(11.5)
+                                    .color(p.muted)
+                                    .align_x(Alignment::Center)
+                                    .width(Length::Fill),
+                            )
+                            .padding(Padding::from([6, 8]))
+                            .width(Length::Fill)
+                            .style(theme::secondary_btn_style(p))
+                            .into(),
+                            Some(d)
+                                if d.status == "done"
+                                    && !d.file_path.is_empty()
+                                    && self.missing_paths.contains(&d.file_path) =>
+                            {
+                                button(
+                                    text("Deleted · Retry")
+                                        .size(11.5)
+                                        .color(p.error_fg)
+                                        .align_x(Alignment::Center)
+                                        .width(Length::Fill),
+                                )
+                                .on_press(Message::DownloadGalleryImage(idx))
+                                .padding(Padding::from([6, 8]))
+                                .width(Length::Fill)
+                                .style(theme::secondary_btn_style(p))
+                                .into()
+                            }
+                            Some(d) if d.status == "done" && !d.file_path.is_empty() => button(
+                                text("Saved")
+                                    .size(11.5)
+                                    .color(p.success)
+                                    .align_x(Alignment::Center)
+                                    .width(Length::Fill),
+                            )
+                            .on_press(Message::OpenPath(d.file_path.clone()))
+                            .padding(Padding::from([6, 8]))
+                            .width(Length::Fill)
+                            .style(theme::secondary_btn_style(p))
+                            .into(),
+                            Some(d) if d.status == "error" => button(
+                                text("Retry")
+                                    .size(11.5)
+                                    .color(p.error_fg)
+                                    .align_x(Alignment::Center)
+                                    .width(Length::Fill),
+                            )
+                            .on_press(Message::DownloadGalleryImage(idx))
+                            .padding(Padding::from([6, 8]))
+                            .width(Length::Fill)
+                            .style(theme::secondary_btn_style(p))
+                            .into(),
+                            _ => button(
+                                text("Download")
+                                    .size(11.5)
+                                    .align_x(Alignment::Center)
+                                    .width(Length::Fill),
+                            )
+                            .on_press(Message::DownloadGalleryImage(idx))
+                            .padding(Padding::from([6, 8]))
+                            .width(Length::Fill)
+                            .style(theme::primary_btn_style(p))
+                            .into(),
+                        };
+
+                        let card = column![thumb_box, btn_el].spacing(6).width(Length::Fill);
+                        grid_row = grid_row.push(card);
+                    }
+                    for _ in chunk.len()..cols {
+                        grid_row = grid_row.push(space::horizontal().width(Length::Fill));
+                    }
+                    grid = grid.push(grid_row);
+                }
+
+                let grid_scroll = container(
+                    scrollable(grid)
+                        .height(Length::Shrink)
+                        .direction(theme::hidden_scroll_dir())
+                        .style(theme::scroll_style(p)),
+                )
+                .max_height((self.win_height * 0.46).clamp(220.0, 420.0))
+                .width(Length::Fill);
+
+                column![header, grid_scroll]
+                    .spacing(12)
+                    .width(Length::Fill)
+                    .into()
+            }
+            _ => header,
         };
 
         container(body)
@@ -1962,6 +2343,9 @@ impl App {
         item: &'a DownloadItem,
         p: theme::Palette,
     ) -> Element<'a, Message> {
+        let is_deleted = item.status == "done"
+            && !item.file_path.is_empty()
+            && self.missing_paths.contains(&item.file_path);
         let is_copied = self
             .copied_dl
             .as_ref()
@@ -1969,7 +2353,7 @@ impl App {
             .unwrap_or(false);
         let copy_btn = icon_tooltip(
             button(if is_copied {
-                icons::check(13.0, p.text)
+                icons::check(13.0, p.success)
             } else {
                 icons::copy(13.0, p.muted)
             })
@@ -2010,6 +2394,17 @@ impl App {
                     .style(theme::secondary_btn_style(p)),
                 );
             }
+            "done" if is_deleted => {
+                actions = actions.push(icon_tooltip(
+                    button(icons::refresh(13.0, p.text))
+                        .on_press(Message::ResumeDownload(item.id.clone()))
+                        .padding(Padding::from([6, 9]))
+                        .style(theme::secondary_btn_style(p)),
+                    "Redownload file",
+                    p,
+                    tooltip::Position::Top,
+                ));
+            }
             "done" if !item.file_path.is_empty() => {
                 actions = actions.push(icon_tooltip(
                     button(icons::folder(14.0, p.text))
@@ -2036,18 +2431,26 @@ impl App {
             } else {
                 item.downloaded_bytes
             };
-            let summary = if size_bytes > 0 {
-                format!("{} · Done", format_bytes(size_bytes))
+            let mut summary_row = row![].align_y(Alignment::Center);
+            if size_bytes > 0 {
+                summary_row = summary_row.push(
+                    text(format!("{} · ", format_bytes(size_bytes)))
+                        .size(11.5)
+                        .color(p.muted),
+                );
+            }
+            summary_row = summary_row.push(if is_deleted {
+                text("Deleted").size(11.5).color(p.error_fg)
             } else {
-                "Done".into()
-            };
+                text("Done").size(11.5).color(p.success)
+            });
             let done_row = row![
                 column![
                     text(item.title.as_str())
                         .size(13.5)
-                        .color(p.text)
+                        .color(if is_deleted { p.muted } else { p.text })
                         .wrapping(text::Wrapping::WordOrGlyph),
-                    text(summary).size(11.5).color(p.muted),
+                    summary_row,
                 ]
                 .spacing(3)
                 .width(Length::Fill),
@@ -2090,7 +2493,7 @@ impl App {
             }
             "queued" => "Queued".into(),
             "paused" => "Paused".into(),
-            "error" => "Error".into(),
+            "error" => "Failed".into(),
             other => other.to_string(),
         };
 
@@ -2278,6 +2681,9 @@ impl App {
         p: theme::Palette,
     ) -> Element<'a, Message> {
         let id_for_pick = job.id.clone();
+        let is_deleted = job.status == "done"
+            && !job.output_path.is_empty()
+            && self.missing_paths.contains(&job.output_path);
         let target_options: Vec<String> = job.targets.iter().map(|t| t.to_uppercase()).collect();
         let selected_target = Some(job.to_ext.to_uppercase());
 
@@ -2308,8 +2714,18 @@ impl App {
             .spacing(8)
             .align_y(Alignment::Center)
             .into(),
+            "done" if is_deleted => row![
+                text("Deleted").size(12.0).color(p.error_fg),
+                button(text("Retry").size(12.0))
+                    .on_press(Message::StartConvertJob(job.id.clone()))
+                    .padding(Padding::from([6, 12]))
+                    .style(theme::secondary_btn_style(p)),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .into(),
             "done" if !job.output_path.is_empty() => row![
-                text("Done").size(12.0).color(p.text),
+                text("Done").size(12.0).color(p.success),
                 icon_tooltip(
                     button(icons::folder(14.0, p.text))
                         .on_press(Message::OpenPath(job.output_path.clone()))
@@ -2323,12 +2739,17 @@ impl App {
             .spacing(8)
             .align_y(Alignment::Center)
             .into(),
-            "done" => text("Done").size(12.0).color(p.text).into(),
-            "error" => button(text("Retry").size(12.0))
-                .on_press(Message::StartConvertJob(job.id.clone()))
-                .padding(Padding::from([6, 12]))
-                .style(theme::secondary_btn_style(p))
-                .into(),
+            "done" => text("Done").size(12.0).color(p.success).into(),
+            "error" => row![
+                text("Failed").size(12.0).color(p.error_fg),
+                button(text("Retry").size(12.0))
+                    .on_press(Message::StartConvertJob(job.id.clone()))
+                    .padding(Padding::from([6, 12]))
+                    .style(theme::secondary_btn_style(p)),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .into(),
             _ if !job.engine_ready => button(text("Install").size(12.0))
                 .on_press_maybe(
                     self.installing_tool
@@ -2381,7 +2802,7 @@ impl App {
             column![
                 text(job.name.as_str())
                     .size(13.0)
-                    .color(p.text)
+                    .color(if is_deleted { p.muted } else { p.text })
                     .wrapping(text::Wrapping::WordOrGlyph),
                 meta_row
             ]

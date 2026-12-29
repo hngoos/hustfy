@@ -18,6 +18,7 @@ pub struct Palette {
     pub primary_bg: Color,
     pub primary_fg: Color,
     pub primary_hover: Color,
+    pub success: Color,
     pub badge_bg: Color,
     pub error_bg: Color,
     pub error_fg: Color,
@@ -40,6 +41,7 @@ pub fn palette(dark: bool) -> Palette {
             primary_bg: Color::from_rgb8(0xF4, 0xF4, 0xF5),
             primary_fg: Color::from_rgb8(0x0A, 0x0A, 0x0A),
             primary_hover: Color::from_rgb8(0xDC, 0xDC, 0xE0),
+            success: Color::from_rgb8(0x4A, 0xDE, 0x80),
             badge_bg: Color::from_rgb8(0x22, 0x22, 0x25),
             error_bg: Color::from_rgb8(0x1E, 0x14, 0x14),
             error_fg: Color::from_rgb8(0xE5, 0x73, 0x73),
@@ -60,6 +62,7 @@ pub fn palette(dark: bool) -> Palette {
             primary_bg: Color::from_rgb8(0x11, 0x11, 0x11),
             primary_fg: Color::from_rgb8(0xFF, 0xFF, 0xFF),
             primary_hover: Color::from_rgb8(0x2A, 0x2A, 0x2E),
+            success: Color::from_rgb8(0x15, 0x80, 0x3D),
             badge_bg: Color::from_rgb8(0xE8, 0xE8, 0xEC),
             error_bg: Color::from_rgb8(0xFD, 0xF2, 0xF2),
             error_fg: Color::from_rgb8(0xB4, 0x23, 0x18),
@@ -77,7 +80,7 @@ pub fn iced_theme(dark: bool) -> Theme {
             background: p.bg,
             text: p.text,
             primary: p.primary_bg,
-            success: p.text,
+            success: p.success,
             warning: p.muted,
             danger: p.error_fg,
         },
@@ -452,6 +455,30 @@ pub fn tile_icon_box_style(p: Palette) -> impl Fn(&Theme) -> container::Style {
             color: p.border,
             width: 1.0,
             radius: 14.0.into(),
+        },
+        ..Default::default()
+    }
+}
+
+pub fn gallery_badge_style() -> impl Fn(&Theme) -> container::Style {
+    move |_| container::Style {
+        background: Some(Background::Color(Color::from_rgba(0.0, 0.0, 0.0, 0.74))),
+        border: Border {
+            color: Color::TRANSPARENT,
+            width: 0.0,
+            radius: 999.0.into(),
+        },
+        ..Default::default()
+    }
+}
+
+pub fn gallery_thumb_bg_style(p: Palette) -> impl Fn(&Theme) -> container::Style {
+    move |_| container::Style {
+        background: Some(Background::Color(p.input_bg)),
+        border: Border {
+            color: p.border,
+            width: 1.0,
+            radius: 6.0.into(),
         },
         ..Default::default()
     }

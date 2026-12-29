@@ -288,6 +288,7 @@ pub struct ImageWorkspace {
     busy: bool,
     error: Option<String>,
     results: Vec<ToolResultSummary>,
+    missing_paths: std::collections::HashSet<String>,
     text_output: String,
     copied_seq: u64,
     copied_flash: bool,
@@ -627,6 +628,7 @@ impl ImageWorkspace {
             busy: false,
             error: None,
             results: Vec::new(),
+            missing_paths: std::collections::HashSet::new(),
             text_output: String::new(),
             copied_seq: 0,
             copied_flash: false,
@@ -754,6 +756,14 @@ impl ImageWorkspace {
 
     pub fn is_installing_ai(&self) -> bool {
         self.ai_installing.is_some()
+    }
+
+    pub fn result_paths(&self) -> Vec<String> {
+        self.results.iter().map(|r| r.path.clone()).collect()
+    }
+
+    pub fn set_missing_paths(&mut self, missing: std::collections::HashSet<String>) {
+        self.missing_paths = missing;
     }
 
     fn fit_contain_rgba(src: &image::DynamicImage, tw: u32, th: u32) -> Vec<u8> {
@@ -2740,6 +2750,9 @@ impl ImageWorkspace {
                         } else {
                             None
                         };
+                        for r in &items {
+                            self.missing_paths.remove(&r.path);
+                        }
                         self.results = items;
                         if let Some(pp) = preview_path {
                             return Task::perform(
@@ -2806,6 +2819,10 @@ impl ImageWorkspace {
                 Task::none()
             }
             ImageMessage::OpenPath(p) => {
+                if !std::path::Path::new(&p).exists() {
+                    self.missing_paths.insert(p);
+                    return Task::none();
+                }
                 if let Err(e) = downloader::open_path_in_explorer(&p) {
                     self.error = Some(e);
                 }
@@ -3567,31 +3584,38 @@ impl ImageWorkspace {
         if !self.results.is_empty() {
             let mut res_col = Column::new().spacing(6).width(Length::Fill);
             for r in &self.results {
+                let is_deleted = self.missing_paths.contains(&r.path);
+                let mut item_row = row![
+                    column![
+                        text(r.title.as_str())
+                            .size(12.5)
+                            .color(if is_deleted { p.muted } else { p.text }),
+                        text(r.detail.as_str()).size(11.0).color(p.muted),
+                    ]
+                    .spacing(2)
+                    .width(Length::Fill),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center);
+                if is_deleted {
+                    item_row = item_row.push(text("Deleted").size(11.5).color(p.error_fg));
+                } else {
+                    item_row = item_row
+                        .push(text("Done").size(11.5).color(p.success))
+                        .push(tip(
+                            button(icons::folder(14.0, p.text))
+                                .on_press(ImageMessage::OpenPath(r.path.clone()))
+                                .padding(Padding::from([5, 8]))
+                                .style(theme::secondary_btn_style(p)),
+                            "Open file location",
+                            p,
+                        ));
+                }
                 res_col = res_col.push(
-                    container(
-                        row![
-                            column![
-                                text(r.title.as_str()).size(12.5).color(p.text),
-                                text(r.detail.as_str()).size(11.0).color(p.muted),
-                            ]
-                            .spacing(2)
-                            .width(Length::Fill),
-                            text("Done").size(11.5).color(p.text),
-                            tip(
-                                button(icons::folder(14.0, p.text))
-                                    .on_press(ImageMessage::OpenPath(r.path.clone()))
-                                    .padding(Padding::from([5, 8]))
-                                    .style(theme::secondary_btn_style(p)),
-                                "Open file location",
-                                p,
-                            ),
-                        ]
-                        .spacing(8)
-                        .align_y(Alignment::Center),
-                    )
-                    .padding(Padding::from([8, 12]))
-                    .width(Length::Fill)
-                    .style(theme::card_style(p)),
+                    container(item_row)
+                        .padding(Padding::from([8, 12]))
+                        .width(Length::Fill)
+                        .style(theme::card_style(p)),
                 );
             }
             if self.results.len() > 2 {

@@ -740,6 +740,7 @@ pub fn parse_gdrive_confirm_form(html: &str) -> Result<Option<String>, String> {
 #[derive(Debug, Clone)]
 pub struct GalleryImage {
     pub url: String,
+    pub thumb_url: Option<String>,
     pub filename: String,
     pub referer: Option<String>,
 }
@@ -762,7 +763,8 @@ pub enum LinkKind {
         title: String,
         site: String,
         duration_secs: Option<u64>,
-        formats: Vec<String>,
+        video_formats: Vec<String>,
+        qualities_by_format: HashMap<String, Vec<String>>,
         has_playlist: bool,
         has_video: bool,
     },
@@ -798,31 +800,77 @@ pub fn url_looks_like_playlist(raw: &str) -> bool {
     false
 }
 
-pub fn build_media_formats_from_heights(heights: &[u64], has_video: bool) -> Vec<String> {
-    if !has_video {
-        return vec!["Audio Only".into()];
+pub fn bucket_video_height(eff_height: u64) -> Option<u32> {
+    if eff_height >= 4000 {
+        Some(4320)
+    } else if eff_height >= 2000 {
+        Some(2160)
+    } else if eff_height >= 1350 {
+        Some(1440)
+    } else if eff_height >= 1000 {
+        Some(1080)
+    } else if eff_height >= 680 {
+        Some(720)
+    } else if eff_height >= 450 {
+        Some(480)
+    } else if eff_height >= 320 {
+        Some(360)
+    } else if eff_height >= 210 {
+        Some(240)
+    } else if eff_height >= 120 {
+        Some(144)
+    } else {
+        None
     }
-    let mut out = vec!["Video · Best".to_string()];
-    let tiers: &[(u64, u64, &str)] = &[
-        (2160, u64::MAX, "Video · 4K (2160p)"),
-        (1440, 2160, "Video · 1440p"),
-        (1080, 1440, "Video · 1080p"),
-        (720, 1080, "Video · 720p"),
-        (480, 720, "Video · 480p"),
-        (360, 480, "Video · 360p"),
-    ];
-    for &(lo, hi, label) in tiers {
-        if heights.iter().any(|&h| h >= lo && h < hi) {
-            out.push(label.to_string());
+}
+
+pub fn build_video_quality_labels(entries: &[(u64, f64)]) -> Vec<String> {
+    let mut tiers: std::collections::BTreeMap<u32, f64> = std::collections::BTreeMap::new();
+    for &(eff_h, fps) in entries {
+        if let Some(tier) = bucket_video_height(eff_h) {
+            let safe_fps = if fps.is_finite() && fps > 0.0 { fps } else { 0.0 };
+            let slot = tiers.entry(tier).or_insert(0.0);
+            if safe_fps > *slot {
+                *slot = safe_fps;
+            }
         }
     }
-    out.push("Audio Only".into());
-    out
+    if tiers.is_empty() {
+        return vec!["Best".into()];
+    }
+    tiers
+        .into_iter()
+        .rev()
+        .map(|(tier, fps)| {
+            if fps >= 48.0 {
+                format!("{}p{}", tier, fps.round() as u32)
+            } else {
+                format!("{}p", tier)
+            }
+        })
+        .collect()
 }
 
 pub fn primary_options_for_preview(kind: &LinkKind) -> Vec<String> {
     match kind {
-        LinkKind::Media { formats, .. } => formats.clone(),
+        LinkKind::Media {
+            video_formats,
+            has_video,
+            ..
+        } => {
+            let mut out = Vec::new();
+            if *has_video {
+                if video_formats.is_empty() {
+                    out.push("MP4".into());
+                } else {
+                    out.extend(video_formats.iter().cloned());
+                }
+            }
+            for a in ["MP3", "M4A", "WAV", "FLAC"] {
+                out.push(a.into());
+            }
+            out
+        }
         LinkKind::DirectFile { is_image: true, .. } | LinkKind::ImageGallery { .. } => {
             ["Original", "PNG", "JPG", "WebP"]
                 .iter()
@@ -839,26 +887,26 @@ pub fn primary_options_for_preview(kind: &LinkKind) -> Vec<String> {
 
 pub fn output_options_for_preview(kind: &LinkKind, primary: &str) -> Vec<String> {
     match kind {
-        LinkKind::Media { .. } => {
-            if primary == "Audio Only" || primary.starts_with("Audio") {
-                [
-                    "MP3 · 320k",
-                    "MP3 · 192k",
-                    "MP3 · 128k",
-                    "M4A · Best",
-                    "WAV · Lossless",
-                    "FLAC · Lossless",
-                ]
+        LinkKind::Media {
+            qualities_by_format,
+            ..
+        } => match primary {
+            "MP3" => ["320 kbps", "192 kbps", "128 kbps"]
                 .iter()
                 .map(|s| s.to_string())
-                .collect()
-            } else {
-                ["MP4", "MKV", "MOV", "WebM", "GIF"]
-                    .iter()
-                    .map(|s| s.to_string())
-                    .collect()
-            }
-        }
+                .collect(),
+            "M4A" => ["Best", "192 kbps", "128 kbps"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+            "WAV" | "FLAC" => vec!["Lossless".into()],
+            _ => qualities_by_format
+                .get(primary)
+                .or_else(|| qualities_by_format.get("ALL"))
+                .filter(|v| !v.is_empty())
+                .cloned()
+                .unwrap_or_else(|| vec!["Best".into()]),
+        },
         LinkKind::DirectFile { is_image: true, .. } | LinkKind::ImageGallery { .. } => {
             if matches!(primary, "JPG" | "WebP") {
                 ["High (92%)", "Balanced (82%)", "Compact (70%)"]
@@ -883,20 +931,13 @@ pub fn output_options_for_preview(kind: &LinkKind, primary: &str) -> Vec<String>
 pub fn compose_preview_format(kind: &LinkKind, primary: &str, secondary: &str) -> String {
     match kind {
         LinkKind::Media { .. } => {
-            if primary == "Audio Only" || primary.starts_with("Audio") {
-                let sec = if secondary.is_empty() {
-                    "MP3 · 320k"
-                } else {
-                    secondary
-                };
-                format!("Audio · {}", sec)
+            if matches!(primary, "MP3" | "M4A" | "WAV" | "FLAC") {
+                let sec = if secondary.is_empty() { "Best" } else { secondary };
+                format!("Audio · {} · {}", primary, sec)
             } else {
-                let sec = if secondary.is_empty() {
-                    "MP4"
-                } else {
-                    secondary
-                };
-                format!("{} · {}", primary, sec)
+                let q = if secondary.is_empty() { "Best" } else { secondary };
+                let fmt = if primary.is_empty() { "MP4" } else { primary };
+                format!("Video · {} · {}", q, fmt)
             }
         }
         LinkKind::DirectFile { is_image: true, .. } | LinkKind::ImageGallery { .. } => {
@@ -943,7 +984,7 @@ pub fn compose_preview_format(kind: &LinkKind, primary: &str, secondary: &str) -
 pub enum ParsedMediaFormat {
     Audio {
         ext: &'static str,
-        mp3_bitrate: Option<&'static str>,
+        bitrate: Option<&'static str>,
     },
     Video {
         height: Option<u32>,
@@ -957,19 +998,26 @@ pub fn parse_media_format(fmt: &str) -> ParsedMediaFormat {
         if upper.contains("FLAC") {
             return ParsedMediaFormat::Audio {
                 ext: "flac",
-                mp3_bitrate: None,
+                bitrate: None,
             };
         }
         if upper.contains("WAV") {
             return ParsedMediaFormat::Audio {
                 ext: "wav",
-                mp3_bitrate: None,
+                bitrate: None,
             };
         }
         if upper.contains("M4A") {
+            let br = if upper.contains("128") {
+                Some("128K")
+            } else if upper.contains("192") {
+                Some("192K")
+            } else {
+                None
+            };
             return ParsedMediaFormat::Audio {
                 ext: "m4a",
-                mp3_bitrate: None,
+                bitrate: br,
             };
         }
         let br = if upper.contains("128") {
@@ -981,7 +1029,7 @@ pub fn parse_media_format(fmt: &str) -> ParsedMediaFormat {
         };
         return ParsedMediaFormat::Audio {
             ext: "mp3",
-            mp3_bitrate: Some(br),
+            bitrate: Some(br),
         };
     }
 
@@ -1041,7 +1089,9 @@ pub fn parse_ugoira_format(fmt: &str) -> (&'static str, bool) {
 }
 
 pub fn parse_target_video_height(format: &str) -> Option<u32> {
-    if format.contains("2160") || format.contains("4K") {
+    if format.contains("4320") || format.contains("8K") {
+        Some(4320)
+    } else if format.contains("2160") || format.contains("4K") {
         Some(2160)
     } else if format.contains("1440") {
         Some(1440)
@@ -1053,6 +1103,10 @@ pub fn parse_target_video_height(format: &str) -> Option<u32> {
         Some(480)
     } else if format.contains("360") {
         Some(360)
+    } else if format.contains("240") {
+        Some(240)
+    } else if format.contains("144") {
+        Some(144)
     } else {
         None
     }
@@ -1427,6 +1481,10 @@ async fn resolve_pixiv_artwork(
     let body = meta_val
         .get("body")
         .ok_or_else(|| "Private, age-restricted (R-18), or unavailable Pixiv artwork — Hustfy only downloads public links.".to_string())?;
+    let x_restrict = body.get("xRestrict").and_then(|v| v.as_u64()).unwrap_or(0);
+    if x_restrict > 0 {
+        return Err("Pixiv R-18 / age-restricted artwork requires a logged-in Pixiv account — Hustfy only downloads public links.".into());
+    }
     let title = body
         .get("title")
         .and_then(|v| v.as_str())
@@ -1528,8 +1586,15 @@ async fn resolve_pixiv_artwork(
             } else {
                 ensure_filename_ext(raw_name, "", img_url)
             };
+            let thumb_url = item
+                .get("urls")
+                .and_then(|u| u.get("small").or_else(|| u.get("thumb_mini")).or_else(|| u.get("regular")))
+                .and_then(|v| v.as_str())
+                .filter(|s| s.starts_with("https://") || s.starts_with("http://"))
+                .map(str::to_string);
             images.push(GalleryImage {
                 url: img_url.to_string(),
+                thumb_url,
                 filename,
                 referer: Some("https://www.pixiv.net/".into()),
             });
@@ -1575,7 +1640,7 @@ pub fn parse_x_status(raw: &str) -> Option<(String, String, bool)> {
     Some((user.to_string(), (*id).to_string(), explicit_photo))
 }
 
-fn upgrade_twimg_orig(raw_url: &str) -> String {
+fn set_twimg_name(raw_url: &str, name: &str) -> String {
     let Ok(mut u) = Url::parse(raw_url) else {
         return raw_url.to_string();
     };
@@ -1588,7 +1653,7 @@ fn upgrade_twimg_orig(raw_url: &str) -> String {
         .filter(|(k, _)| !k.eq_ignore_ascii_case("name"))
         .map(|(k, v)| (k.into_owned(), v.into_owned()))
         .collect();
-    pairs.push(("name".into(), "orig".into()));
+    pairs.push(("name".into(), name.into()));
     let mut qp = u.query_pairs_mut();
     qp.clear();
     for (k, v) in pairs {
@@ -1596,6 +1661,10 @@ fn upgrade_twimg_orig(raw_url: &str) -> String {
     }
     drop(qp);
     u.to_string()
+}
+
+fn upgrade_twimg_orig(raw_url: &str) -> String {
+    set_twimg_name(raw_url, "orig")
 }
 
 async fn resolve_x_photos(
@@ -1681,6 +1750,7 @@ async fn resolve_x_photos(
         };
         images.push(GalleryImage {
             url: img_url,
+            thumb_url: Some(set_twimg_name(raw_u, "small")),
             filename,
             referer: None,
         });
@@ -1820,6 +1890,7 @@ async fn resolve_tiktok_photos(
             };
             GalleryImage {
                 url: img_url.to_string(),
+                thumb_url: None,
                 filename,
                 referer: None,
             }
@@ -2027,32 +2098,101 @@ pub async fn inspect_download_url(
         .map(|d| d.max(0.0) as u64);
 
     let is_playlist_type = json_val.get("_type").and_then(|v| v.as_str()) == Some("playlist");
-    let mut heights = Vec::new();
+    let mut all_video_entries: Vec<(u64, f64)> = Vec::new();
+    let mut per_ext_entries: HashMap<&'static str, Vec<(u64, f64)>> = HashMap::new();
     let mut has_video = false;
+    let mut is_playlist_default = false;
     if let Some(arr) = json_val.get("formats").and_then(|v| v.as_array()) {
         for f in arr {
-            let vcodec = f.get("vcodec").and_then(|v| v.as_str()).unwrap_or("none");
-            if vcodec != "none" {
-                has_video = true;
-                let h = f.get("height").and_then(|v| v.as_u64()).unwrap_or(0);
-                let w = f.get("width").and_then(|v| v.as_u64()).unwrap_or(0);
-                // Use short edge so vertical 1080×1920 Shorts/Reels classify as 1080p.
-                let eff = if w > 0 && h > 0 { w.min(h) } else { h.max(w) };
+            let vcodec_opt = f.get("vcodec").and_then(|v| v.as_str());
+            if vcodec_opt == Some("none") {
+                continue;
+            }
+            let ext_lower = f
+                .get("ext")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if matches!(
+                ext_lower.as_str(),
+                "mhtml" | "jpg" | "jpeg" | "png" | "webp"
+            ) {
+                continue;
+            }
+            let h = f.get("height").and_then(|v| v.as_u64()).unwrap_or(0);
+            let w = f.get("width").and_then(|v| v.as_u64()).unwrap_or(0);
+            if vcodec_opt.is_none() && h == 0 && w == 0 {
+                continue;
+            }
+            has_video = true;
+            // Use short edge so vertical 1080×1920 Shorts/Reels classify as 1080p.
+            let eff = if w > 0 && h > 0 { w.min(h) } else { h.max(w) };
+            let fps = f.get("fps").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            if eff > 0 {
+                all_video_entries.push((eff, fps));
+            }
+            let container = match ext_lower.as_str() {
+                "mp4" | "m4v" => Some("MP4"),
+                "webm" => Some("WebM"),
+                "mkv" => Some("MKV"),
+                "mov" => Some("MOV"),
+                _ => None,
+            };
+            if let Some(c) = container {
+                let bucket = per_ext_entries.entry(c).or_default();
                 if eff > 0 {
-                    heights.push(eff);
+                    bucket.push((eff, fps));
                 }
             }
         }
     } else if let Some(h) = json_val.get("height").and_then(|v| v.as_u64()).filter(|&h| h > 0) {
         has_video = true;
         let w = json_val.get("width").and_then(|v| v.as_u64()).unwrap_or(0);
-        heights.push(if w > 0 { w.min(h) } else { h });
+        let eff = if w > 0 { w.min(h) } else { h };
+        let fps = json_val.get("fps").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        all_video_entries.push((eff, fps));
+        per_ext_entries.entry("MP4").or_default().push((eff, fps));
     } else if is_playlist_type {
         has_video = true;
-        heights.extend([2160, 1440, 1080, 720]);
+        is_playlist_default = true;
     }
 
-    let formats = build_media_formats_from_heights(&heights, has_video);
+    let mut video_formats = Vec::new();
+    let mut qualities_by_format: HashMap<String, Vec<String>> = HashMap::new();
+    if has_video {
+        if is_playlist_default {
+            let defaults: Vec<String> = ["2160p", "1440p", "1080p", "720p", "480p", "360p"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect();
+            video_formats.push("MP4".into());
+            qualities_by_format.insert("ALL".into(), defaults.clone());
+            qualities_by_format.insert("MP4".into(), defaults);
+        } else {
+            for &c in &["MP4", "WebM", "MKV", "MOV"] {
+                if per_ext_entries.contains_key(c) {
+                    video_formats.push(c.to_string());
+                }
+            }
+            if video_formats.is_empty() {
+                video_formats.push("MP4".into());
+            }
+            let all_labels = build_video_quality_labels(&all_video_entries);
+            qualities_by_format.insert("ALL".into(), all_labels.clone());
+            for c in &video_formats {
+                if c == "MP4" {
+                    qualities_by_format.insert(c.clone(), all_labels.clone());
+                } else {
+                    let labels = per_ext_entries
+                        .get(c.as_str())
+                        .filter(|v| !v.is_empty())
+                        .map(|v| build_video_quality_labels(v))
+                        .unwrap_or_else(|| all_labels.clone());
+                    qualities_by_format.insert(c.clone(), labels);
+                }
+            }
+        }
+    }
     let has_playlist = url_looks_like_playlist(&normalized) || is_playlist_type;
 
     Ok(LinkPreview {
@@ -2061,7 +2201,8 @@ pub async fn inspect_download_url(
             title,
             site,
             duration_secs,
-            formats,
+            video_formats,
+            qualities_by_format,
             has_playlist,
             has_video,
         },
@@ -2804,20 +2945,117 @@ pub fn pause_download(core: &Arc<AppCore>, id: &str) -> Result<(), String> {
     Ok(())
 }
 
+pub fn decode_square_thumbnail(bytes: &[u8], side: u32) -> Result<(u32, u32, Vec<u8>), String> {
+    let img = image::load_from_memory(bytes).map_err(|e| format!("Invalid thumbnail image: {}", e))?;
+    let rgba = img
+        .resize_to_fill(side.max(1), side.max(1), image::imageops::FilterType::Triangle)
+        .to_rgba8();
+    Ok((rgba.width(), rgba.height(), rgba.into_raw()))
+}
+
+pub async fn fetch_gallery_thumbnail(
+    client: reqwest::Client,
+    url: String,
+    referer: Option<String>,
+    cancel: Arc<AtomicBool>,
+) -> Result<(u32, u32, Vec<u8>), String> {
+    if cancel.load(std::sync::atomic::Ordering::Acquire) {
+        return Err("Cancelled".into());
+    }
+    let req = apply_extra_headers(
+        client.get(&url).timeout(Duration::from_secs(12)),
+        &url,
+        referer.as_deref(),
+    );
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| format!("Thumbnail request failed: {}", e))?;
+    if !resp.status().is_success() {
+        return Err(format!("Thumbnail HTTP {}", resp.status()));
+    }
+    const MAX_THUMB_BYTES: usize = 12 * 1024 * 1024;
+    let mut buf = Vec::new();
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        if cancel.load(std::sync::atomic::Ordering::Acquire) {
+            return Err("Cancelled".into());
+        }
+        let bytes = chunk.map_err(|e| format!("Thumbnail stream failed: {}", e))?;
+        if buf.len() + bytes.len() > MAX_THUMB_BYTES {
+            return Err("Thumbnail too large".into());
+        }
+        buf.extend_from_slice(&bytes);
+    }
+    if cancel.load(std::sync::atomic::Ordering::Acquire) {
+        return Err("Cancelled".into());
+    }
+    tokio::task::spawn_blocking(move || decode_square_thumbnail(&buf, 260))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+pub async fn start_single_gallery_image_download(
+    core: Arc<AppCore>,
+    img: GalleryImage,
+    format: String,
+) -> Result<DownloadItem, String> {
+    let clean_name = sanitize_filename(&img.filename);
+    let probe = ProbeResult {
+        final_url: img.url.clone(),
+        status: 200,
+        content_type: String::new(),
+        content_disposition: Some(format!("attachment; filename=\"{}\"", clean_name)),
+        total_bytes: 0,
+        accept_ranges: false,
+        etag: None,
+        last_modified: None,
+    };
+    start_download_from_preview(
+        core,
+        LinkPreview {
+            url: img.url,
+            kind: LinkKind::DirectFile {
+                filename: clean_name,
+                total_bytes: 0,
+                accept_ranges: false,
+                is_image: true,
+            },
+            probe: Some(probe),
+        },
+        format,
+        false,
+        0,
+    )
+    .await
+}
+
 pub async fn resume_download(core: Arc<AppCore>, id: String) -> Result<(), String> {
     let can_start = active_count(&core) < MAX_CONCURRENT_DOWNLOADS;
-    let item = {
+    let (item, is_resume) = {
         let mut guard = crate::state::lock_unpoison(&core.downloads);
         let Some(found) = guard.iter_mut().find(|d| d.id == id) else {
             return Err("Download item not found".into());
         };
-        if found.status == "active" || found.status == "done" {
+        if found.status == "active" {
             return Ok(());
+        }
+        let mut resume_mode = true;
+        if found.status == "done" {
+            let missing_on_disk = !found.file_path.is_empty() && !Path::new(&found.file_path).exists();
+            if !missing_on_disk {
+                return Ok(());
+            }
+            found.downloaded_bytes = 0;
+            found.total_bytes = 0;
+            found.progress = 0.0;
+            found.file_path.clear();
+            resume_mode = false;
         }
         found.status = if can_start { "active" } else { "queued" }.into();
         found.error = None;
         found.speed_bps = 0.0;
-        found.clone()
+        (found.clone(), resume_mode)
     };
 
     emit_update(&core.events, &item);
@@ -2825,7 +3063,7 @@ pub async fn resume_download(core: Arc<AppCore>, id: String) -> Result<(), Strin
         let (run_gen, cancel_rx) = insert_cancel_entry(&core.dl_cancels, id);
         persist_downloads(&core);
         let core_clone = Arc::clone(&core);
-        tokio::spawn(run_download_dispatch(core_clone, item, true, run_gen, cancel_rx));
+        tokio::spawn(run_download_dispatch(core_clone, item, is_resume, run_gen, cancel_rx));
     } else {
         persist_downloads(&core);
     }
@@ -3463,7 +3701,7 @@ async fn run_ytdlp_download(
             cmd.arg("--ffmpeg-location").arg(parent);
         }
         match parsed_fmt {
-            ParsedMediaFormat::Audio { ext: "mp3", mp3_bitrate } => {
+            ParsedMediaFormat::Audio { ext: "mp3", bitrate } => {
                 cmd.args([
                     "-f",
                     "ba/b",
@@ -3471,10 +3709,10 @@ async fn run_ytdlp_download(
                     "--audio-format",
                     "mp3",
                     "--audio-quality",
-                    mp3_bitrate.unwrap_or("320K"),
+                    bitrate.unwrap_or("320K"),
                 ]);
             }
-            ParsedMediaFormat::Audio { ext: "m4a", .. } => {
+            ParsedMediaFormat::Audio { ext: "m4a", bitrate } => {
                 cmd.args([
                     "-f",
                     "ba[ext=m4a]/ba/b",
@@ -3482,7 +3720,7 @@ async fn run_ytdlp_download(
                     "--audio-format",
                     "m4a",
                     "--audio-quality",
-                    "0",
+                    bitrate.unwrap_or("0"),
                 ]);
             }
             ParsedMediaFormat::Audio { ext: "wav", .. } => {
@@ -4277,18 +4515,7 @@ async fn run_gallery_download(
             d.engine = engine_label;
         });
 
-        if *cancel_rx.borrow() || !is_download_present(downloads, &item.id) {
-        if remove_cancel_if_gen(cancels, &item.id, run_gen)
-            && is_download_present(downloads, &item.id)
-        {
-            update_item_and_emit(app, downloads, &item.id, |d| {
-                d.status = "paused".into();
-                d.speed_bps = 0.0;
-            });
-        }
-        return;
-    }
-    let req = apply_extra_headers(
+        let req = apply_extra_headers(
             core.download_client
                 .get(&img.url)
                 .header(ACCEPT_ENCODING, "identity")
@@ -5212,6 +5439,14 @@ async fn run_http_download(
                 .and_then(|p| p.content_disposition.as_deref())
                 .and_then(parse_content_disposition_filename)
                 .unwrap_or_else(|| filename_from_url(&active_url));
+            if !has_cd_name
+                && item.format.starts_with("Image ·")
+                && !item.title.is_empty()
+                && Path::new(&item.title).extension().is_some()
+            {
+                has_cd_name = true;
+                fname = sanitize_filename(&item.title);
+            }
 
             if total == 0 {
                 if *cancel_rx.borrow() || !is_download_present(&downloads, &item.id) {
@@ -6502,22 +6737,26 @@ mod tests {
 
     #[test]
     fn builds_curated_media_formats_and_parses_heights() {
-        let fmts = build_media_formats_from_heights(&[2160, 1080, 720, 480, 144], true);
+        let labels = build_video_quality_labels(&[
+            (1440, 60.0),
+            (1080, 60.0),
+            (720, 60.0),
+            (480, 30.0),
+            (360, 30.0),
+            (240, 30.0),
+            (144, 30.0),
+        ]);
         assert_eq!(
-            fmts,
-            vec![
-                "Video · Best",
-                "Video · 4K (2160p)",
-                "Video · 1080p",
-                "Video · 720p",
-                "Video · 480p",
-                "Audio Only",
-            ]
+            labels,
+            vec!["1440p60", "1080p60", "720p60", "480p", "360p", "240p", "144p"]
         );
-        assert_eq!(build_media_formats_from_heights(&[], false), vec!["Audio Only"]);
+        assert_eq!(build_video_quality_labels(&[]), vec!["Best"]);
+        assert_eq!(parse_target_video_height("Video · 4320p · MP4"), Some(4320));
         assert_eq!(parse_target_video_height("Video · 4K (2160p)"), Some(2160));
-        assert_eq!(parse_target_video_height("Video · 1440p"), Some(1440));
+        assert_eq!(parse_target_video_height("Video · 1440p60 · MP4"), Some(1440));
         assert_eq!(parse_target_video_height("Video · 360p"), Some(360));
+        assert_eq!(parse_target_video_height("Video · 240p · MP4"), Some(240));
+        assert_eq!(parse_target_video_height("Video · 144p · MP4"), Some(144));
         assert_eq!(parse_target_video_height("Video · Best MP4"), None);
     }
 
@@ -7915,28 +8154,85 @@ mod tests {
             upgrade_twimg_orig("https://pbs.twimg.com/media/AbCd.jpg?name=large"),
             "https://pbs.twimg.com/media/AbCd.jpg?name=orig"
         );
+        assert_eq!(
+            set_twimg_name("https://pbs.twimg.com/media/AbCd.jpg?name=large", "small"),
+            "https://pbs.twimg.com/media/AbCd.jpg?name=small"
+        );
 
-        // 3) Two-picker compose + parse round-trips (including legacy formats)
+        // 3) y2mate [Format] [Quality] compose + parse round-trips (including legacy formats)
+        let mut qmap = HashMap::new();
+        qmap.insert(
+            "ALL".into(),
+            vec!["1440p60".into(), "720p60".into(), "144p".into()],
+        );
+        qmap.insert(
+            "MP4".into(),
+            vec!["1440p60".into(), "720p60".into(), "144p".into()],
+        );
+        qmap.insert("WebM".into(), vec!["1440p60".into(), "720p".into()]);
         let media = LinkKind::Media {
             title: "t".into(),
             site: "s".into(),
             duration_secs: None,
-            formats: vec!["Video · Best".into(), "Video · 720p".into(), "Audio Only".into()],
+            video_formats: vec!["MP4".into(), "WebM".into()],
+            qualities_by_format: qmap,
             has_playlist: false,
             has_video: true,
         };
-        assert_eq!(compose_preview_format(&media, "Video · 720p", "MOV"), "Video · 720p · MOV");
+        assert_eq!(
+            primary_options_for_preview(&media),
+            vec!["MP4", "WebM", "MP3", "M4A", "WAV", "FLAC"]
+        );
+        assert_eq!(
+            output_options_for_preview(&media, "MP4"),
+            vec!["1440p60", "720p60", "144p"]
+        );
+        assert_eq!(
+            output_options_for_preview(&media, "WebM"),
+            vec!["1440p60", "720p"]
+        );
+        assert_eq!(
+            output_options_for_preview(&media, "MP3"),
+            vec!["320 kbps", "192 kbps", "128 kbps"]
+        );
+        assert_eq!(
+            output_options_for_preview(&media, "M4A"),
+            vec!["Best", "192 kbps", "128 kbps"]
+        );
+        assert_eq!(output_options_for_preview(&media, "WAV"), vec!["Lossless"]);
+        assert_eq!(output_options_for_preview(&media, "FLAC"), vec!["Lossless"]);
+        assert_eq!(compose_preview_format(&media, "MP4", "144p"), "Video · 144p · MP4");
+        assert_eq!(
+            compose_preview_format(&media, "WebM", "1440p60"),
+            "Video · 1440p60 · WebM"
+        );
+        assert_eq!(
+            compose_preview_format(&media, "M4A", "192 kbps"),
+            "Audio · M4A · 192 kbps"
+        );
+        assert_eq!(
+            parse_media_format("Video · 144p · MP4"),
+            ParsedMediaFormat::Video { height: Some(144), out_ext: "mp4" }
+        );
+        assert_eq!(
+            parse_media_format("Video · 1440p60 · WebM"),
+            ParsedMediaFormat::Video { height: Some(1440), out_ext: "webm" }
+        );
         assert_eq!(
             parse_media_format("Video · 720p · MOV"),
             ParsedMediaFormat::Video { height: Some(720), out_ext: "mov" }
         );
         assert_eq!(
-            parse_media_format("Audio · MP3 · 192k"),
-            ParsedMediaFormat::Audio { ext: "mp3", mp3_bitrate: Some("192K") }
+            parse_media_format("Audio · MP3 · 192 kbps"),
+            ParsedMediaFormat::Audio { ext: "mp3", bitrate: Some("192K") }
+        );
+        assert_eq!(
+            parse_media_format("Audio · M4A · 192 kbps"),
+            ParsedMediaFormat::Audio { ext: "m4a", bitrate: Some("192K") }
         );
         assert_eq!(
             parse_media_format("Audio · FLAC · Lossless"),
-            ParsedMediaFormat::Audio { ext: "flac", mp3_bitrate: None }
+            ParsedMediaFormat::Audio { ext: "flac", bitrate: None }
         );
         assert_eq!(
             parse_media_format("Video · Best MP4"),
@@ -7944,8 +8240,17 @@ mod tests {
         );
         assert_eq!(
             parse_media_format("Audio · WAV"),
-            ParsedMediaFormat::Audio { ext: "wav", mp3_bitrate: None }
+            ParsedMediaFormat::Audio { ext: "wav", bitrate: None }
         );
+
+        // 3b) Square thumbnail decode produces exact RGBA buffer
+        let thumb_src = image::RgbImage::from_pixel(100, 50, image::Rgb([12, 180, 90]));
+        let mut thumb_png = Vec::new();
+        image::DynamicImage::ImageRgb8(thumb_src)
+            .write_to(&mut std::io::Cursor::new(&mut thumb_png), image::ImageFormat::Png)
+            .unwrap();
+        let (tw, th, rgba) = decode_square_thumbnail(&thumb_png, 260).unwrap();
+        assert_eq!((tw, th, rgba.len()), (260, 260, 260 * 260 * 4));
         let img_kind = LinkKind::DirectFile {
             filename: "a.png".into(),
             total_bytes: 100,
@@ -8168,6 +8473,103 @@ mod tests {
             let bytes = fs::read(f).unwrap();
             assert!(bytes.starts_with(b"\xFF\xD8\xFF"), "not a valid JPEG: {:?}", f);
             println!("TIKTOK JPG OK: {:?} ({} bytes)", f.file_name().unwrap(), bytes.len());
+        }
+
+        // 6) X video native formats & real qualities
+        let p_x_vid = inspect_download_url(
+            Arc::clone(&core),
+            "https://x.com/hellslaven/status/2137665475781984592/video/1".into(),
+        )
+        .await
+        .unwrap();
+        match &p_x_vid.kind {
+            LinkKind::Media {
+                video_formats,
+                qualities_by_format,
+                ..
+            } => {
+                assert_eq!(video_formats, &vec!["MP4".to_string()]);
+                let mp4_q = qualities_by_format.get("MP4").expect("missing MP4 qualities");
+                assert!(
+                    mp4_q.first().is_some_and(|s| s.starts_with("720p")),
+                    "expected first MP4 quality to start with 720p, got {:?}",
+                    mp4_q
+                );
+                assert!(
+                    mp4_q.iter().any(|s| s == "480p"),
+                    "expected MP4 qualities to contain 480p, got {:?}",
+                    mp4_q
+                );
+                println!("X VIDEO OK: formats={:?} mp4_q={:?}", video_formats, mp4_q);
+            }
+            other => panic!("expected X video Media, got {:?}", other),
+        }
+
+        // 7) TikTok 19-photo slideshow + thumbnail fetch + single image download
+        let p_tt19 = inspect_download_url(
+            Arc::clone(&core),
+            "https://www.tiktok.com/@in.m.hay.ngi/photo/7712102920539344149".into(),
+        )
+        .await
+        .unwrap();
+        let imgs19 = match &p_tt19.kind {
+            LinkKind::ImageGallery { site, images, .. } => {
+                assert_eq!(site, "TikTok");
+                assert_eq!(images.len(), 19, "expected 19 TikTok photos, got {}", images.len());
+                images.clone()
+            }
+            other => panic!("expected TikTok 19-photo ImageGallery, got {:?}", other),
+        };
+        let cancel_thumb = Arc::new(AtomicBool::new(false));
+        let (tw, th, rgba) = fetch_gallery_thumbnail(
+            core.download_client.clone(),
+            imgs19[0].url.clone(),
+            imgs19[0].referer.clone(),
+            cancel_thumb,
+        )
+        .await
+        .unwrap();
+        assert_eq!((tw, th, rgba.len()), (260, 260, 260 * 260 * 4));
+        println!("TIKTOK 19 THUMB OK: {}x{} ({} bytes)", tw, th, rgba.len());
+        let single_item = start_single_gallery_image_download(
+            Arc::clone(&core),
+            imgs19[1].clone(),
+            "Image · Original".into(),
+        )
+        .await
+        .unwrap();
+        let mut single_done = false;
+        for _ in 0..120 {
+            let st = core.downloads.lock().unwrap().iter().find(|d| d.id == single_item.id).cloned().unwrap();
+            if st.status == "done" {
+                assert!(
+                    st.file_path.ends_with("tiktok_7712102920539344149_p2.jpg"),
+                    "unexpected filename: {}",
+                    st.file_path
+                );
+                let bytes = fs::read(&st.file_path).unwrap();
+                assert!(bytes.starts_with(b"\xFF\xD8\xFF"), "not a valid JPEG: {}", st.file_path);
+                println!("TIKTOK 19 SINGLE OK: {} ({} bytes)", st.file_path, bytes.len());
+                single_done = true;
+                break;
+            }
+            if st.status == "error" {
+                panic!("tiktok single image failed: {:?}", st.error);
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        assert!(single_done, "tiktok single image download timed out");
+
+        // 8) Pixiv R-18 artworks clearly report R-18 gate
+        for r18_url in [
+            "https://www.pixiv.net/en/artworks/153109105",
+            "https://www.pixiv.net/en/artworks/153837058",
+        ] {
+            let err = inspect_download_url(Arc::clone(&core), r18_url.into())
+                .await
+                .expect_err("expected R-18 Pixiv error");
+            assert!(err.contains("R-18"), "expected R-18 message for {}, got: {}", r18_url, err);
+            println!("PIXIV R-18 GATE OK: {} -> {}", r18_url, err);
         }
     }
 }

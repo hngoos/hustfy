@@ -1164,8 +1164,14 @@ pub async fn start_convert_job(core: Arc<AppCore>, id: String) -> Result<(), Str
             });
         }
         job.engine_ready = true;
-        if matches!(job.status.as_str(), "converting" | "queued" | "done") {
+        if matches!(job.status.as_str(), "converting" | "queued") {
             return Ok(());
+        }
+        if job.status == "done" {
+            if job.output_path.is_empty() || Path::new(&job.output_path).exists() {
+                return Ok(());
+            }
+            job.output_path.clear();
         }
         job.status = "queued".into();
         job.error = None;
@@ -4682,5 +4688,76 @@ mod tests {
         let avif_jpg_out = dir.path().join("my_rgba_photo.avif");
         convert_ffmpeg(&ff, &fake_rgba_jpg, &avif_jpg_out, "avif", &cancel, &mut noop).unwrap();
         assert!(file_non_empty(&avif_jpg_out));
+    }
+
+    #[tokio::test]
+    async fn start_convert_job_reruns_only_when_done_output_deleted() {
+        let dir = tempdir().unwrap();
+        let src = dir.path().join("sample.txt");
+        let existing_out = dir.path().join("existing.md");
+        let deleted_out = dir.path().join("deleted.md");
+        fs::write(&src, "hello").unwrap();
+        fs::write(&existing_out, "done").unwrap();
+
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let job_existing = ConverterJob {
+            id: "existing".into(),
+            name: "sample.txt".into(),
+            input_path: src.to_string_lossy().to_string(),
+            output_path: existing_out.to_string_lossy().to_string(),
+            size_bytes: 5,
+            from_ext: "txt".into(),
+            to_ext: "md".into(),
+            category: "Document".into(),
+            engine: "Rust Native".into(),
+            engine_ready: true,
+            targets: vec!["md".into()],
+            status: "done".into(),
+            error: None,
+            quality_note: None,
+            progress: None,
+        };
+        let job_deleted = ConverterJob {
+            id: "deleted".into(),
+            output_path: deleted_out.to_string_lossy().to_string(),
+            ..job_existing.clone()
+        };
+        let cfg = crate::state::AppConfig {
+            download_dir: dir.path().to_string_lossy().to_string(),
+            ..Default::default()
+        };
+        let core = Arc::new(crate::state::AppCore {
+            config: Mutex::new(cfg),
+            http_client: reqwest::Client::new(),
+            download_client: reqwest::Client::new(),
+            downloads: Arc::new(Mutex::new(Vec::new())),
+            dl_cancels: Arc::new(Mutex::new(HashMap::new())),
+            dl_runtime: Arc::new(Mutex::new(HashMap::new())),
+            ytdlp_in_use: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            persist_lock: Arc::new(Mutex::new(())),
+            converter_jobs: Arc::new(Mutex::new(vec![job_existing, job_deleted])),
+            conv_cancels: Arc::new(Mutex::new(HashMap::new())),
+            app_data_dir: dir.path().to_path_buf(),
+            events: tx,
+        });
+
+        start_convert_job(Arc::clone(&core), "existing".into()).await.unwrap();
+        {
+            let jobs = core.converter_jobs.lock().unwrap();
+            assert_eq!(jobs.iter().find(|j| j.id == "existing").unwrap().status, "done");
+        }
+        start_convert_job(Arc::clone(&core), "deleted".into()).await.unwrap();
+        {
+            let jobs = core.converter_jobs.lock().unwrap();
+            let d = jobs.iter().find(|j| j.id == "deleted").unwrap();
+            assert!(
+                matches!(d.status.as_str(), "queued" | "converting" | "done"),
+                "unexpected status: {}",
+                d.status
+            );
+            if d.status != "done" {
+                assert!(d.output_path.is_empty());
+            }
+        }
     }
 }
