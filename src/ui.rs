@@ -149,6 +149,8 @@ pub enum Message {
     SelectRoute(Route),
     ToggleTheme,
     EscapePressed,
+    CtrlZPressed,
+    CtrlVPressed,
     DismissDlError,
     DismissConvError,
     Noop,
@@ -598,6 +600,8 @@ impl App {
                 "1" => Some(Message::SelectRoute(Route::Downloads)),
                 "2" => Some(Message::SelectRoute(Route::Converter)),
                 "3" => Some(Message::SelectRoute(Route::Image)),
+                "z" | "Z" => Some(Message::CtrlZPressed),
+                "v" | "V" => Some(Message::CtrlVPressed),
                 _ => None,
             },
             keyboard::Event::KeyPressed {
@@ -697,12 +701,16 @@ impl App {
         downloader::cancel_all_downloads(&self.core);
         converter::cancel_all_conversions(&self.core);
         converter::cancel_tool_install();
+        self.image_ws.cancel_active_work();
+        hustfy_lib::image_tools::ai_ocr::cancel_ai_install();
         Task::perform(
             async {
                 let deadline = std::time::Instant::now() + Duration::from_millis(2500);
                 while (downloader::active_worker_count() > 0
                     || converter::active_worker_count() > 0
-                    || converter::is_tool_install_active())
+                    || converter::is_tool_install_active()
+                    || crate::image_ui::active_image_worker_count() > 0
+                    || hustfy_lib::image_tools::ai_ocr::is_ai_install_active())
                     && std::time::Instant::now() < deadline
                 {
                     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -715,6 +723,7 @@ impl App {
     fn has_active_work(&self) -> bool {
         self.installing_tool.is_some()
             || self.image_ws.is_installing_ai()
+            || hustfy_lib::image_tools::ai_ocr::is_ai_install_active()
             || self.image_ws.is_busy()
             || self
                 .downloads
@@ -979,7 +988,13 @@ impl App {
                     progress,
                     stage,
                 } => {
-                    if matches!(name.as_str(), "Remove Background" | "Upscale AI") {
+                    if matches!(
+                        name.as_str(),
+                        "Remove Background"
+                            | "Remove Background HQ"
+                            | "Repair Remove Background"
+                            | "Upscale AI"
+                    ) {
                         self.image_ws
                             .on_tool_install_progress(name, progress, stage);
                     } else if self.installing_tool.as_deref() == Some(name.as_str())
@@ -988,6 +1003,16 @@ impl App {
                         self.tool_install_progress = progress;
                         self.tool_install_stage = stage;
                     }
+                    Task::none()
+                }
+                CoreEvent::ImageBatchProgress {
+                    session,
+                    done,
+                    total,
+                    current,
+                } => {
+                    self.image_ws
+                        .on_batch_progress(session, done, total, current);
                     Task::none()
                 }
                 CoreEvent::TrayShowWindow => {
@@ -1015,9 +1040,18 @@ impl App {
                 if self.signin_active || self.cookie_modal_open {
                     return Task::none();
                 }
+                if self.route == Route::Image && route != Route::Image {
+                    self.image_ws.release_memory();
+                }
                 self.route = route;
                 self.save_config();
                 let missing_task = self.refresh_missing_files_task();
+                if route == Route::Image && self.image_ws.has_active_tool() {
+                    return Task::batch([
+                        missing_task,
+                        self.image_ws.reload_active_previews().map(Message::Image),
+                    ]);
+                }
                 if route == Route::Converter {
                     self.engines_seq = self.engines_seq.wrapping_add(1);
                     let seq = self.engines_seq;
@@ -1043,6 +1077,24 @@ impl App {
             Message::ToggleTheme => {
                 self.dark = !self.dark;
                 self.save_config();
+                Task::none()
+            }
+            Message::CtrlZPressed => {
+                if !self.signin_active && !self.cookie_modal_open && self.route == Route::Image {
+                    return self.image_ws.handle_undo().map(Message::Image);
+                }
+                Task::none()
+            }
+            Message::CtrlVPressed => {
+                if !self.signin_active
+                    && !self.cookie_modal_open
+                    && self.route == Route::Image
+                    && self.image_ws.accepts_ctrl_v_image()
+                    && hustfy_lib::image_tools::clipboard_has_image()
+                    && !hustfy_lib::image_tools::clipboard_has_text()
+                {
+                    return self.image_ws.handle_paste_image().map(Message::Image);
+                }
                 Task::none()
             }
             Message::EscapePressed => {
@@ -2087,7 +2139,10 @@ impl App {
         let main_content = match self.route {
             Route::Downloads => self.view_downloads(p, content_w),
             Route::Converter => self.view_converter(p, content_w),
-            Route::Image => self.image_ws.view(p, self.dark, content_w).map(Message::Image),
+            Route::Image => self
+                .image_ws
+                .view(p, self.dark, content_w, self.drag_hover)
+                .map(Message::Image),
         };
 
         let body = container(main_content)

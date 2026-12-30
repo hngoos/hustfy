@@ -5456,8 +5456,10 @@ async fn run_ytdlp_download(
                         let (dst_file, _resv) =
                             unique_path_reserved(&parent, &format!("{}.{}", stem, target_ext));
                         let stage_label = format!("Converting to {}...", target_ext.to_uppercase());
+                        let base_pct = (idx as f64 / conv_total.max(1) as f64) * 100.0;
                         update_item_and_emit(app, downloads, &item.id, |d| {
                             d.stage = Some(stage_label);
+                            d.progress = base_pct;
                             d.speed_bps = 0.0;
                         });
                         let ff_c = ff.clone();
@@ -5476,10 +5478,10 @@ async fn run_ytdlp_download(
                                 target_ext,
                                 &cf,
                                 &mut |p| {
-                                    let overall = ((idx as f32 + p) / conv_total.max(1) as f32 * 100.0)
+                                    let overall = ((idx as f32 + p / 100.0) / conv_total.max(1) as f32 * 100.0)
                                         .clamp(0.0, 100.0);
                                     let bucket = overall as i32;
-                                    if bucket != last_pct {
+                                    if bucket > last_pct {
                                         last_pct = bucket;
                                         update_item_and_emit(&app_c, &dl_c, &id_c, |d| {
                                             d.progress = overall as f64;

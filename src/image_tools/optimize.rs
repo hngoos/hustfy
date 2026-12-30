@@ -1,17 +1,19 @@
 use super::{
-    encode_image_bytes, image_output_path, load_image_oriented, save_image_format, save_image_hq,
-    source_stem, CREATE_NO_WINDOW,
+    encode_image_bytes, encode_png_best, flatten_to_rgb, image_output_path,
+    load_image_oriented, resize_premultiplied, save_image_format, save_image_hq, source_stem,
+    CREATE_NO_WINDOW,
 };
+use super::edit::quantize_median_cut_kmeans;
+use super::geometry::{clamp_gif_frame_alpha, normalize_gif_delay_cs, read_gif_repeat};
 use color_quant::NeuQuant;
-use image::codecs::gif::GifDecoder;
-use image::codecs::png::{CompressionType, FilterType as PngFilter, PngEncoder};
 use image::imageops::FilterType;
 use image::metadata::Orientation;
-use image::{AnimationDecoder, DynamicImage, ExtendedColorType, ImageDecoder, ImageEncoder, ImageReader, RgbaImage};
-#[cfg(windows)]
-use std::os::windows::process::CommandExt;
+use image::{AnimationDecoder, DynamicImage, ImageDecoder, ImageReader, RgbaImage};
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::BufReader;
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
@@ -33,89 +35,221 @@ impl OptimizeResult {
     }
 }
 
-fn encode_quantized_png(img: &DynamicImage, colors: usize) -> Result<Vec<u8>, String> {
-    let rgba = img.to_rgba8();
-    let (w, h) = rgba.dimensions();
-    let mut raw = rgba.into_raw();
-    let px_count = (w as usize).saturating_mul(h as usize);
-    let sample_fac = (px_count / 256).clamp(1, 10) as i32;
-    let nq = NeuQuant::new(sample_fac, colors.clamp(16, 256), &raw);
-    let palette = nq.color_map_rgba();
-    let mut indices = Vec::with_capacity((w as usize) * (h as usize));
-    for px in raw.as_chunks_mut::<4>().0 {
-        let idx = nq.index_of(px);
-        indices.push(idx as u8);
-    }
-
-    let mut out = Vec::new();
-    let mut rgb_pal = Vec::with_capacity(palette.len() / 4 * 3);
-    let mut trns = Vec::with_capacity(palette.len() / 4);
-    let mut has_alpha = false;
-    for chunk in palette.as_chunks::<4>().0 {
-        rgb_pal.extend_from_slice(&chunk[..3]);
-        trns.push(chunk[3]);
-        if chunk[3] < 255 {
-            has_alpha = true;
+fn write_indexed_png(
+    w: u32,
+    h: u32,
+    indices: &[u8],
+    palette_rgba: &[[u8; 4]],
+) -> Result<Vec<u8>, String> {
+    let mut rgb_pal = Vec::with_capacity(palette_rgba.len() * 3);
+    let mut trns = Vec::with_capacity(palette_rgba.len());
+    let mut last_non_opaque = None;
+    for (i, c) in palette_rgba.iter().enumerate() {
+        rgb_pal.extend_from_slice(&c[..3]);
+        trns.push(c[3]);
+        if c[3] < 255 {
+            last_non_opaque = Some(i);
         }
     }
-
+    let mut out = Vec::new();
     {
         let mut enc = png::Encoder::new(&mut out, w, h);
         enc.set_color(png::ColorType::Indexed);
         enc.set_depth(png::BitDepth::Eight);
         enc.set_compression(png::Compression::High);
         enc.set_palette(rgb_pal);
-        if has_alpha {
-            enc.set_trns(trns);
+        if let Some(last) = last_non_opaque {
+            enc.set_trns(&trns[..=last]);
         }
         let mut writer = enc
             .write_header()
             .map_err(|e| format!("PNG palette header error: {}", e))?;
         writer
-            .write_image_data(&indices)
+            .write_image_data(indices)
             .map_err(|e| format!("PNG palette write error: {}", e))?;
     }
     Ok(out)
 }
 
-fn read_exif_orientation(path: &Path) -> Orientation {
-    ImageReader::open(path)
-        .ok()
-        .and_then(|r| r.with_guessed_format().ok())
-        .and_then(|r| r.into_decoder().ok())
-        .and_then(|mut d| d.orientation().ok())
-        .unwrap_or(Orientation::NoTransforms)
+fn nearest_palette_rgb(r: f32, g: f32, b: f32, palette: &[[u8; 3]]) -> (usize, [u8; 3]) {
+    let mut best_i = 0usize;
+    let mut best_d = f32::MAX;
+    for (i, p) in palette.iter().enumerate() {
+        let dr = r - p[0] as f32;
+        let dg = g - p[1] as f32;
+        let db = b - p[2] as f32;
+        let d = dr * dr + dg * dg + db * db;
+        if d < best_d {
+            best_d = d;
+            best_i = i;
+        }
+    }
+    (best_i, palette[best_i])
 }
 
-fn try_save_webp_lossy_ffmpeg(img: &DynamicImage, out_path: &Path, quality: u8) -> bool {
-    let Some(ffmpeg) = crate::state::find_binary("ffmpeg") else {
+fn encode_quantized_png(img: &DynamicImage, colors: usize) -> Result<Vec<u8>, String> {
+    let rgba = img.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    let px_count = (w as usize).saturating_mul(h as usize);
+    let raw = rgba.as_raw();
+
+    // Exact-palette fast path: lossless indexed PNG when <= 256 unique RGBA colors exist.
+    let mut exact: HashMap<[u8; 4], u8> = HashMap::with_capacity(256);
+    let mut exact_pal: Vec<[u8; 4]> = Vec::with_capacity(256);
+    let mut has_alpha = false;
+    let mut has_semi_alpha = false;
+    let mut overflow = false;
+    for px in raw.as_chunks::<4>().0 {
+        let a = px[3];
+        if a < 255 {
+            has_alpha = true;
+            if a > 8 && a < 247 {
+                has_semi_alpha = true;
+            }
+        }
+        if !overflow {
+            if let std::collections::hash_map::Entry::Vacant(v) = exact.entry(*px) {
+                if exact_pal.len() < 256 {
+                    let idx = exact_pal.len() as u8;
+                    exact_pal.push(*px);
+                    v.insert(idx);
+                } else {
+                    overflow = true;
+                }
+            }
+        }
+    }
+    if !overflow {
+        // Put transparent entries first so trailing opaque entries can be omitted from tRNS.
+        exact_pal.sort_by_key(|c| c[3]);
+        exact.clear();
+        for (i, c) in exact_pal.iter().enumerate() {
+            exact.insert(*c, i as u8);
+        }
+        let mut indices = Vec::with_capacity(px_count);
+        for px in raw.as_chunks::<4>().0 {
+            indices.push(exact[px]);
+        }
+        return write_indexed_png(w, h, &indices, &exact_pal);
+    }
+
+    // Semi-transparent images keep 4D RGBA NeuQuant so soft edges stay smooth.
+    if has_semi_alpha {
+        let mut raw_mut = raw.to_vec();
+        let sample_fac = (px_count / 256).clamp(1, 10) as i32;
+        let nq = NeuQuant::new(sample_fac, colors.clamp(16, 256), &raw_mut);
+        let palette = nq.color_map_rgba();
+        let mut indices = Vec::with_capacity(px_count);
+        for px in raw_mut.as_chunks_mut::<4>().0 {
+            indices.push(nq.index_of(px) as u8);
+        }
+        let pal_vec: Vec<[u8; 4]> = palette.as_chunks::<4>().0.to_vec();
+        return write_indexed_png(w, h, &indices, &pal_vec);
+    }
+
+    // Opaque or binary-alpha: Median-Cut + K-means++ with pinned transparent index 0 and Floyd-Steinberg dithering.
+    let max_opaque = if has_alpha {
+        colors.clamp(2, 255)
+    } else {
+        colors.clamp(2, 256)
+    };
+    let stride = (px_count / 16_384).max(1);
+    let mut samples = Vec::with_capacity(px_count.min(16_384));
+    let mut opaque_seen = 0usize;
+    for px in raw.as_chunks::<4>().0 {
+        if px[3] >= 128 {
+            if opaque_seen.is_multiple_of(stride) {
+                samples.push([px[0], px[1], px[2]]);
+            }
+            opaque_seen += 1;
+        }
+    }
+    if samples.is_empty() {
+        let indices = vec![0u8; px_count];
+        return write_indexed_png(w, h, &indices, &[[0, 0, 0, 0]]);
+    }
+    let rgb_pal = quantize_median_cut_kmeans(&samples, max_opaque);
+    let offset = if has_alpha { 1usize } else { 0usize };
+    let mut pal_rgba = Vec::with_capacity(rgb_pal.len() + offset);
+    if has_alpha {
+        pal_rgba.push([0, 0, 0, 0]);
+    }
+    for c in &rgb_pal {
+        pal_rgba.push([c[0], c[1], c[2], 255]);
+    }
+
+    let wu = w as usize;
+    let hu = h as usize;
+    let mut curr_err = vec![[0.0f32; 3]; wu];
+    let mut next_err = vec![[0.0f32; 3]; wu];
+    let mut indices = vec![0u8; px_count];
+    for y in 0..hu {
+        for x in 0..wu {
+            let p_idx = y * wu + x;
+            let px = &raw[p_idx * 4..p_idx * 4 + 4];
+            if has_alpha && px[3] < 128 {
+                indices[p_idx] = 0;
+                continue;
+            }
+            let r = (px[0] as f32 + curr_err[x][0]).clamp(0.0, 255.0);
+            let g = (px[1] as f32 + curr_err[x][1]).clamp(0.0, 255.0);
+            let b = (px[2] as f32 + curr_err[x][2]).clamp(0.0, 255.0);
+            let (pi, chosen) = nearest_palette_rgb(r, g, b, &rgb_pal);
+            indices[p_idx] = (pi + offset) as u8;
+            let er = r - chosen[0] as f32;
+            let eg = g - chosen[1] as f32;
+            let eb = b - chosen[2] as f32;
+            if x + 1 < wu && (!has_alpha || raw[(p_idx + 1) * 4 + 3] >= 128) {
+                curr_err[x + 1][0] += er * (7.0 / 16.0);
+                curr_err[x + 1][1] += eg * (7.0 / 16.0);
+                curr_err[x + 1][2] += eb * (7.0 / 16.0);
+            }
+            if y + 1 < hu {
+                let nr = (y + 1) * wu;
+                if x > 0 && (!has_alpha || raw[(nr + x - 1) * 4 + 3] >= 128) {
+                    next_err[x - 1][0] += er * (3.0 / 16.0);
+                    next_err[x - 1][1] += eg * (3.0 / 16.0);
+                    next_err[x - 1][2] += eb * (3.0 / 16.0);
+                }
+                if !has_alpha || raw[(nr + x) * 4 + 3] >= 128 {
+                    next_err[x][0] += er * (5.0 / 16.0);
+                    next_err[x][1] += eg * (5.0 / 16.0);
+                    next_err[x][2] += eb * (5.0 / 16.0);
+                }
+                if x + 1 < wu && (!has_alpha || raw[(nr + x + 1) * 4 + 3] >= 128) {
+                    next_err[x + 1][0] += er * (1.0 / 16.0);
+                    next_err[x + 1][1] += eg * (1.0 / 16.0);
+                    next_err[x + 1][2] += eb * (1.0 / 16.0);
+                }
+            }
+        }
+        std::mem::swap(&mut curr_err, &mut next_err);
+        next_err.fill([0.0; 3]);
+    }
+    write_indexed_png(w, h, &indices, &pal_rgba)
+}
+
+fn read_exif_orientation(path: &Path) -> Result<Orientation, String> {
+    let reader = ImageReader::open(path)
+        .map_err(|e| format!("Failed to open image: {}", e))?
+        .with_guessed_format()
+        .map_err(|e| format!("Failed to detect image format: {}", e))?;
+    let mut decoder = reader
+        .into_decoder()
+        .map_err(|e| format!("Failed to decode image header: {}", e))?;
+    Ok(decoder.orientation().unwrap_or(Orientation::NoTransforms))
+}
+
+fn is_lossless_webp_file(path: &Path) -> bool {
+    let Ok(mut f) = File::open(path) else {
         return false;
     };
-    let tmp_png = std::env::temp_dir().join(format!("hustfy-webp-{}.png", Uuid::new_v4()));
-    let Ok(png_bytes) = encode_image_bytes(img, "png", 100) else {
-        return false;
-    };
-    if fs::write(&tmp_png, png_bytes).is_err() {
+    use std::io::Read as _;
+    let mut hdr = [0u8; 16];
+    if f.read_exact(&mut hdr).is_err() {
         return false;
     }
-    let q = quality.clamp(10, 99).to_string();
-    let mut cmd = std::process::Command::new(&ffmpeg);
-    #[cfg(windows)]
-    cmd.creation_flags(CREATE_NO_WINDOW);
-    cmd.args(["-y", "-i"])
-        .arg(&tmp_png)
-        .args(["-c:v", "libwebp", "-quality", &q])
-        .arg(out_path);
-    let ok = crate::state::run_command_with_timeout(
-        &mut cmd,
-        std::time::Duration::from_secs(60),
-        "FFmpeg WebP",
-    )
-    .map(|out| out.status.success())
-    .unwrap_or(false)
-        && out_path.is_file();
-    let _ = fs::remove_file(&tmp_png);
-    ok
+    &hdr[0..4] == b"RIFF" && &hdr[8..12] == b"WEBP" && &hdr[12..16] == b"VP8L"
 }
 
 pub fn compress_image(
@@ -124,9 +258,6 @@ pub fn compress_image(
     format_override: Option<&str>,
     quality: u8,
 ) -> Result<OptimizeResult, String> {
-    let orig_bytes = fs::metadata(input).map(|m| m.len()).unwrap_or(0);
-    let orient = read_exif_orientation(input);
-    let img = load_image_oriented(input)?;
     let src_ext = input
         .extension()
         .and_then(|s| s.to_str())
@@ -136,10 +267,20 @@ pub fn compress_image(
         "jpeg" => "jpg",
         other => other,
     };
-    let target_ext = match format_override {
-        Some(f) if !f.is_empty() && f != "original" => f.to_ascii_lowercase(),
-        _ => match src_ext.as_str() {
-            "jpg" | "jpeg" => "jpg".into(),
+    let explicit_fmt = format_override
+        .map(str::trim)
+        .filter(|f| !f.is_empty() && !f.eq_ignore_ascii_case("original"));
+    if explicit_fmt.is_none() && norm_src == "gif" {
+        return compress_gif(input, out_dir, 128, 100);
+    }
+
+    let orig_bytes = fs::metadata(input).map(|m| m.len()).unwrap_or(0);
+    let _orient = read_exif_orientation(input).unwrap_or(Orientation::NoTransforms);
+    let img = load_image_oriented(input)?;
+    let target_ext = match explicit_fmt {
+        Some(f) => f.to_ascii_lowercase(),
+        None => match norm_src {
+            "jpg" => "jpg".into(),
             "png" => "png".into(),
             "webp" => "webp".into(),
             _ => "jpg".into(),
@@ -152,45 +293,26 @@ pub fn compress_image(
     let mut detail = if target_ext == "png" && q < 85 {
         let colors = ((q as f32 / 84.0) * 240.0).round().clamp(16.0, 256.0) as usize;
         let bytes = encode_quantized_png(&img, colors)?;
-        let lossless = encode_image_bytes(&img, "png", 100)?;
+        let lossless = encode_png_best(&img)?;
         let (chosen, lbl) = if bytes.len() < lossless.len() {
             (bytes, format!("PNG {} colors", colors))
         } else {
             (lossless, "PNG Lossless".into())
         };
-        fs::write(&out_path, chosen).map_err(|e| e.to_string())?;
+        crate::state::write_file_atomic(&out_path, &chosen)?;
         lbl
     } else if target_ext == "png" {
-        let rgba = img.to_rgba8();
-        let has_alpha = rgba.pixels().any(|p| p[3] < 255);
-        let bytes = if !has_alpha {
-            let rgb = img.to_rgb8();
-            let (w, h) = rgb.dimensions();
-            let mut buf = Vec::new();
-            let enc = PngEncoder::new_with_quality(
-                &mut buf,
-                CompressionType::Best,
-                PngFilter::Adaptive,
-            );
-            enc.write_image(rgb.as_raw(), w, h, ExtendedColorType::Rgb8)
-                .map_err(|e| format!("PNG encode failed: {}", e))?;
-            buf
-        } else {
-            encode_image_bytes(&img, "png", 100)?
-        };
-        fs::write(&out_path, bytes).map_err(|e| e.to_string())?;
+        let bytes = encode_png_best(&img)?;
+        crate::state::write_file_atomic(&out_path, &bytes)?;
         "PNG Lossless".into()
     } else if target_ext == "webp" {
-        if q < 100 && try_save_webp_lossy_ffmpeg(&img, &out_path, q) {
+        save_image_format(&img, &out_path, "webp", q)?;
+        if q < 100 && !is_lossless_webp_file(&out_path) {
             format!("WEBP Q{}", q)
+        } else if q < 100 {
+            "WEBP Lossless (no FFmpeg)".into()
         } else {
-            let bytes = encode_image_bytes(&img, "webp", 100)?;
-            fs::write(&out_path, bytes).map_err(|e| e.to_string())?;
-            if q < 100 {
-                "WEBP Lossless (no FFmpeg)".into()
-            } else {
-                "WEBP Lossless".into()
-            }
+            "WEBP Lossless".into()
         }
     } else {
         save_image_format(&img, &out_path, &target_ext, q)?;
@@ -198,8 +320,9 @@ pub fn compress_image(
     };
     let mut out_bytes = fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0);
     let same_fmt = norm_src == target_ext;
-    if same_fmt && orient == Orientation::NoTransforms && orig_bytes > 0 && out_bytes >= orig_bytes {
-        fs::copy(input, &out_path).map_err(|e| e.to_string())?;
+    if same_fmt && orig_bytes > 0 && out_bytes >= orig_bytes {
+        let orig_data = fs::read(input).map_err(|e| e.to_string())?;
+        crate::state::write_file_atomic(&out_path, &orig_data)?;
         out_bytes = orig_bytes;
         detail = "Kept original (already optimal)".into();
     }
@@ -211,15 +334,34 @@ pub fn compress_image(
     })
 }
 
-pub fn reduce_jpg_to_kb(
+fn encode_webp_bytes_q(img: &DynamicImage, q: u8) -> Result<(Vec<u8>, bool), String> {
+    if q < 100 && crate::state::find_binary("ffmpeg").is_some() {
+        let tmp_out = std::env::temp_dir().join(format!("hustfy-kb-{}.webp", Uuid::new_v4()));
+        save_image_format(img, &tmp_out, "webp", q)?;
+        let lossy = !is_lossless_webp_file(&tmp_out);
+        let bytes = fs::read(&tmp_out).map_err(|e| e.to_string());
+        let _ = fs::remove_file(&tmp_out);
+        return Ok((bytes?, lossy));
+    }
+    Ok((encode_image_bytes(img, "webp", 100)?, false))
+}
+
+pub fn reduce_image_to_kb(
     input: &Path,
     out_dir: &Path,
     target_kb: u32,
+    out_ext: &str,
 ) -> Result<OptimizeResult, String> {
     let orig_bytes = fs::metadata(input).map(|m| m.len()).unwrap_or(0);
     let safe_kb = target_kb.max(5);
     let target_bytes = (safe_kb as usize) * 1024;
-    let out_path = image_output_path(out_dir, &source_stem(input), &format!("{}kb", safe_kb), "jpg");
+    let target_ext = match out_ext.trim().trim_start_matches('.').to_ascii_lowercase().as_str() {
+        "webp" => "webp",
+        "png" => "png",
+        _ => "jpg",
+    };
+    let out_path =
+        image_output_path(out_dir, &source_stem(input), &format!("{}kb", safe_kb), target_ext);
     fs::create_dir_all(out_dir).map_err(|e| e.to_string())?;
 
     let src_ext = input
@@ -227,12 +369,15 @@ pub fn reduce_jpg_to_kb(
         .and_then(|s| s.to_str())
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_default();
-    if matches!(src_ext.as_str(), "jpg" | "jpeg")
-        && read_exif_orientation(input) == Orientation::NoTransforms
+    let norm_src = if src_ext == "jpeg" { "jpg" } else { src_ext.as_str() };
+    let orient = read_exif_orientation(input).unwrap_or(Orientation::NoTransforms);
+    if norm_src == target_ext
+        && orient == Orientation::NoTransforms
         && orig_bytes > 0
         && orig_bytes <= target_bytes as u64
     {
-        fs::copy(input, &out_path).map_err(|e| e.to_string())?;
+        let raw = fs::read(input).map_err(|e| e.to_string())?;
+        crate::state::write_file_atomic(&out_path, &raw)?;
         let dims = image::image_dimensions(input).unwrap_or((0, 0));
         return Ok(OptimizeResult {
             output_path: out_path,
@@ -243,54 +388,167 @@ pub fn reduce_jpg_to_kb(
     }
 
     let orig_img = load_image_oriented(input)?;
-    let mut best_bytes: Option<(Vec<u8>, u8, u32, u32)> = None;
-    for scale_step in 0..30 {
-        let img = if scale_step == 0 {
-            orig_img.clone()
-        } else {
-            let factor = 0.85_f32.powi(scale_step);
-            let nw = ((orig_img.width() as f32) * factor).round().max(32.0) as u32;
-            let nh = ((orig_img.height() as f32) * factor).round().max(32.0) as u32;
-            orig_img.resize_exact(nw, nh, FilterType::Lanczos3)
-        };
-        let mut lo = 12u8;
-        let mut hi = 95u8;
-        let mut fit: Option<(Vec<u8>, u8)> = None;
+    let base_img = if target_ext == "jpg" {
+        DynamicImage::ImageRgb8(flatten_to_rgb(&orig_img))
+    } else {
+        orig_img
+    };
+    let (bw, bh) = (base_img.width(), base_img.height());
 
-        while lo <= hi {
-            let mid = lo + (hi - lo) / 2;
-            let bytes = encode_image_bytes(&img, "jpg", mid)?;
-            if bytes.len() <= target_bytes {
-                fit = Some((bytes, mid));
-                if mid == 95 {
+    let scale_for_step = |step: i32| -> (u32, u32) {
+        if step == 0 {
+            return (bw, bh);
+        }
+        let factor = 0.85_f32.powi(step);
+        let nw = ((bw as f32 * factor).round() as u32).max(1);
+        let nh = ((bh as f32 * factor).round() as u32).max(1);
+        (nw, nh)
+    };
+
+    let mut best_bytes: Option<(Vec<u8>, String, u32, u32)> = None;
+
+    if target_ext == "png" {
+        for step in 0..30 {
+            let (nw, nh) = scale_for_step(step);
+            let img = if step == 0 {
+                base_img.clone()
+            } else {
+                resize_premultiplied(&base_img, nw, nh, FilterType::Lanczos3)
+            };
+            let mut fit = None;
+            for colors in [256usize, 128, 64, 32, 16] {
+                let bytes = encode_quantized_png(&img, colors)?;
+                if bytes.len() <= target_bytes {
+                    fit = Some((bytes, format!("PNG {} colors", colors)));
                     break;
                 }
-                lo = mid.saturating_add(1);
-            } else if mid <= 12 {
+            }
+            if let Some((bytes, lbl)) = fit {
+                best_bytes = Some((bytes, lbl, img.width(), img.height()));
                 break;
+            }
+            let fallback = encode_quantized_png(&img, 16)?;
+            best_bytes = Some((fallback, "PNG 16 colors".into(), img.width(), img.height()));
+            if nw.max(nh) <= 32 || nw == 1 || nh == 1 {
+                break;
+            }
+        }
+    } else {
+        let encode_q = |img: &DynamicImage, q: u8| -> Result<(Vec<u8>, String), String> {
+            if target_ext == "webp" {
+                let (b, lossy) = encode_webp_bytes_q(img, q)?;
+                let lbl = if lossy {
+                    format!("WEBP Q{}", q)
+                } else {
+                    "WEBP Lossless".into()
+                };
+                Ok((b, lbl))
             } else {
-                hi = mid - 1;
+                Ok((encode_image_bytes(img, "jpg", q)?, format!("Q{}", q)))
+            }
+        };
+
+        let webp_has_lossy = target_ext == "webp" && crate::state::find_binary("ffmpeg").is_some();
+        // Phase 1: hold quality >= Q45 before downscaling so photos stay crisp.
+        let mut found = false;
+        for step in 0..30 {
+            let (nw, nh) = scale_for_step(step);
+            let img = if step == 0 {
+                base_img.clone()
+            } else {
+                resize_premultiplied(&base_img, nw, nh, FilterType::Lanczos3)
+            };
+            if target_ext == "webp" && !webp_has_lossy {
+                let (bytes, lbl) = encode_q(&img, 100)?;
+                if bytes.len() <= target_bytes {
+                    best_bytes = Some((bytes, lbl, img.width(), img.height()));
+                    found = true;
+                    break;
+                }
+                best_bytes = Some((bytes, lbl, img.width(), img.height()));
+                if nw.max(nh) <= 32 || nw == 1 || nh == 1 {
+                    found = true; // No lossy fallback available without FFmpeg.
+                    break;
+                }
+                continue;
+            }
+            let mut lo = 45u8;
+            let mut hi = 95u8;
+            let mut fit: Option<(Vec<u8>, String)> = None;
+            while lo <= hi {
+                let mid = lo + (hi - lo) / 2;
+                let (bytes, lbl) = encode_q(&img, mid)?;
+                if bytes.len() <= target_bytes {
+                    fit = Some((bytes, lbl));
+                    if mid == 95 {
+                        break;
+                    }
+                    lo = mid.saturating_add(1);
+                } else if mid <= 45 {
+                    break;
+                } else {
+                    hi = mid - 1;
+                }
+            }
+            if let Some((bytes, lbl)) = fit {
+                best_bytes = Some((bytes, lbl, img.width(), img.height()));
+                found = true;
+                break;
+            }
+            let (fb, lbl) = encode_q(&img, 45)?;
+            best_bytes = Some((fb, lbl, img.width(), img.height()));
+            if nw.max(nh) <= 64 || nw == 1 || nh == 1 {
+                break;
             }
         }
 
-        if let Some((bytes, q)) = fit {
-            best_bytes = Some((bytes, q, img.width(), img.height()));
-            break;
-        }
-
-        let fallback = encode_image_bytes(&img, "jpg", 12)?;
-        best_bytes = Some((fallback, 12, img.width(), img.height()));
-        if img.width() <= 32 && img.height() <= 32 {
-            break;
+        // Phase 2: only drop below Q45 (down to Q12) if Q45 at min scale still exceeds target.
+        if !found && !(target_ext == "webp" && !webp_has_lossy) {
+            for step in 0..30 {
+                let (nw, nh) = scale_for_step(step);
+                let img = if step == 0 {
+                    base_img.clone()
+                } else {
+                    resize_premultiplied(&base_img, nw, nh, FilterType::Lanczos3)
+                };
+                let mut lo = 12u8;
+                let mut hi = 44u8;
+                let mut fit: Option<(Vec<u8>, String)> = None;
+                while lo <= hi {
+                    let mid = lo + (hi - lo) / 2;
+                    let (bytes, lbl) = encode_q(&img, mid)?;
+                    if bytes.len() <= target_bytes {
+                        fit = Some((bytes, lbl));
+                        if mid == 44 {
+                            break;
+                        }
+                        lo = mid.saturating_add(1);
+                    } else if mid <= 12 {
+                        break;
+                    } else {
+                        hi = mid - 1;
+                    }
+                }
+                if let Some((bytes, lbl)) = fit {
+                    best_bytes = Some((bytes, lbl, img.width(), img.height()));
+                    break;
+                }
+                let (fb, lbl) = encode_q(&img, 12)?;
+                best_bytes = Some((fb, lbl, img.width(), img.height()));
+                if nw.max(nh) <= 32 || nw == 1 || nh == 1 {
+                    break;
+                }
+            }
         }
     }
 
-    let (bytes, q, w, h) = best_bytes.ok_or_else(|| "Failed to compress JPG".to_string())?;
-    fs::write(&out_path, &bytes).map_err(|e| e.to_string())?;
+    let (bytes, q_lbl, w, h) =
+        best_bytes.ok_or_else(|| format!("Failed to compress {}", target_ext.to_uppercase()))?;
+    crate::state::write_file_atomic(&out_path, &bytes)?;
     let detail = if bytes.len() > target_bytes {
-        format!("Q{} · {}×{} (min reached)", q, w, h)
+        format!("{} · {}×{} (min reached)", q_lbl, w, h)
     } else {
-        format!("Q{} · {}×{}", q, w, h)
+        format!("{} · {}×{}", q_lbl, w, h)
     };
     Ok(OptimizeResult {
         output_path: out_path,
@@ -298,6 +556,14 @@ pub fn reduce_jpg_to_kb(
         output_bytes: bytes.len() as u64,
         detail,
     })
+}
+
+pub fn reduce_jpg_to_kb(
+    input: &Path,
+    out_dir: &Path,
+    target_kb: u32,
+) -> Result<OptimizeResult, String> {
+    reduce_image_to_kb(input, out_dir, target_kb, "jpg")
 }
 
 pub fn compress_gif(
@@ -309,29 +575,36 @@ pub fn compress_gif(
     let orig_bytes = fs::metadata(input).map(|m| m.len()).unwrap_or(0);
     let safe_colors = max_colors.clamp(8, 256);
     let safe_scale = scale_pct.clamp(20, 100);
+    let repeat = read_gif_repeat(input);
     let out_path = image_output_path(out_dir, &source_stem(input), "compressed", "gif");
     fs::create_dir_all(out_dir).map_err(|e| e.to_string())?;
+    let tmp_path = out_dir.join(format!(".hustfy-gif-{}.tmp.gif", Uuid::new_v4()));
 
     // Prefer FFmpeg diff palettegen/paletteuse when available for cleaner dithering & smaller output.
     if let Some(ffmpeg) = crate::state::find_binary("ffmpeg") {
         let vf = if safe_scale < 100 {
             format!(
-                "scale='max(2,trunc(iw*{}/100/2)*2)':-1:flags=lanczos,split[s0][s1];[s0]palettegen=max_colors={}:stats_mode=diff[p];[s1][p]paletteuse=dither=sierra2_4a",
+                "format=rgba,premultiply=inplace=1,scale='max(2,trunc(iw*{}/100/2)*2)':-1:flags=lanczos,unpremultiply=inplace=1,split[s0][s1];[s0]palettegen=max_colors={}:stats_mode=diff:reserve_transparent=1[p];[s1][p]paletteuse=dither=sierra2_4a:alpha_threshold=128",
                 safe_scale, safe_colors
             )
         } else {
             format!(
-                "split[s0][s1];[s0]palettegen=max_colors={}:stats_mode=diff[p];[s1][p]paletteuse=dither=sierra2_4a",
+                "format=rgba,split[s0][s1];[s0]palettegen=max_colors={}:stats_mode=diff:reserve_transparent=1[p];[s1][p]paletteuse=dither=sierra2_4a:alpha_threshold=128",
                 safe_colors
             )
+        };
+        let loop_arg = match repeat {
+            Some(gif::Repeat::Infinite) => "0".to_string(),
+            Some(gif::Repeat::Finite(0)) | None => "-1".to_string(),
+            Some(gif::Repeat::Finite(n)) => n.to_string(),
         };
         let mut cmd = std::process::Command::new(&ffmpeg);
         #[cfg(windows)]
         cmd.creation_flags(CREATE_NO_WINDOW);
         cmd.args(["-y", "-i"])
             .arg(input)
-            .args(["-vf", &vf])
-            .arg(&out_path);
+            .args(["-vf", &vf, "-loop", &loop_arg])
+            .arg(&tmp_path);
         let ok = crate::state::run_command_with_timeout(
             &mut cmd,
             std::time::Duration::from_secs(180),
@@ -339,23 +612,33 @@ pub fn compress_gif(
         )
         .map(|out| out.status.success())
         .unwrap_or(false)
-            && out_path.is_file();
+            && tmp_path.is_file();
         if ok {
-            let out_bytes = fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0);
-            let dims = image::image_dimensions(&out_path).unwrap_or((0, 0));
+            let mut out_bytes = fs::metadata(&tmp_path).map(|m| m.len()).unwrap_or(0);
+            let mut detail = {
+                let dims = image::image_dimensions(&tmp_path).unwrap_or((0, 0));
+                format!("{} colors · {}×{} (FFmpeg)", safe_colors, dims.0, dims.1)
+            };
+            if safe_scale == 100 && orig_bytes > 0 && out_bytes >= orig_bytes {
+                let _ = fs::remove_file(&tmp_path);
+                let raw = fs::read(input).map_err(|e| e.to_string())?;
+                crate::state::write_file_atomic(&out_path, &raw)?;
+                out_bytes = orig_bytes;
+                detail = "Kept original (already optimal)".into();
+            } else {
+                crate::state::replace_file_atomic(&tmp_path, &out_path)?;
+            }
             return Ok(OptimizeResult {
                 output_path: out_path,
                 original_bytes: orig_bytes,
                 output_bytes: out_bytes,
-                detail: format!("{} colors · {}×{} (FFmpeg)", safe_colors, dims.0, dims.1),
+                detail,
             });
         }
-        let _ = fs::remove_file(&out_path);
+        let _ = fs::remove_file(&tmp_path);
     }
 
-    let file = File::open(input).map_err(|e| format!("Failed to open GIF: {}", e))?;
-    let decoder = GifDecoder::new(BufReader::new(file))
-        .map_err(|e| format!("Invalid GIF file: {}", e))?;
+    let decoder = super::open_gif_decoder_bounded(input)?;
     let mut frames_iter = decoder.into_frames();
     let first_frame = frames_iter
         .next()
@@ -364,10 +647,11 @@ pub fn compress_gif(
 
     let scale = (safe_scale as f32) / 100.0;
     let first_buf = first_frame.buffer();
-    let out_w = ((first_buf.width() as f32 * scale).round().max(1.0) as u32).min(u16::MAX as u32) as u16;
-    let out_h = ((first_buf.height() as f32 * scale).round().max(1.0) as u32).min(u16::MAX as u32) as u16;
+    let out_w =
+        ((first_buf.width() as f32 * scale).round().max(1.0) as u32).min(u16::MAX as u32) as u16;
+    let out_h =
+        ((first_buf.height() as f32 * scale).round().max(1.0) as u32).min(u16::MAX as u32) as u16;
 
-    // Speed 1..=30: fewer colors uses faster quantization for smaller palette.
     let speed = if safe_colors <= 64 {
         20
     } else if safe_colors <= 128 {
@@ -376,13 +660,20 @@ pub fn compress_gif(
         10
     };
 
-    let mut out_file = File::create(&out_path).map_err(|e| e.to_string())?;
-    let mut encoder = gif::Encoder::new(&mut out_file, out_w, out_h, &[])
-        .map_err(|e| format!("Failed to init GIF encoder: {}", e))?;
-    if let Err(e) = encoder.set_repeat(gif::Repeat::Infinite) {
-        drop(encoder);
-        let _ = fs::remove_file(&out_path);
-        return Err(e.to_string());
+    let out_file = File::create(&tmp_path).map_err(|e| e.to_string())?;
+    let mut encoder = match gif::Encoder::new(out_file, out_w, out_h, &[]) {
+        Ok(e) => e,
+        Err(e) => {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("Failed to init GIF encoder: {}", e));
+        }
+    };
+    if let Some(rep) = repeat {
+        if let Err(e) = encoder.set_repeat(rep) {
+            drop(encoder);
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e.to_string());
+        }
     }
 
     let mut frame_count = 0usize;
@@ -390,23 +681,22 @@ pub fn compress_gif(
         for frame_res in std::iter::once(Ok(first_frame)).chain(frames_iter) {
             let frame = frame_res.map_err(|e| format!("Failed to decode GIF frame: {}", e))?;
             let (num, den) = frame.delay().numer_denom_ms();
-            let delay_ms = num.checked_div(den).unwrap_or(100);
-            let delay_cs = ((delay_ms as f32) / 10.0).round().max(2.0) as u16;
+            let delay_ms = num.checked_div(den).unwrap_or(0);
+            let delay_cs = normalize_gif_delay_cs(delay_ms);
             let raw_buf = frame.into_buffer();
-            let has_alpha = raw_buf.pixels().any(|p| p[3] < 128);
-            let rgba: RgbaImage = if scale < 0.999 {
-                let filt = if has_alpha {
-                    FilterType::Triangle
-                } else {
-                    FilterType::Lanczos3
-                };
-                DynamicImage::ImageRgba8(raw_buf)
-                    .resize_exact(out_w as u32, out_h as u32, filt)
-                    .to_rgba8()
+            let mut rgba: RgbaImage = if scale < 0.999 {
+                resize_premultiplied(
+                    &DynamicImage::ImageRgba8(raw_buf),
+                    out_w as u32,
+                    out_h as u32,
+                    FilterType::Lanczos3,
+                )
+                .to_rgba8()
             } else {
                 raw_buf
             };
-            // Single-pass NeuQuant into palette indices, reserving an index for alpha < 128.
+            clamp_gif_frame_alpha(rgba.as_mut());
+            let has_alpha = rgba.pixels().any(|p| p[3] < 128);
             let mut opaque_rgba = Vec::new();
             for px in rgba.pixels() {
                 if px[3] >= 128 {
@@ -459,160 +749,347 @@ pub fn compress_gif(
         Ok(())
     })();
 
-    drop(encoder);
-    if let Err(e) = stream_res {
-        let _ = fs::remove_file(&out_path);
+    let finish_res = encoder
+        .into_inner()
+        .map(drop)
+        .map_err(|e| format!("Failed to finalize GIF: {}", e));
+    if let Err(e) = stream_res.and(finish_res) {
+        let _ = fs::remove_file(&tmp_path);
         return Err(e);
     }
-    let out_bytes = fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0);
+    let mut out_bytes = fs::metadata(&tmp_path).map(|m| m.len()).unwrap_or(0);
+    let mut detail = format!("{} frames · {}×{}", frame_count, out_w, out_h);
+    if safe_scale == 100 && orig_bytes > 0 && out_bytes >= orig_bytes {
+        let _ = fs::remove_file(&tmp_path);
+        let raw = fs::read(input).map_err(|e| e.to_string())?;
+        crate::state::write_file_atomic(&out_path, &raw)?;
+        out_bytes = orig_bytes;
+        detail = "Kept original (already optimal)".into();
+    } else {
+        crate::state::replace_file_atomic(&tmp_path, &out_path)?;
+    }
     Ok(OptimizeResult {
         output_path: out_path,
         original_bytes: orig_bytes,
         output_bytes: out_bytes,
-        detail: format!("{} frames · {}×{}", frame_count, out_w, out_h),
+        detail,
     })
 }
 
-fn strip_xml_blocks(input: &str, open_tag: &str, close_tag: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut rest = input;
-    while let Some(start) = rest.find(open_tag) {
-        out.push_str(&rest[..start]);
-        let after = &rest[start..];
-        if let Some(end) = after.find(close_tag) {
-            rest = &after[end + close_tag.len()..];
-        } else {
-            rest = "";
-            break;
-        }
-    }
-    out.push_str(rest);
-    out
+fn is_drop_svg_tag(name_lower: &str) -> bool {
+    let local = name_lower.rsplit(':').next().unwrap_or(name_lower);
+    matches!(local, "metadata" | "title" | "desc") || name_lower == "sodipodi:namedview"
 }
 
+fn is_editor_attr_name(name_lower: &str) -> bool {
+    name_lower.starts_with("inkscape:")
+        || name_lower.starts_with("sodipodi:")
+        || name_lower == "data-name"
+}
+
+fn find_raw_tag_close(rest: &str, tag: &str) -> Option<usize> {
+    let close_needle = format!("</{}", tag);
+    let needle = close_needle.as_bytes();
+    let bytes = rest.as_bytes();
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        let sub = &bytes[pos..];
+        if sub.len() >= 9 && sub[..9].eq_ignore_ascii_case(b"<![cdata[") {
+            let end = rest[pos..].find("]]>").map(|p| p + 3).unwrap_or(rest.len() - pos);
+            pos += end;
+            continue;
+        }
+        if sub.starts_with(b"<!--") {
+            let end = rest[pos + 4..]
+                .find("-->")
+                .map(|p| 4 + p + 3)
+                .unwrap_or(rest.len() - pos);
+            pos += end;
+            continue;
+        }
+        if sub.len() >= needle.len() && sub[..needle.len()].eq_ignore_ascii_case(needle) {
+            let after = pos + needle.len();
+            let ok_bound = bytes
+                .get(after)
+                .is_some_and(|b| matches!(b, b'>' | b' ' | b'\t' | b'\n' | b'\r'));
+            if ok_bound {
+                if let Some(gt_rel) = rest[after..].find('>') {
+                    return Some(after + gt_rel + 1);
+                }
+            }
+        }
+        pos += 1;
+    }
+    None
+}
+
+/// Quote-, CDATA-, `<script>`-, and `<style>`-aware SVG minifier.
 fn minify_svg_markup(raw: &str) -> String {
-    let mut s = strip_xml_blocks(raw, "<!--", "-->");
-    for tag in ["metadata", "title", "desc"] {
-        let open = format!("<{}", tag);
-        let close = format!("</{}>", tag);
-        let mut result = String::with_capacity(s.len());
-        let mut rest = s.as_str();
-        while let Some(idx) = rest.find(&open) {
-            let after_name = idx + open.len();
-            let boundary_ok = rest
-                .as_bytes()
-                .get(after_name)
-                .map(|b| matches!(b, b' ' | b'>' | b'/' | b'\n' | b'\r' | b'\t'))
-                .unwrap_or(false);
-            if !boundary_ok {
-                result.push_str(&rest[..after_name]);
-                rest = &rest[after_name..];
+    let bytes = raw.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0usize;
+    let mut drop_stack: Vec<String> = Vec::new();
+    let mut preserve_stack: Vec<(String, bool)> = Vec::new();
+    let mut raw_body_tag: Option<String> = None;
+
+    let preserve_ws = |stack: &[(String, bool)]| stack.last().is_some_and(|(_, p)| *p);
+
+    while i < len {
+        let rest = &raw[i..];
+
+        // Inside <script> or <style>: emit verbatim until matching closing tag outside CDATA/comments.
+        if let Some(tag) = raw_body_tag.as_deref() {
+            if let Some(end_off) = find_raw_tag_close(rest, tag) {
+                if drop_stack.is_empty() {
+                    out.push_str(&rest[..end_off]);
+                }
+                i += end_off;
+                raw_body_tag = None;
                 continue;
             }
-            result.push_str(&rest[..idx]);
-            let tail = &rest[idx..];
-            let gt = tail.find('>');
-            let self_close = gt
-                .and_then(|pos| pos.checked_sub(1).map(|p| (pos, tail.as_bytes()[p] == b'/')))
-                .unwrap_or((0, false));
-            if self_close.1 {
-                rest = &tail[self_close.0 + 1..];
-            } else if let Some(end) = tail.find(&close) {
-                rest = &tail[end + close.len()..];
-            } else {
-                result.push_str(tail);
-                rest = "";
-                break;
+            if drop_stack.is_empty() {
+                out.push_str(rest);
             }
+            break;
         }
-        result.push_str(rest);
-        s = result;
-    }
 
-    // Remove Inkscape/Sodipodi/Adobe editor namespaced attributes like inkscape:label="foo".
-    let mut cleaned = String::with_capacity(s.len());
-    let mut i = 0;
-    let bytes = s.as_bytes();
-    while i < bytes.len() {
-        let rest = &s[i..];
-        let is_editor_attr = (rest.starts_with(" inkscape:")
-            || rest.starts_with(" sodipodi:")
-            || rest.starts_with(" data-name="))
-            && cleaned.rfind('<').map(|lt| cleaned.rfind('>').map(|gt| lt > gt).unwrap_or(true)).unwrap_or(false);
-        if is_editor_attr {
-            if let Some(eq) = rest.find('=') {
-                let after_eq = i + eq + 1;
-                if let Some(&quote) = bytes.get(after_eq) {
-                    if quote == b'"' || quote == b'\'' {
-                        if let Some(end_q) = bytes[after_eq + 1..].iter().position(|&b| b == quote) {
-                            i = after_eq + 1 + end_q + 1;
-                            continue;
+        // CDATA block: copy verbatim (unless inside dropped element).
+        if rest.starts_with("<![CDATA[") {
+            let end_off = rest.find("]]>").map(|p| p + 3).unwrap_or(rest.len());
+            if drop_stack.is_empty() {
+                out.push_str(&rest[..end_off]);
+            }
+            i += end_off;
+            continue;
+        }
+
+        // XML comment: drop always.
+        if let Some(after_open) = rest.strip_prefix("<!--") {
+            let end_off = after_open.find("-->").map(|p| 4 + p + 3).unwrap_or(rest.len());
+            i += end_off;
+            continue;
+        }
+
+        // Processing instruction <?xml ...?> or doctype <!DOCTYPE ...>: keep verbatim outside dropped tags.
+        if let Some(after_open) = rest.strip_prefix("<?") {
+            let end_off = after_open.find("?>").map(|p| 2 + p + 2).unwrap_or(rest.len());
+            if drop_stack.is_empty() {
+                out.push_str(&rest[..end_off]);
+            }
+            i += end_off;
+            continue;
+        }
+        if rest.starts_with("<!") {
+            // Quote-aware scan to '>'.
+            let mut j = 2usize;
+            let mut q: Option<u8> = None;
+            while j < rest.len() {
+                let b = rest.as_bytes()[j];
+                match q {
+                    Some(qc) if b == qc => q = None,
+                    None if b == b'"' || b == b'\'' => q = Some(b),
+                    None if b == b'>' => {
+                        j += 1;
+                        break;
+                    }
+                    _ => {}
+                }
+                j += 1;
+            }
+            if drop_stack.is_empty() {
+                out.push_str(&rest[..j]);
+            }
+            i += j;
+            continue;
+        }
+
+        // Start or end tag.
+        if bytes[i] == b'<' {
+            let mut j = i + 1;
+            let mut q: Option<u8> = None;
+            while j < len {
+                let b = bytes[j];
+                match q {
+                    Some(qc) if b == qc => q = None,
+                    None if b == b'"' || b == b'\'' => q = Some(b),
+                    None if b == b'>' => {
+                        j += 1;
+                        break;
+                    }
+                    _ => {}
+                }
+                j += 1;
+            }
+            let tag_raw = &raw[i..j];
+            i = j;
+            if tag_raw.len() < 3 || !tag_raw.ends_with('>') {
+                if drop_stack.is_empty() {
+                    out.push_str(tag_raw);
+                }
+                continue;
+            }
+
+            let inner = &tag_raw[1..tag_raw.len() - 1];
+            let trimmed_inner = inner.trim();
+            if let Some(after_slash) = trimmed_inner.strip_prefix('/') {
+                let name = after_slash
+                    .split(|c: char| c.is_ascii_whitespace())
+                    .next()
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if let Some(top) = drop_stack.last() {
+                    if *top == name {
+                        drop_stack.pop();
+                    }
+                    continue;
+                }
+                if let Some(pos) = preserve_stack.iter().rposition(|(n, _)| *n == name) {
+                    preserve_stack.truncate(pos);
+                }
+                out.push_str("</");
+                out.push_str(after_slash.trim());
+                out.push('>');
+                continue;
+            }
+
+            let self_close = trimmed_inner.ends_with('/');
+            let body = if self_close {
+                trimmed_inner[..trimmed_inner.len() - 1].trim_end()
+            } else {
+                trimmed_inner
+            };
+            let name_end = body
+                .find(|c: char| c.is_ascii_whitespace())
+                .unwrap_or(body.len());
+            let tag_name = &body[..name_end];
+            let tag_name_low = tag_name.to_ascii_lowercase();
+            let local_name = tag_name_low.rsplit(':').next().unwrap_or(&tag_name_low);
+
+            if !drop_stack.is_empty() {
+                if is_drop_svg_tag(&tag_name_low) && !self_close {
+                    drop_stack.push(tag_name_low);
+                }
+                continue;
+            }
+            if is_drop_svg_tag(&tag_name_low) {
+                if !self_close {
+                    drop_stack.push(tag_name_low);
+                }
+                continue;
+            }
+
+            // Parse attributes quote-aware, dropping editor attrs and checking xml:space="preserve".
+            let attrs_str = &body[name_end..];
+            let ab = attrs_str.as_bytes();
+            let mut ai = 0usize;
+            let mut kept_attrs = String::new();
+            let mut xml_space_preserve =
+                matches!(local_name, "text" | "tspan" | "textpath") || preserve_ws(&preserve_stack);
+            while ai < ab.len() {
+                while ai < ab.len() && ab[ai].is_ascii_whitespace() {
+                    ai += 1;
+                }
+                if ai >= ab.len() {
+                    break;
+                }
+                let ns = ai;
+                while ai < ab.len() && !ab[ai].is_ascii_whitespace() && ab[ai] != b'=' {
+                    ai += 1;
+                }
+                let attr_name = &attrs_str[ns..ai];
+                let attr_name_low = attr_name.to_ascii_lowercase();
+                while ai < ab.len() && ab[ai].is_ascii_whitespace() {
+                    ai += 1;
+                }
+                let mut val_slice = "";
+                let mut has_val = false;
+                if ai < ab.len() && ab[ai] == b'=' {
+                    has_val = true;
+                    ai += 1;
+                    while ai < ab.len() && ab[ai].is_ascii_whitespace() {
+                        ai += 1;
+                    }
+                    let vs = ai;
+                    if ai < ab.len() && (ab[ai] == b'"' || ab[ai] == b'\'') {
+                        let qc = ab[ai];
+                        ai += 1;
+                        while ai < ab.len() && ab[ai] != qc {
+                            ai += 1;
                         }
+                        if ai < ab.len() {
+                            ai += 1;
+                        }
+                        val_slice = &attrs_str[vs..ai];
+                    } else {
+                        while ai < ab.len() && !ab[ai].is_ascii_whitespace() {
+                            ai += 1;
+                        }
+                        val_slice = &attrs_str[vs..ai];
                     }
                 }
+                if is_editor_attr_name(&attr_name_low) {
+                    continue;
+                }
+                if attr_name_low == "xml:space" {
+                    let unq = val_slice.trim_matches(|c| c == '"' || c == '\'');
+                    if unq.eq_ignore_ascii_case("preserve") {
+                        xml_space_preserve = true;
+                    } else if unq.eq_ignore_ascii_case("default") {
+                        xml_space_preserve = false;
+                    }
+                }
+                kept_attrs.push(' ');
+                kept_attrs.push_str(attr_name);
+                if has_val {
+                    kept_attrs.push('=');
+                    kept_attrs.push_str(val_slice);
+                }
             }
-        }
-        let ch = rest.chars().next().unwrap();
-        cleaned.push(ch);
-        i += ch.len_utf8();
-    }
 
-    // Collapse inter-tag whitespace while preserving meaningful spaces inside <text> elements.
-    let mut out = String::with_capacity(cleaned.len());
-    let mut prev_ws = false;
-    let mut in_text_depth = 0usize;
-    let mut tag_buf = String::new();
-    let mut in_tag = false;
-    for ch in cleaned.chars() {
-        if ch == '<' {
-            if in_text_depth == 0 && out.ends_with(' ') {
+            if !preserve_ws(&preserve_stack) && out.ends_with(' ') {
                 out.pop();
             }
-            in_tag = true;
-            tag_buf.clear();
-            tag_buf.push('<');
             out.push('<');
-            prev_ws = false;
-            continue;
-        }
-        if in_tag {
-            if ch.is_whitespace() {
-                if !prev_ws {
-                    tag_buf.push(' ');
-                    out.push(' ');
-                }
-                prev_ws = true;
+            out.push_str(tag_name);
+            out.push_str(&kept_attrs);
+            if self_close {
+                out.push_str("/>");
             } else {
-                tag_buf.push(ch);
-                out.push(ch);
-                prev_ws = false;
-                if ch == '>' {
-                    in_tag = false;
-                    let low = tag_buf.to_ascii_lowercase();
-                    if low.starts_with("<text")
-                        && low
-                            .as_bytes()
-                            .get(5)
-                            .map(|b| matches!(b, b' ' | b'>' | b'/'))
-                            .unwrap_or(false)
-                        && !low.ends_with("/>")
-                    {
-                        in_text_depth += 1;
-                    } else if low == "</text>" || low.starts_with("</text ") {
-                        in_text_depth = in_text_depth.saturating_sub(1);
-                    }
+                out.push('>');
+                if matches!(local_name, "script" | "style") {
+                    raw_body_tag = Some(tag_name_low);
+                } else {
+                    preserve_stack.push((tag_name_low, xml_space_preserve));
                 }
             }
             continue;
         }
-        if ch.is_whitespace() {
-            if !prev_ws && (in_text_depth > 0 || !out.ends_with('>')) {
-                out.push(' ');
-            }
-            prev_ws = true;
+
+        // Text node outside tags.
+        let start = i;
+        while i < len && bytes[i] != b'<' {
+            i += 1;
+        }
+        if !drop_stack.is_empty() {
+            continue;
+        }
+        let text = &raw[start..i];
+        if preserve_ws(&preserve_stack) {
+            out.push_str(text);
         } else {
-            out.push(ch);
-            prev_ws = false;
+            let mut prev_ws = out.is_empty() || out.ends_with('>') || out.ends_with(' ');
+            for ch in text.chars() {
+                if ch.is_whitespace() {
+                    if !prev_ws {
+                        out.push(' ');
+                        prev_ws = true;
+                    }
+                } else {
+                    out.push(ch);
+                    prev_ws = false;
+                }
+            }
         }
     }
     out.trim().to_string()
@@ -622,12 +1099,12 @@ pub fn compress_svg(input: &Path, out_dir: &Path) -> Result<OptimizeResult, Stri
     let raw = fs::read_to_string(input).map_err(|e| format!("Failed to read SVG: {}", e))?;
     let orig_bytes = raw.len() as u64;
     let minified = minify_svg_markup(&raw);
-    if !minified.contains("<svg") {
+    if !minified.to_ascii_lowercase().contains("<svg") {
         return Err("File does not appear to contain valid <svg> markup".into());
     }
     let out_path = image_output_path(out_dir, &source_stem(input), "min", "svg");
     fs::create_dir_all(out_dir).map_err(|e| e.to_string())?;
-    fs::write(&out_path, minified.as_bytes()).map_err(|e| e.to_string())?;
+    crate::state::write_file_atomic(&out_path, minified.as_bytes())?;
     let out_bytes = minified.len() as u64;
     Ok(OptimizeResult {
         output_path: out_path,
@@ -635,6 +1112,117 @@ pub fn compress_svg(input: &Path, out_dir: &Path) -> Result<OptimizeResult, Stri
         output_bytes: out_bytes,
         detail: "Minified SVG".into(),
     })
+}
+
+fn read_png_text_chunks(input: &Path) -> Vec<(String, String)> {
+    let Ok(bytes) = fs::read(input) else {
+        return Vec::new();
+    };
+    const PNG_SIG: &[u8] = b"\x89PNG\r\n\x1a\n";
+    if bytes.len() < 8 || &bytes[..8] != PNG_SIG {
+        return Vec::new();
+    }
+    let mut rows = Vec::new();
+    let mut i = 8usize;
+    while i + 12 <= bytes.len() {
+        let len = u32::from_be_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]) as usize;
+        let ctype = &bytes[i + 4..i + 8];
+        let data_start = i + 8;
+        let Some(data_end) = data_start.checked_add(len) else {
+            break;
+        };
+        if data_end + 4 > bytes.len() {
+            break;
+        }
+        let data = &bytes[data_start..data_end];
+        if ctype == b"tEXt" {
+            if let Some(nul) = data.iter().position(|&b| b == 0) {
+                let k = String::from_utf8_lossy(&data[..nul]).to_string();
+                let v = String::from_utf8_lossy(&data[nul + 1..]).chars().take(160).collect();
+                rows.push((format!("PNG tEXt: {}", k), v));
+            }
+        } else if ctype == b"iTXt" {
+            if let Some(nul) = data.iter().position(|&b| b == 0) {
+                let k = String::from_utf8_lossy(&data[..nul]).to_string();
+                let rest = &data[nul + 1..];
+                if rest.len() >= 2 {
+                    let comp_flag = rest[0];
+                    let after_flags = &rest[2..];
+                    if let Some(n1) = after_flags.iter().position(|&b| b == 0) {
+                        let after_lang = &after_flags[n1 + 1..];
+                        if let Some(n2) = after_lang.iter().position(|&b| b == 0) {
+                            let val_raw = &after_lang[n2 + 1..];
+                            let v = if comp_flag == 0 {
+                                String::from_utf8_lossy(val_raw).chars().take(160).collect()
+                            } else {
+                                "(compressed iTXt)".into()
+                            };
+                            rows.push((format!("PNG iTXt: {}", k), v));
+                        }
+                    }
+                }
+            }
+        } else if ctype == b"zTXt" {
+            if let Some(nul) = data.iter().position(|&b| b == 0) {
+                let k = String::from_utf8_lossy(&data[..nul]).to_string();
+                rows.push((format!("PNG zTXt: {}", k), "(compressed text chunk)".into()));
+            }
+        } else if ctype == b"eXIf" {
+            rows.push(("PNG eXIf".into(), format!("{} bytes", len)));
+        } else if ctype == b"IEND" {
+            break;
+        }
+        i = data_end + 4;
+    }
+    rows
+}
+
+fn read_jpeg_extra_metadata(input: &Path) -> Vec<(String, String)> {
+    let Ok(bytes) = fs::read(input) else {
+        return Vec::new();
+    };
+    if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
+        return Vec::new();
+    }
+    let mut rows = Vec::new();
+    let mut i = 2usize;
+    while i + 4 <= bytes.len() {
+        if bytes[i] != 0xFF {
+            break;
+        }
+        while i < bytes.len() && bytes[i] == 0xFF {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let marker = bytes[i];
+        i += 1;
+        if marker == 0xDA || marker == 0xD9 {
+            break;
+        }
+        if marker == 0x01 || (0xD0..=0xD7).contains(&marker) {
+            continue;
+        }
+        if i + 2 > bytes.len() {
+            break;
+        }
+        let seg_len = u16::from_be_bytes([bytes[i], bytes[i + 1]]) as usize;
+        if seg_len < 2 || i + seg_len > bytes.len() {
+            break;
+        }
+        let payload = &bytes[i + 2..i + seg_len];
+        if marker == 0xFE {
+            let txt: String = String::from_utf8_lossy(payload).chars().take(160).collect();
+            rows.push(("JPEG Comment".into(), txt));
+        } else if marker == 0xE1 && payload.starts_with(b"http://ns.adobe.com/xap/1.0/\0") {
+            rows.push(("XMP".into(), format!("{} bytes", payload.len())));
+        } else if marker == 0xED && payload.starts_with(b"Photoshop 3.0\0") {
+            rows.push(("IPTC / Photoshop".into(), format!("{} bytes", payload.len())));
+        }
+        i += seg_len;
+    }
+    rows
 }
 
 pub fn read_exif_metadata(input: &Path) -> Result<Vec<(String, String)>, String> {
@@ -650,9 +1238,17 @@ pub fn read_exif_metadata(input: &Path) -> Result<Vec<(String, String)>, String>
     ));
     rows.push(("File Size".into(), format!("{} bytes", meta.len())));
 
-    if let Ok(img) = load_image_oriented(input) {
-        rows.push(("Dimensions".into(), format!("{} × {} px", img.width(), img.height())));
-        rows.push(("Color Type".into(), format!("{:?}", img.color())));
+    // Use header-only dimension probe instead of decoding the entire bitmap.
+    if let Ok((w, h)) = image::image_dimensions(input) {
+        rows.push(("Dimensions".into(), format!("{} × {} px", w, h)));
+    }
+    if let Ok(reader) = ImageReader::open(input).and_then(|r| r.with_guessed_format()) {
+        if let Some(fmt) = reader.format() {
+            rows.push(("Format".into(), format!("{:?}", fmt)));
+        }
+        if let Ok(dec) = reader.into_decoder() {
+            rows.push(("Color Type".into(), format!("{:?}", dec.color_type())));
+        }
     }
 
     if let Ok(file) = File::open(input) {
@@ -660,11 +1256,32 @@ pub fn read_exif_metadata(input: &Path) -> Result<Vec<(String, String)>, String>
         if let Ok(exif_data) = exif::Reader::new().read_from_container(&mut reader) {
             let mut tags: Vec<(String, String)> = exif_data
                 .fields()
-                .map(|f| (f.tag.to_string(), f.display_value().with_unit(&exif_data).to_string()))
+                .map(|f| {
+                    let prefix = match f.ifd_num {
+                        exif::In::PRIMARY => "IFD0",
+                        exif::In::THUMBNAIL => "IFD1",
+                        _ => "EXIF",
+                    };
+                    (
+                        format!("[{}] {}", prefix, f.tag),
+                        f.display_value().with_unit(&exif_data).to_string(),
+                    )
+                })
                 .collect();
             tags.sort_by(|a, b| a.0.cmp(&b.0));
             rows.extend(tags);
         }
+    }
+
+    let ext = input
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if ext == "png" {
+        rows.extend(read_png_text_chunks(input));
+    } else if matches!(ext.as_str(), "jpg" | "jpeg") {
+        rows.extend(read_jpeg_extra_metadata(input));
     }
     Ok(rows)
 }
@@ -680,7 +1297,8 @@ pub fn read_exif_datetime(input: &Path) -> Option<String> {
         .map(|f| f.display_value().to_string())
 }
 
-/// Losslessly strips APP1 (EXIF/XMP), APP3..APP15, and COM segments while keeping APP0, APP2 (ICC), and SOS bytes verbatim.
+/// Losslessly strips APP0 JFXX thumbnails, APP1 (EXIF/XMP), non-ICC APP2, APP3..APP13, APP15,
+/// COM segments, and post-EOI trailers (Motion Photos / gainmaps). Handles progressive multi-scan JPEGs.
 pub fn strip_jpeg_metadata_lossless(bytes: &[u8]) -> Option<Vec<u8>> {
     if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
         return None;
@@ -701,21 +1319,19 @@ pub fn strip_jpeg_metadata_lossless(bytes: &[u8]) -> Option<Vec<u8>> {
         }
         let marker = bytes[i];
         i += 1;
-        // Start of Scan (entropy data to EOF) — copy verbatim.
-        if marker == 0xDA {
-            out.extend_from_slice(&bytes[marker_start..]);
-            return Some(out);
-        }
-        // EOI without SOS.
+
+        // End of Image — stop strictly so trailing Motion Photo MP4 / gainmaps are dropped.
         if marker == 0xD9 {
             out.extend_from_slice(&[0xFF, 0xD9]);
             return Some(out);
         }
+
         // Standalone markers (TEM, RST0..RST7).
         if marker == 0x01 || (0xD0..=0xD7).contains(&marker) {
             out.extend_from_slice(&bytes[marker_start..i]);
             continue;
         }
+
         if i + 2 > bytes.len() {
             return None;
         }
@@ -724,12 +1340,167 @@ pub fn strip_jpeg_metadata_lossless(bytes: &[u8]) -> Option<Vec<u8>> {
             return None;
         }
         let seg_end = i + seg_len;
-        // Preserve APP0 (0xE0), APP2 ICC (0xE2), and APP14 Adobe color transform (0xEE).
-        let drop_seg = marker == 0xE1 || (0xE3..=0xED).contains(&marker) || marker == 0xEF || marker == 0xFE;
-        if !drop_seg {
+        let payload = &bytes[i + 2..seg_end];
+
+        if marker == 0xDA {
+            // Start of Scan header + entropy-coded data until next non-stuffed/non-RST marker.
+            out.extend_from_slice(&bytes[marker_start..seg_end]);
+            let mut j = seg_end;
+            let mut found_next = None;
+            while j < bytes.len() {
+                if bytes[j] == 0xFF {
+                    let ff_start = j;
+                    while j < bytes.len() && bytes[j] == 0xFF {
+                        j += 1;
+                    }
+                    if j >= bytes.len() {
+                        return None;
+                    }
+                    let next_m = bytes[j];
+                    if next_m == 0x00 || (0xD0..=0xD7).contains(&next_m) {
+                        j += 1;
+                        continue;
+                    }
+                    found_next = Some(ff_start);
+                    break;
+                }
+                j += 1;
+            }
+            let next_pos = found_next?;
+            out.extend_from_slice(&bytes[seg_end..next_pos]);
+            i = next_pos;
+            continue;
+        }
+
+        let keep_seg = match marker {
+            0xE0 => !payload.starts_with(b"JFXX\0"), // Keep JFIF, drop JFXX thumbnail.
+            0xE2 => payload.starts_with(b"ICC_PROFILE\0"), // Strictly ICC only.
+            0xEE => true, // Adobe color transform.
+            0xE1 | 0xE3..=0xED | 0xEF | 0xFE => false,
+            _ => true,
+        };
+        if keep_seg {
             out.extend_from_slice(&bytes[marker_start..seg_end]);
         }
         i = seg_end;
+    }
+    None
+}
+
+/// Losslessly strips PNG metadata chunks (`tEXt`, `iTXt`, `zTXt`, `eXIf`, `tIME`) keeping image & color chunks verbatim.
+pub fn strip_png_metadata_lossless(bytes: &[u8]) -> Option<Vec<u8>> {
+    const PNG_SIG: &[u8] = b"\x89PNG\r\n\x1a\n";
+    if bytes.len() < 8 || &bytes[..8] != PNG_SIG {
+        return None;
+    }
+    let mut out = Vec::with_capacity(bytes.len());
+    out.extend_from_slice(PNG_SIG);
+    let mut i = 8usize;
+    let mut saw_iend = false;
+    while i + 12 <= bytes.len() {
+        let len = u32::from_be_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]) as usize;
+        let ctype = &bytes[i + 4..i + 8];
+        let chunk_end = i.checked_add(12)?.checked_add(len)?;
+        if chunk_end > bytes.len() {
+            return None;
+        }
+        let drop_chunk = matches!(ctype, b"tEXt" | b"iTXt" | b"zTXt" | b"eXIf" | b"tIME");
+        if !drop_chunk {
+            out.extend_from_slice(&bytes[i..chunk_end]);
+        }
+        i = chunk_end;
+        if ctype == b"IEND" {
+            saw_iend = true;
+            break;
+        }
+    }
+    saw_iend.then_some(out)
+}
+
+/// Losslessly strips GIF Comment (0xFE) and XMP Application Extensions without re-encoding pixels.
+pub fn strip_gif_metadata_lossless(bytes: &[u8]) -> Option<Vec<u8>> {
+    if bytes.len() < 14 || (&bytes[..6] != b"GIF87a" && &bytes[..6] != b"GIF89a") {
+        return None;
+    }
+    let packed = bytes[10];
+    let gct_len = if packed & 0x80 != 0 {
+        3usize * (1usize << ((packed & 0x07) + 1))
+    } else {
+        0
+    };
+    let header_end = 13usize.checked_add(gct_len)?;
+    if header_end > bytes.len() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(bytes.len());
+    out.extend_from_slice(&bytes[..header_end]);
+    let mut i = header_end;
+
+    let skip_sub_blocks = |buf: &[u8], mut p: usize| -> Option<usize> {
+        loop {
+            let sz = *buf.get(p)? as usize;
+            p += 1;
+            if sz == 0 {
+                return Some(p);
+            }
+            p = p.checked_add(sz)?;
+            if p > buf.len() {
+                return None;
+            }
+        }
+    };
+
+    while i < bytes.len() {
+        match bytes[i] {
+            0x3B => {
+                out.push(0x3B);
+                return Some(out);
+            }
+            0x21 => {
+                let start = i;
+                let label = *bytes.get(i + 1)?;
+                if label == 0xFE {
+                    // Comment Extension — skip entirely.
+                    i = skip_sub_blocks(bytes, i + 2)?;
+                } else if label == 0xFF {
+                    // Application Extension — inspect 11-byte app identifier.
+                    let block_len = *bytes.get(i + 2)? as usize;
+                    let id_start = i + 3;
+                    let id_end = id_start.checked_add(block_len)?;
+                    if id_end > bytes.len() {
+                        return None;
+                    }
+                    let app_id = &bytes[id_start..id_end];
+                    let next = skip_sub_blocks(bytes, id_end)?;
+                    if app_id != b"XMP DataXMP" && !app_id.starts_with(b"XMP ") {
+                        out.extend_from_slice(&bytes[start..next]);
+                    }
+                    i = next;
+                } else {
+                    let next = skip_sub_blocks(bytes, i + 2)?;
+                    out.extend_from_slice(&bytes[start..next]);
+                    i = next;
+                }
+            }
+            0x2C => {
+                let start = i;
+                if i + 10 > bytes.len() {
+                    return None;
+                }
+                let l_packed = bytes[i + 9];
+                let lct_len = if l_packed & 0x80 != 0 {
+                    3usize * (1usize << ((l_packed & 0x07) + 1))
+                } else {
+                    0
+                };
+                // 10-byte descriptor + LCT + 1-byte LZW min code size + data sub-blocks.
+                let data_start = i.checked_add(10)?.checked_add(lct_len)?.checked_add(1)?;
+                let next = skip_sub_blocks(bytes, data_start)?;
+                out.extend_from_slice(&bytes[start..next]);
+                i = next;
+            }
+            _ => return None,
+        }
     }
     None
 }
@@ -752,59 +1523,87 @@ pub fn strip_exif_metadata(input: &Path, out_dir: &Path) -> Result<PathBuf, Stri
     let out_path = image_output_path(out_dir, &source_stem(input), "clean", out_ext);
     fs::create_dir_all(out_dir).map_err(|e| e.to_string())?;
 
-    if out_ext == "jpg" && read_exif_orientation(input) == Orientation::NoTransforms {
-        if let Ok(raw) = fs::read(input) {
+    if out_ext == "jpg" {
+        let orient = read_exif_orientation(input)?;
+        if orient == Orientation::NoTransforms {
+            let raw = fs::read(input).map_err(|e| e.to_string())?;
             if let Some(stripped) = strip_jpeg_metadata_lossless(&raw) {
-                fs::write(&out_path, stripped).map_err(|e| e.to_string())?;
+                crate::state::write_file_atomic(&out_path, &stripped)?;
+                return Ok(out_path);
+            }
+        }
+    }
+
+    if out_ext == "png" {
+        if let Ok(raw) = fs::read(input) {
+            if let Some(stripped) = strip_png_metadata_lossless(&raw) {
+                crate::state::write_file_atomic(&out_path, &stripped)?;
                 return Ok(out_path);
             }
         }
     }
 
     if out_ext == "gif" {
-        if let Ok(file) = File::open(input) {
-            if let Ok(dec) = GifDecoder::new(BufReader::new(file)) {
-                let mut iter = dec.into_frames();
-                if let (Some(Ok(f1)), Some(Ok(f2))) = (iter.next(), iter.next()) {
-                    let w_u16 = f1.buffer().width().clamp(1, u16::MAX as u32) as u16;
-                    let h_u16 = f1.buffer().height().clamp(1, u16::MAX as u32) as u16;
-                    let mut f = File::create(&out_path).map_err(|e| e.to_string())?;
-                    let mut enc = gif::Encoder::new(&mut f, w_u16, h_u16, &[])
-                        .map_err(|e| e.to_string())?;
-                    if let Err(e) = enc.set_repeat(gif::Repeat::Infinite) {
-                        drop(enc);
-                        let _ = fs::remove_file(&out_path);
+        if let Ok(raw) = fs::read(input) {
+            if let Some(stripped) = strip_gif_metadata_lossless(&raw) {
+                crate::state::write_file_atomic(&out_path, &stripped)?;
+                return Ok(out_path);
+            }
+        }
+        // Fallback re-encode preserving loop count, delays, and binary alpha.
+        let repeat = read_gif_repeat(input);
+        if let Ok(dec) = super::open_gif_decoder_bounded(input) {
+            let mut iter = dec.into_frames();
+            if let (Some(Ok(f1)), Some(Ok(f2))) = (iter.next(), iter.next()) {
+                let w_u16 = f1.buffer().width().clamp(1, u16::MAX as u32) as u16;
+                let h_u16 = f1.buffer().height().clamp(1, u16::MAX as u32) as u16;
+                let tmp_path = out_dir.join(format!(".hustfy-strip-{}.tmp.gif", Uuid::new_v4()));
+                let f = File::create(&tmp_path).map_err(|e| e.to_string())?;
+                let mut enc = match gif::Encoder::new(f, w_u16, h_u16, &[]) {
+                    Ok(e) => e,
+                    Err(e) => {
+                        let _ = fs::remove_file(&tmp_path);
                         return Err(e.to_string());
                     }
-                    let mut write_res = Ok(());
-                    for fr_res in [Ok(f1), Ok(f2)].into_iter().chain(iter) {
-                        let fr = match fr_res {
-                            Ok(frame) => frame,
-                            Err(e) => {
-                                write_res = Err(e.to_string());
-                                break;
-                            }
-                        };
-                        let (num, den) = fr.delay().numer_denom_ms();
-                        let delay_cs = (num.checked_div(den).unwrap_or(100) as f32 / 10.0)
-                            .round()
-                            .max(2.0) as u16;
-                        let mut px = fr.into_buffer().into_raw();
-                        let mut gf = gif::Frame::from_rgba_speed(w_u16, h_u16, &mut px, 10);
-                        gf.delay = delay_cs;
-                        gf.dispose = gif::DisposalMethod::Background;
-                        if let Err(e) = enc.write_frame(&gf) {
+                };
+                if let Some(rep) = repeat {
+                    if let Err(e) = enc.set_repeat(rep) {
+                        drop(enc);
+                        let _ = fs::remove_file(&tmp_path);
+                        return Err(e.to_string());
+                    }
+                }
+                let mut write_res = Ok(());
+                for fr_res in [Ok(f1), Ok(f2)].into_iter().chain(iter) {
+                    let fr = match fr_res {
+                        Ok(frame) => frame,
+                        Err(e) => {
                             write_res = Err(e.to_string());
                             break;
                         }
+                    };
+                    let (num, den) = fr.delay().numer_denom_ms();
+                    let delay_cs = normalize_gif_delay_cs(num.checked_div(den).unwrap_or(0));
+                    let mut px = fr.into_buffer().into_raw();
+                    clamp_gif_frame_alpha(&mut px);
+                    let mut gf = gif::Frame::from_rgba_speed(w_u16, h_u16, &mut px, 10);
+                    gf.delay = delay_cs;
+                    gf.dispose = gif::DisposalMethod::Background;
+                    if let Err(e) = enc.write_frame(&gf) {
+                        write_res = Err(e.to_string());
+                        break;
                     }
-                    drop(enc);
-                    if let Err(e) = write_res {
-                        let _ = fs::remove_file(&out_path);
-                        return Err(e);
-                    }
-                    return Ok(out_path);
                 }
+                let finish_res = enc
+                    .into_inner()
+                    .map(drop)
+                    .map_err(|e| format!("Failed to finalize GIF: {}", e));
+                if let Err(e) = write_res.and(finish_res) {
+                    let _ = fs::remove_file(&tmp_path);
+                    return Err(e);
+                }
+                crate::state::replace_file_atomic(&tmp_path, &out_path)?;
+                return Ok(out_path);
             }
         }
     }

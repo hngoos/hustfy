@@ -12,6 +12,12 @@ pub enum CoreEvent {
         progress: f32,
         stage: String,
     },
+    ImageBatchProgress {
+        session: u64,
+        done: usize,
+        total: usize,
+        current: String,
+    },
     TrayShowWindow,
     TrayOpenFolder,
     TrayToggleStartup(bool),

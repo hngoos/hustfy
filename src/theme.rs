@@ -1,6 +1,7 @@
 use iced::overlay::menu;
 use iced::widget::{
-    button, checkbox, container, pick_list, progress_bar, scrollable, slider, text_input,
+    button, checkbox, container, pick_list, progress_bar, scrollable, slider, text_editor,
+    text_input,
 };
 use iced::{Background, Border, Color, Shadow, Theme};
 
@@ -272,6 +273,23 @@ pub fn filter_btn_style(p: Palette, active: bool) -> impl Fn(&Theme, button::Sta
             radius: 6.0.into(),
         },
         ..Default::default()
+    }
+}
+
+pub fn text_editor_style(p: Palette) -> impl Fn(&Theme, text_editor::Status) -> text_editor::Style {
+    move |_, status| {
+        let focused = matches!(status, text_editor::Status::Focused { .. });
+        text_editor::Style {
+            background: Background::Color(p.input_bg),
+            border: Border {
+                color: if focused { p.border_strong } else { p.border },
+                width: if focused { 1.5 } else { 1.0 },
+                radius: 7.0.into(),
+            },
+            placeholder: p.muted,
+            value: p.text,
+            selection: Color::from_rgba(p.text.r, p.text.g, p.text.b, 0.2),
+        }
     }
 }
 

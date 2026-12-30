@@ -15,11 +15,142 @@ use image::{
     RgbImage,
 };
 use std::fs::{self, File};
-use std::io::{BufWriter, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use uuid::Uuid;
 use zip::write::SimpleFileOptions;
-use zip::ZipWriter;
+use zip::{CompressionMethod, ZipWriter};
+
+pub const MAX_CANVAS_DIM: u32 = 16_384;
+pub const MAX_CANVAS_PIXELS: u64 = 64_000_000;
+
+pub fn check_canvas_budget(w: u32, h: u32) -> Result<(), String> {
+    if w == 0 || h == 0 {
+        return Err("Image dimensions must be greater than 0.".into());
+    }
+    if w > MAX_CANVAS_DIM || h > MAX_CANVAS_DIM {
+        return Err(format!(
+            "Canvas size {}×{} exceeds the {} px dimension limit.",
+            w, h, MAX_CANVAS_DIM
+        ));
+    }
+    let pixels = (w as u64).saturating_mul(h as u64);
+    if pixels > MAX_CANVAS_PIXELS {
+        return Err(format!(
+            "Canvas size {}×{} ({:.1} MP) exceeds the {:.0} MP safety limit.",
+            w,
+            h,
+            pixels as f64 / 1_000_000.0,
+            MAX_CANVAS_PIXELS as f64 / 1_000_000.0
+        ));
+    }
+    Ok(())
+}
+
+pub fn check_cancel(cancel: Option<&Arc<AtomicBool>>) -> Result<(), String> {
+    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        Err("Cancelled".into())
+    } else {
+        Ok(())
+    }
+}
+
+pub fn has_transparency(img: &DynamicImage) -> bool {
+    match img {
+        DynamicImage::ImageLuma8(_)
+        | DynamicImage::ImageRgb8(_)
+        | DynamicImage::ImageLuma16(_)
+        | DynamicImage::ImageRgb16(_)
+        | DynamicImage::ImageRgb32F(_) => false,
+        DynamicImage::ImageLumaA8(b) => b.pixels().any(|p| p[1] < 255),
+        DynamicImage::ImageRgba8(b) => b.pixels().any(|p| p[3] < 255),
+        DynamicImage::ImageLumaA16(b) => b.pixels().any(|p| p[1] < u16::MAX),
+        DynamicImage::ImageRgba16(b) => b.pixels().any(|p| p[3] < u16::MAX),
+        DynamicImage::ImageRgba32F(b) => b.pixels().any(|p| p[3] < 1.0 - 1e-4),
+        _ => img.to_rgba8().pixels().any(|p| p[3] < 255),
+    }
+}
+
+pub fn resize_premultiplied(
+    img: &DynamicImage,
+    nw: u32,
+    nh: u32,
+    filter: FilterType,
+) -> DynamicImage {
+    let tw = nw.max(1);
+    let th = nh.max(1);
+    if img.width() == tw && img.height() == th {
+        return img.clone();
+    }
+    if !has_transparency(img) {
+        return img.resize_exact(tw, th, filter);
+    }
+    let mut pre = img.to_rgba8();
+    for px in pre.pixels_mut() {
+        let a = px[3] as u32;
+        if a == 0 {
+            px[0] = 0;
+            px[1] = 0;
+            px[2] = 0;
+        } else if a < 255 {
+            px[0] = ((px[0] as u32 * a + 127) / 255) as u8;
+            px[1] = ((px[1] as u32 * a + 127) / 255) as u8;
+            px[2] = ((px[2] as u32 * a + 127) / 255) as u8;
+        }
+    }
+    let mut out = DynamicImage::ImageRgba8(pre)
+        .resize_exact(tw, th, filter)
+        .to_rgba8();
+    for px in out.pixels_mut() {
+        let a = px[3] as u32;
+        if a == 0 {
+            px[0] = 0;
+            px[1] = 0;
+            px[2] = 0;
+        } else if a < 255 {
+            px[0] = ((px[0] as u32 * 255 + a / 2) / a).min(255) as u8;
+            px[1] = ((px[1] as u32 * 255 + a / 2) / a).min(255) as u8;
+            px[2] = ((px[2] as u32 * 255 + a / 2) / a).min(255) as u8;
+        }
+    }
+    DynamicImage::ImageRgba8(out)
+}
+
+pub fn blur_premultiplied_rgba(src: &image::RgbaImage, sigma: f32) -> image::RgbaImage {
+    let alpha_present = src.pixels().any(|p| p[3] < 255);
+    if !alpha_present {
+        return image::imageops::fast_blur(src, sigma);
+    }
+    let mut pre = src.clone();
+    for px in pre.pixels_mut() {
+        let a = px[3] as u32;
+        if a == 0 {
+            px[0] = 0;
+            px[1] = 0;
+            px[2] = 0;
+        } else if a < 255 {
+            px[0] = ((px[0] as u32 * a + 127) / 255) as u8;
+            px[1] = ((px[1] as u32 * a + 127) / 255) as u8;
+            px[2] = ((px[2] as u32 * a + 127) / 255) as u8;
+        }
+    }
+    let mut out = image::imageops::fast_blur(&pre, sigma);
+    for px in out.pixels_mut() {
+        let a = px[3] as u32;
+        if a == 0 {
+            px[0] = 0;
+            px[1] = 0;
+            px[2] = 0;
+        } else if a < 255 {
+            px[0] = ((px[0] as u32 * 255 + a / 2) / a).min(255) as u8;
+            px[1] = ((px[1] as u32 * 255 + a / 2) / a).min(255) as u8;
+            px[2] = ((px[2] as u32 * 255 + a / 2) / a).min(255) as u8;
+        }
+    }
+    out
+}
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -127,7 +258,7 @@ pub fn all_tools() -> &'static [ToolMeta] {
         ToolMeta {
             id: ToolId::JpgSizeReducer,
             title: "JPG Size Reducer",
-            subtitle: "Hit an exact target KB limit for forms",
+            subtitle: "Hit an exact target KB for JPG, WebP & PNG",
             category: ToolCategory::Optimize,
             badge: Some("Batch"),
         },
@@ -335,23 +466,23 @@ pub fn all_tools() -> &'static [ToolMeta] {
         ToolMeta {
             id: ToolId::Ocr,
             title: "Image to Text",
-            subtitle: "Offline Windows OCR (0 MB extra)",
+            subtitle: "Native offline Windows OCR (0 MB extra)",
             category: ToolCategory::AiOcr,
             badge: Some("OCR"),
         },
         ToolMeta {
             id: ToolId::RemoveBg,
             title: "Remove Background",
-            subtitle: "Offline Silueta AI cutout (tools\\ai)",
+            subtitle: "AI cutout (Fast 320px / HQ 1024px)",
             category: ToolCategory::AiOcr,
-            badge: Some("AI"),
+            badge: Some("Batch"),
         },
         ToolMeta {
             id: ToolId::Upscale,
             title: "Upscale 2x / 4x",
             subtitle: "Real-ESRGAN Vulkan GPU upscaling",
             category: ToolCategory::AiOcr,
-            badge: Some("AI"),
+            badge: Some("Batch"),
         },
     ]
 }
@@ -372,11 +503,32 @@ pub struct PreviewBitmap {
     pub rgba: Vec<u8>,
 }
 
+pub fn open_gif_decoder_bounded(
+    path: &Path,
+) -> Result<image::codecs::gif::GifDecoder<std::io::BufReader<File>>, String> {
+    let file = File::open(path).map_err(|e| format!("Failed to open GIF: {}", e))?;
+    let mut dec = image::codecs::gif::GifDecoder::new(std::io::BufReader::new(file))
+        .map_err(|e| format!("Invalid GIF file: {}", e))?;
+    let (w, h) = dec.dimensions();
+    check_canvas_budget(w, h)?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_CANVAS_DIM);
+    limits.max_image_height = Some(MAX_CANVAS_DIM);
+    // 64 MP × 3 internal buffers in image 0.25.10 GifFrameIterator (non_disposed + frame + composite).
+    limits.max_alloc = Some(768 * 1024 * 1024);
+    dec.set_limits(limits)
+        .map_err(|e| format!("GIF exceeds safety limits: {}", e))?;
+    Ok(dec)
+}
+
 pub fn make_preview(img: &DynamicImage, max_edge: u32) -> PreviewBitmap {
     let orig_width = img.width();
     let orig_height = img.height();
     let scaled = if orig_width > max_edge || orig_height > max_edge {
-        img.resize(max_edge, max_edge, FilterType::Triangle)
+        let s = (max_edge as f32 / orig_width.max(orig_height).max(1) as f32).min(1.0);
+        let nw = (orig_width as f32 * s).round().clamp(1.0, max_edge as f32) as u32;
+        let nh = (orig_height as f32 * s).round().clamp(1.0, max_edge as f32) as u32;
+        resize_premultiplied(img, nw, nh, FilterType::Triangle)
     } else {
         img.clone()
     };
@@ -414,11 +566,17 @@ pub fn load_image_oriented(path: &Path) -> Result<DynamicImage, String> {
             .arg(path)
             .args(["-frames:v", "1"])
             .arg(&tmp_png);
-        let output = crate::state::run_command_with_timeout(
+        let output = match crate::state::run_command_with_timeout(
             &mut cmd,
             std::time::Duration::from_secs(60),
             "FFmpeg image decode",
-        )?;
+        ) {
+            Ok(o) => o,
+            Err(e) => {
+                let _ = fs::remove_file(&tmp_png);
+                return Err(e);
+            }
+        };
         if !output.status.success() || !tmp_png.is_file() {
             let _ = fs::remove_file(&tmp_png);
             let stderr = String::from_utf8_lossy(&output.stderr);
@@ -453,22 +611,65 @@ pub fn load_image_oriented(path: &Path) -> Result<DynamicImage, String> {
 }
 
 pub fn flatten_to_rgb_with_bg(img: &DynamicImage, bg: [u8; 3]) -> RgbImage {
+    if let DynamicImage::ImageRgb8(rgb) = img {
+        return rgb.clone();
+    }
+    if let DynamicImage::ImageLuma8(luma) = img {
+        return DynamicImage::ImageLuma8(luma.clone()).to_rgb8();
+    }
     let rgba = img.to_rgba8();
     let (w, h) = rgba.dimensions();
     let mut rgb = RgbImage::new(w, h);
     for (x, y, px) in rgba.enumerate_pixels() {
-        let a = px[3] as f32 / 255.0;
-        let inv = 1.0 - a;
-        let r = (px[0] as f32 * a + bg[0] as f32 * inv).round().clamp(0.0, 255.0) as u8;
-        let g = (px[1] as f32 * a + bg[1] as f32 * inv).round().clamp(0.0, 255.0) as u8;
-        let b = (px[2] as f32 * a + bg[2] as f32 * inv).round().clamp(0.0, 255.0) as u8;
-        rgb.put_pixel(x, y, Rgb([r, g, b]));
+        let a = px[3];
+        if a == 255 {
+            rgb.put_pixel(x, y, Rgb([px[0], px[1], px[2]]));
+        } else if a == 0 {
+            rgb.put_pixel(x, y, Rgb(bg));
+        } else {
+            let af = a as f32 / 255.0;
+            let inv = 1.0 - af;
+            let r = (px[0] as f32 * af + bg[0] as f32 * inv).round().clamp(0.0, 255.0) as u8;
+            let g = (px[1] as f32 * af + bg[1] as f32 * inv).round().clamp(0.0, 255.0) as u8;
+            let b = (px[2] as f32 * af + bg[2] as f32 * inv).round().clamp(0.0, 255.0) as u8;
+            rgb.put_pixel(x, y, Rgb([r, g, b]));
+        }
     }
     rgb
 }
 
 pub fn flatten_to_rgb(img: &DynamicImage) -> RgbImage {
     flatten_to_rgb_with_bg(img, [255, 255, 255])
+}
+
+fn encode_png_with_mode(
+    img: &DynamicImage,
+    compression: CompressionType,
+    filter: PngFilter,
+) -> Result<Vec<u8>, String> {
+    let mut buf = Vec::new();
+    if has_transparency(img) {
+        let rgba = img.to_rgba8();
+        let (w, h) = rgba.dimensions();
+        let enc = PngEncoder::new_with_quality(&mut buf, compression, filter);
+        enc.write_image(rgba.as_raw(), w, h, ExtendedColorType::Rgba8)
+            .map_err(|e| format!("PNG encode failed: {}", e))?;
+    } else {
+        let rgb = flatten_to_rgb(img);
+        let (w, h) = rgb.dimensions();
+        let enc = PngEncoder::new_with_quality(&mut buf, compression, filter);
+        enc.write_image(rgb.as_raw(), w, h, ExtendedColorType::Rgb8)
+            .map_err(|e| format!("PNG encode failed: {}", e))?;
+    }
+    Ok(buf)
+}
+
+pub fn encode_png_fast(img: &DynamicImage) -> Result<Vec<u8>, String> {
+    encode_png_with_mode(img, CompressionType::Fast, PngFilter::NoFilter)
+}
+
+pub fn encode_png_best(img: &DynamicImage) -> Result<Vec<u8>, String> {
+    encode_png_with_mode(img, CompressionType::Best, PngFilter::Adaptive)
 }
 
 pub fn encode_image_bytes(img: &DynamicImage, ext: &str, quality: u8) -> Result<Vec<u8>, String> {
@@ -483,23 +684,23 @@ pub fn encode_image_bytes(img: &DynamicImage, ext: &str, quality: u8) -> Result<
                 .map_err(|e| format!("JPEG encode failed: {}", e))?;
         }
         "png" => {
-            let rgba = img.to_rgba8();
-            let (w, h) = rgba.dimensions();
-            let enc = PngEncoder::new_with_quality(
-                &mut buf,
-                CompressionType::Best,
-                PngFilter::Adaptive,
-            );
-            enc.write_image(rgba.as_raw(), w, h, ExtendedColorType::Rgba8)
-                .map_err(|e| format!("PNG encode failed: {}", e))?;
+            return encode_png_with_mode(img, CompressionType::Default, PngFilter::Adaptive);
         }
         "webp" => {
-            let rgba = img.to_rgba8();
-            let (w, h) = rgba.dimensions();
-            // image 0.25's built-in WebP encoder is lossless-only.
-            let enc = WebPEncoder::new_lossless(&mut buf);
-            enc.encode(rgba.as_raw(), w, h, ExtendedColorType::Rgba8)
-                .map_err(|e| format!("WebP encode failed: {}", e))?;
+            if has_transparency(img) {
+                let rgba = img.to_rgba8();
+                let (w, h) = rgba.dimensions();
+                // image 0.25's built-in WebP encoder is lossless-only.
+                let enc = WebPEncoder::new_lossless(&mut buf);
+                enc.encode(rgba.as_raw(), w, h, ExtendedColorType::Rgba8)
+                    .map_err(|e| format!("WebP encode failed: {}", e))?;
+            } else {
+                let rgb = flatten_to_rgb(img);
+                let (w, h) = rgb.dimensions();
+                let enc = WebPEncoder::new_lossless(&mut buf);
+                enc.encode(rgb.as_raw(), w, h, ExtendedColorType::Rgb8)
+                    .map_err(|e| format!("WebP encode failed: {}", e))?;
+            }
         }
         "bmp" => {
             let rgb = flatten_to_rgb(img);
@@ -510,19 +711,30 @@ pub fn encode_image_bytes(img: &DynamicImage, ext: &str, quality: u8) -> Result<
         }
         "tiff" | "tif" => {
             let mut cur = std::io::Cursor::new(&mut buf);
-            DynamicImage::ImageRgba8(img.to_rgba8())
-                .write_to(&mut cur, ImageFormat::Tiff)
-                .map_err(|e| format!("TIFF encode failed: {}", e))?;
+            if has_transparency(img) {
+                DynamicImage::ImageRgba8(img.to_rgba8())
+                    .write_to(&mut cur, ImageFormat::Tiff)
+                    .map_err(|e| format!("TIFF encode failed: {}", e))?;
+            } else {
+                DynamicImage::ImageRgb8(flatten_to_rgb(img))
+                    .write_to(&mut cur, ImageFormat::Tiff)
+                    .map_err(|e| format!("TIFF encode failed: {}", e))?;
+            }
         }
         "gif" => {
+            let mut rgba = img.to_rgba8();
+            geometry::clamp_gif_frame_alpha(rgba.as_mut());
             let mut cur = std::io::Cursor::new(&mut buf);
-            DynamicImage::ImageRgba8(img.to_rgba8())
+            DynamicImage::ImageRgba8(rgba)
                 .write_to(&mut cur, ImageFormat::Gif)
                 .map_err(|e| format!("GIF encode failed: {}", e))?;
         }
         "ico" => {
             let resized = if img.width() > 256 || img.height() > 256 {
-                img.resize(256, 256, FilterType::Lanczos3)
+                let s = (256.0 / img.width().max(img.height()).max(1) as f32).min(1.0);
+                let nw = (img.width() as f32 * s).round().clamp(1.0, 256.0) as u32;
+                let nh = (img.height() as f32 * s).round().clamp(1.0, 256.0) as u32;
+                resize_premultiplied(img, nw, nh, FilterType::Lanczos3)
             } else {
                 img.clone()
             };
@@ -536,21 +748,27 @@ pub fn encode_image_bytes(img: &DynamicImage, ext: &str, quality: u8) -> Result<
     Ok(buf)
 }
 
-pub fn save_image_format(
+pub fn save_image_format_cancel(
     img: &DynamicImage,
     out_path: &Path,
     ext: &str,
     quality: u8,
+    cancel: Option<&Arc<AtomicBool>>,
 ) -> Result<(), String> {
-    if let Some(parent) = out_path.parent() {
+    check_cancel(cancel)?;
+    if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     let ext_lower = ext.to_ascii_lowercase();
     if ext_lower == "webp" && quality < 100 {
         if let Some(ffmpeg) = crate::state::find_binary("ffmpeg") {
             let tmp_png = std::env::temp_dir().join(format!("hustfy-webp-{}.png", Uuid::new_v4()));
-            let png_bytes = encode_image_bytes(img, "png", 100)?;
-            fs::write(&tmp_png, png_bytes).map_err(|e| e.to_string())?;
+            let tmp_out = std::env::temp_dir().join(format!("hustfy-webp-out-{}.webp", Uuid::new_v4()));
+            let png_bytes = encode_png_fast(img)?;
+            if let Err(e) = fs::write(&tmp_png, png_bytes) {
+                let _ = fs::remove_file(&tmp_png);
+                return Err(e.to_string());
+            }
             let q = quality.clamp(10, 99).to_string();
             let mut cmd = std::process::Command::new(&ffmpeg);
             #[cfg(windows)]
@@ -558,25 +776,46 @@ pub fn save_image_format(
             cmd.args(["-y", "-i"])
                 .arg(&tmp_png)
                 .args(["-c:v", "libwebp", "-quality", &q])
-                .arg(out_path);
-            let ok = crate::state::run_command_with_timeout(
+                .arg(&tmp_out);
+            let res = crate::state::run_command_with_timeout_cancel(
                 &mut cmd,
                 std::time::Duration::from_secs(60),
                 "FFmpeg WebP",
-            )
-            .map(|out| out.status.success())
-            .unwrap_or(false)
-                && out_path.is_file();
+                cancel,
+            );
             let _ = fs::remove_file(&tmp_png);
-            if ok {
-                return Ok(());
+            match res {
+                Err(e) if e == "Cancelled" => {
+                    let _ = fs::remove_file(&tmp_out);
+                    return Err(e);
+                }
+                Ok(out) if out.status.success() && tmp_out.is_file() => {
+                    let bytes = fs::read(&tmp_out).map_err(|e| e.to_string());
+                    let _ = fs::remove_file(&tmp_out);
+                    if let Ok(b) = bytes {
+                        if !b.is_empty() {
+                            return crate::state::write_file_atomic(out_path, &b);
+                        }
+                    }
+                }
+                _ => {
+                    let _ = fs::remove_file(&tmp_out);
+                }
             }
         }
     }
+    check_cancel(cancel)?;
     let bytes = encode_image_bytes(img, &ext_lower, quality)?;
-    let mut f = BufWriter::new(File::create(out_path).map_err(|e| e.to_string())?);
-    f.write_all(&bytes).map_err(|e| e.to_string())?;
-    f.flush().map_err(|e| e.to_string())
+    crate::state::write_file_atomic(out_path, &bytes)
+}
+
+pub fn save_image_format(
+    img: &DynamicImage,
+    out_path: &Path,
+    ext: &str,
+    quality: u8,
+) -> Result<(), String> {
+    save_image_format_cancel(img, out_path, ext, quality, None)
 }
 
 /// Saves non-compression outputs losslessly for PNG/WebP/BMP/TIFF and at `jpg_quality` for JPEG.
@@ -613,13 +852,18 @@ pub fn image_output_path(dir: &Path, stem: &str, suffix: &str, ext: &str) -> Pat
     let clean_ext = ext.trim_start_matches('.').to_ascii_lowercase();
     let mut candidate = dir.join(format!("{}.{}", base, clean_ext));
     if candidate.exists() {
+        let mut found = None;
         for i in 1..1000 {
             let next = dir.join(format!("{} ({}).{}", base, i, clean_ext));
             if !next.exists() {
-                candidate = next;
+                found = Some(next);
                 break;
             }
         }
+        candidate = found.unwrap_or_else(|| {
+            let short = &Uuid::new_v4().to_string()[..8];
+            dir.join(format!("{} ({}).{}", base, short, clean_ext))
+        });
     }
     candidate
 }
@@ -633,18 +877,239 @@ pub fn source_stem(path: &Path) -> String {
 }
 
 pub fn create_zip_from_entries(out_zip: &Path, entries: Vec<(String, Vec<u8>)>) -> Result<(), String> {
-    if let Some(parent) = out_zip.parent() {
+    if let Some(parent) = out_zip.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    let file = File::create(out_zip).map_err(|e| format!("Failed to create ZIP: {}", e))?;
-    let mut zip = ZipWriter::new(file);
-    let opts = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
-    for (name, data) in entries {
-        zip.start_file(&name, opts).map_err(|e| e.to_string())?;
-        zip.write_all(&data).map_err(|e| e.to_string())?;
+    let tmp_zip = out_zip
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+        .join(format!(".hustfy-{}.zip.tmp", Uuid::new_v4()));
+    let write_res = (|| -> Result<(), String> {
+        let file = File::create(&tmp_zip).map_err(|e| format!("Failed to create ZIP: {}", e))?;
+        let mut zip = ZipWriter::new(file);
+        for (name, data) in entries {
+            let ext = Path::new(&name)
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_default();
+            let method = if matches!(ext.as_str(), "jpg" | "jpeg" | "png" | "webp" | "gif") {
+                CompressionMethod::Stored
+            } else {
+                CompressionMethod::Deflated
+            };
+            let opts = SimpleFileOptions::default().compression_method(method);
+            zip.start_file(&name, opts).map_err(|e| e.to_string())?;
+            zip.write_all(&data).map_err(|e| e.to_string())?;
+        }
+        zip.finish().map_err(|e| e.to_string())?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp_zip);
+        return Err(e);
     }
-    zip.finish().map_err(|e| e.to_string())?;
+    crate::state::replace_file_atomic(&tmp_zip, out_zip)
+}
+
+#[cfg(windows)]
+pub fn clipboard_has_image() -> bool {
+    use windows::Win32::System::DataExchange::IsClipboardFormatAvailable;
+    unsafe { IsClipboardFormatAvailable(17).is_ok() || IsClipboardFormatAvailable(8).is_ok() }
+}
+
+#[cfg(not(windows))]
+pub fn clipboard_has_image() -> bool {
+    false
+}
+
+#[cfg(windows)]
+pub fn clipboard_has_text() -> bool {
+    use windows::Win32::System::DataExchange::IsClipboardFormatAvailable;
+    // CF_UNICODETEXT (13)
+    unsafe { IsClipboardFormatAvailable(13).is_ok() }
+}
+
+#[cfg(not(windows))]
+pub fn clipboard_has_text() -> bool {
+    false
+}
+
+pub(crate) fn compute_dib_pixel_offset(hdr_size: u32, bpp: u16, compression: u32, clr_used: u32) -> u32 {
+    // BI_BITFIELDS (3) on a 40-byte BITMAPINFOHEADER always precedes any optional color table with 3 DWORD masks.
+    let mask_bytes = if hdr_size == 40 && compression == 3 {
+        12u32
+    } else {
+        0u32
+    };
+    let palette_bytes = if clr_used > 0 {
+        clr_used.saturating_mul(4)
+    } else if bpp <= 8 {
+        (1u32 << bpp) * 4
+    } else {
+        0
+    };
+    14u32
+        .saturating_add(hdr_size)
+        .saturating_add(mask_bytes)
+        .saturating_add(palette_bytes)
+}
+
+#[cfg(windows)]
+pub fn read_clipboard_image() -> Result<DynamicImage, String> {
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::DataExchange::{
+        CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
+    };
+    use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+
+    const CF_DIB: u32 = 8;
+    const CF_DIBV5: u32 = 17;
+
+    struct ClipGuard;
+    impl Drop for ClipGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = CloseClipboard();
+            }
+        }
+    }
+
+    unsafe {
+        OpenClipboard(None).map_err(|_| "Clipboard is busy; try again.".to_string())?;
+        let _guard = ClipGuard;
+        let fmt = if IsClipboardFormatAvailable(CF_DIBV5).is_ok() {
+            CF_DIBV5
+        } else if IsClipboardFormatAvailable(CF_DIB).is_ok() {
+            CF_DIB
+        } else {
+            return Err("Clipboard does not contain an image.".into());
+        };
+        let handle = GetClipboardData(fmt).map_err(|_| "Failed to read clipboard image.".to_string())?;
+        let hmem = windows::Win32::Foundation::HGLOBAL(handle.0);
+        let size = GlobalSize(hmem);
+        if !(40..=128 * 1024 * 1024).contains(&size) {
+            return Err("Clipboard image is invalid or too large.".into());
+        }
+        let ptr = GlobalLock(hmem) as *const u8;
+        if ptr.is_null() {
+            return Err("Failed to lock clipboard memory.".into());
+        }
+        let dib = std::slice::from_raw_parts(ptr, size).to_vec();
+        let _ = GlobalUnlock(hmem);
+        let _ = HANDLE(handle.0);
+
+        // Wrap raw DIB inside a BMP file header so `image` decodes BITMAPINFOHEADER & BITMAPV5HEADER cleanly.
+        let hdr_size = u32::from_le_bytes([dib[0], dib[1], dib[2], dib[3]]);
+        if hdr_size < 40 || hdr_size as usize > dib.len() {
+            return Err("Unsupported clipboard DIB header.".into());
+        }
+        let bpp = u16::from_le_bytes([dib[14], dib[15]]);
+        let compression = u32::from_le_bytes([dib[16], dib[17], dib[18], dib[19]]);
+        let clr_used = if dib.len() >= 36 {
+            u32::from_le_bytes([dib[32], dib[33], dib[34], dib[35]])
+        } else {
+            0
+        };
+        let pixel_offset = compute_dib_pixel_offset(hdr_size, bpp, compression, clr_used);
+        let file_size = 14u32.saturating_add(dib.len().min(u32::MAX as usize) as u32);
+        let mut bmp = Vec::with_capacity(14 + dib.len());
+        bmp.extend_from_slice(b"BM");
+        bmp.extend_from_slice(&file_size.to_le_bytes());
+        bmp.extend_from_slice(&[0, 0, 0, 0]);
+        bmp.extend_from_slice(&pixel_offset.to_le_bytes());
+        bmp.extend_from_slice(&dib);
+        image::load_from_memory_with_format(&bmp, ImageFormat::Bmp)
+            .map_err(|e| format!("Failed to decode clipboard image: {}", e))
+    }
+}
+
+#[cfg(not(windows))]
+pub fn read_clipboard_image() -> Result<DynamicImage, String> {
+    Err("Clipboard image paste is currently supported on Windows only.".into())
+}
+
+#[cfg(windows)]
+pub fn write_clipboard_image(img: &DynamicImage) -> Result<(), String> {
+    use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL};
+    use windows::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+    };
+    use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+
+    const CF_DIB: u32 = 8;
+    let rgb = flatten_to_rgb(img);
+    let (w, h) = rgb.dimensions();
+    if w == 0 || h == 0 {
+        return Err("Cannot copy empty image.".into());
+    }
+    let stride = (w as usize * 3).div_ceil(4) * 4;
+    let pixel_bytes = stride
+        .checked_mul(h as usize)
+        .ok_or_else(|| "Image too large for clipboard.".to_string())?;
+    let total = 40usize
+        .checked_add(pixel_bytes)
+        .ok_or_else(|| "Image too large for clipboard.".to_string())?;
+    if total > 128 * 1024 * 1024 {
+        return Err("Image too large for clipboard (>128 MB).".into());
+    }
+
+    let mut dib = vec![0u8; total];
+    dib[0..4].copy_from_slice(&40u32.to_le_bytes());
+    dib[4..8].copy_from_slice(&(w as i32).to_le_bytes());
+    dib[8..12].copy_from_slice(&(h as i32).to_le_bytes()); // bottom-up BGR
+    dib[12..14].copy_from_slice(&1u16.to_le_bytes());
+    dib[14..16].copy_from_slice(&24u16.to_le_bytes());
+    dib[20..24].copy_from_slice(&(pixel_bytes as u32).to_le_bytes());
+    let raw = rgb.as_raw();
+    for y in 0..h as usize {
+        let src_y = h as usize - 1 - y;
+        let dst_off = 40 + y * stride;
+        let src_off = src_y * w as usize * 3;
+        for x in 0..w as usize {
+            dib[dst_off + x * 3] = raw[src_off + x * 3 + 2];
+            dib[dst_off + x * 3 + 1] = raw[src_off + x * 3 + 1];
+            dib[dst_off + x * 3 + 2] = raw[src_off + x * 3];
+        }
+    }
+
+    struct ClipGuard;
+    impl Drop for ClipGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = CloseClipboard();
+            }
+        }
+    }
+
+    unsafe {
+        let hmem: HGLOBAL =
+            GlobalAlloc(GMEM_MOVEABLE, total).map_err(|e| format!("GlobalAlloc failed: {}", e))?;
+        let ptr = GlobalLock(hmem) as *mut u8;
+        if ptr.is_null() {
+            let _ = GlobalFree(hmem);
+            return Err("Failed to lock clipboard memory.".into());
+        }
+        std::ptr::copy_nonoverlapping(dib.as_ptr(), ptr, total);
+        let _ = GlobalUnlock(hmem);
+        if OpenClipboard(None).is_err() {
+            let _ = GlobalFree(hmem);
+            return Err("Clipboard is busy; try again.".into());
+        }
+        let _guard = ClipGuard;
+        let _ = EmptyClipboard();
+        if SetClipboardData(CF_DIB, HANDLE(hmem.0)).is_err() {
+            let _ = GlobalFree(hmem);
+            return Err("Failed to place image on clipboard.".into());
+        }
+    }
     Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn write_clipboard_image(_img: &DynamicImage) -> Result<(), String> {
+    Err("Clipboard image copy is currently supported on Windows only.".into())
 }
 
 pub fn parse_hex_color(hex: &str, fallback: [u8; 3]) -> [u8; 3] {
@@ -965,12 +1430,27 @@ mod tests {
                 }
             });
             let url = format!("http://{}/", addr);
-            let shot = utilities::capture_url_to_image(&url, &out, 640, 480, true, "png").unwrap();
+            // Public capture API must block loopback & reserved SSRF targets.
+            for blocked in [
+                url.as_str(),
+                "http://localhost./",
+                "http://0.0.0.0/",
+                "http://192.0.0.1/",
+                "http://198.18.0.1/",
+                "http://[64:ff9b::1.2.3.4]/",
+            ] {
+                assert!(
+                    utilities::capture_url_to_image(blocked, &out, 320, 240, false, "png").is_err(),
+                    "expected SSRF rejection for {}",
+                    blocked
+                );
+            }
+            let shot = utilities::capture_url_to_image_for_test(&url, &out, 640, 480, true, "png").unwrap();
             let si = image::open(&shot).unwrap();
             assert_eq!(si.width(), 640, "expected viewport width 640");
             assert!(si.height() >= 1000, "expected full-page height >= 1000, got {}", si.height());
 
-            let pdf = utilities::capture_url_to_image(&url, &out, 640, 480, false, "pdf").unwrap();
+            let pdf = utilities::capture_url_to_image_for_test(&url, &out, 640, 480, false, "pdf").unwrap();
             assert!(fs::read(&pdf).unwrap().starts_with(b"%PDF-"));
         }
     }
@@ -1359,20 +1839,34 @@ mod tests {
         let px_mid = redacted.get_pixel(450, 160).0;
         assert!(px_mid[3] < 200, "blur must replace alpha, not darken via overlay: a={}", px_mid[3]);
 
-        // 3) Lossless JPEG EXIF strip drops APP1 + COM while keeping APP0, APP2 ICC, and SOS verbatim.
+        // 3) Lossless JPEG EXIF strip drops APP1/COM/JFXX/non-ICC APP2/post-EOI while keeping JFIF, ICC_PROFILE, and progressive scans.
         let mut fake_jpg = Vec::new();
         fake_jpg.extend_from_slice(&[0xFF, 0xD8]); // SOI
-        fake_jpg.extend_from_slice(&[0xFF, 0xE0, 0x00, 0x04, 0x4A, 0x46]); // APP0
+        fake_jpg.extend_from_slice(&[0xFF, 0xE0, 0x00, 0x07, b'J', b'F', b'I', b'F', 0x00]); // APP0 JFIF
+        fake_jpg.extend_from_slice(&[0xFF, 0xE0, 0x00, 0x07, b'J', b'F', b'X', b'X', 0x00]); // APP0 JFXX thumb
         fake_jpg.extend_from_slice(&[0xFF, 0xE1, 0x00, 0x06, b'E', b'x', b'i', b'f']); // APP1
-        fake_jpg.extend_from_slice(&[0xFF, 0xE2, 0x00, 0x05, b'I', b'C', b'C']); // APP2
+        let icc_payload = b"ICC_PROFILE\0\x01\x01data";
+        let icc_len = (icc_payload.len() + 2) as u16;
+        fake_jpg.extend_from_slice(&[0xFF, 0xE2]);
+        fake_jpg.extend_from_slice(&icc_len.to_be_bytes());
+        fake_jpg.extend_from_slice(icc_payload);
+        fake_jpg.extend_from_slice(&[0xFF, 0xE2, 0x00, 0x06, b'M', b'P', b'F', 0x00]); // APP2 non-ICC
         fake_jpg.extend_from_slice(&[0xFF, 0xFE, 0x00, 0x04, b'H', b'i']); // COM
-        let sos_tail = [0xFF, 0xDA, 0x00, 0x04, 0x11, 0x22, 0xAA, 0xBB, 0xFF, 0xD9];
-        fake_jpg.extend_from_slice(&sos_tail);
+        let sos_part = [0xFF, 0xDA, 0x00, 0x04, 0x11, 0x22, 0xAA, 0xFF, 0x00, 0xBB];
+        let sos2 = [0xFF, 0xDA, 0x00, 0x04, 0x33, 0x44, 0xCC, 0xFF, 0xD9];
+        fake_jpg.extend_from_slice(&sos_part);
+        fake_jpg.extend_from_slice(&sos2);
+        fake_jpg.extend_from_slice(b"MOTION_PHOTO_MP4");
         let stripped = optimize::strip_jpeg_metadata_lossless(&fake_jpg).unwrap();
         assert!(!stripped.windows(4).any(|w| w == b"Exif"));
+        assert!(!stripped.windows(4).any(|w| w == b"JFXX"));
+        assert!(!stripped.windows(4).any(|w| w == b"MPF\0"));
         assert!(!stripped.windows(2).any(|w| w == b"Hi"));
-        assert!(stripped.windows(3).any(|w| w == b"ICC"));
-        assert!(stripped.ends_with(&sos_tail));
+        assert!(!stripped.windows(6).any(|w| w == b"MOTION"));
+        assert!(stripped.windows(5).any(|w| w == b"JFIF\0"));
+        assert!(stripped.windows(12).any(|w| w == b"ICC_PROFILE\0"));
+        assert!(stripped.ends_with(&sos2));
+        assert!(stripped.windows(sos_part.len()).any(|w| w == sos_part));
 
         // 4) Vietnamese NFD -> NFC normalization (including reversed mark order & double accents).
         let nfd = "E\u{0302}\u{0301} A\u{0301}\u{0302} O\u{0302}\u{0309} u\u{031B}\u{0323}";
@@ -1436,11 +1930,11 @@ mod tests {
         assert!(stripped.windows(5).any(|w| w == b"Adobe"), "APP14 must be preserved");
         assert!(stripped.ends_with(&sos_tail));
 
-        // 3) compute_resized_dims caps huge keep_aspect proportionally at <= 16_384.
+        // 3) compute_resized_dims caps huge keep_aspect proportionally under both dim (16_384) and pixel (64 MP) budgets.
         let (rw, rh) = geometry::compute_resized_dims(100, 200, Some(50_000), None, true, None);
-        assert!(rw <= 16_384 && rh <= 16_384, "got {}x{}", rw, rh);
-        assert_eq!(rh, 16_384);
-        assert_eq!(rw, 8_192);
+        assert!(rw <= MAX_CANVAS_DIM && rh <= MAX_CANVAS_DIM, "got {}x{}", rw, rh);
+        assert!((rw as u64) * (rh as u64) <= MAX_CANVAS_PIXELS, "got {}x{}", rw, rh);
+        assert!(((rh as f64 / rw.max(1) as f64) - 2.0).abs() < 0.01, "aspect skewed: {}x{}", rw, rh);
 
         // 4) apply_pixel_art_img & extract_dominant_palette on tiny 3x3 colorful image preserve color.
         let tiny_rgb = ImageBuffer::from_fn(3, 3, |x, y| {
@@ -1634,5 +2128,726 @@ mod tests {
         assert_eq!(dec2.get_pixel(1, 0).0, [12, 25, 33]);
         assert_eq!(dec2.get_pixel(2, 0).0, [15, 20, 40]);
         assert_eq!(dec2.get_pixel(3, 0).0, [20, 30, 50]);
+    }
+
+    #[test]
+    fn v150_comprehensive_image_upgrades_and_regressions() {
+        use base64::Engine;
+        let dir = tempdir().unwrap();
+        let out = dir.path().join("out");
+
+        // 1) SVG minifier preserves quotes with '>', CDATA, <script>, <style>, xml:space="preserve", strips sodipodi:namedview.
+        let svg_in = dir.path().join("complex.svg");
+        fs::write(
+            &svg_in,
+            "<SVG xmlns=\"http://www.w3.org/2000/svg\" data-desc=\"a > b\"\n\tinkscape:label=\"x\"><sodipodi:namedview id=\"base\"/><style>/* keep */ .a { fill: red; }</style><script><![CDATA[if (a < b && c > d) {}]]></script><text xml:space=\"preserve\">a   b</text></SVG>",
+        )
+        .unwrap();
+        let c_svg = optimize::compress_svg(&svg_in, &out).unwrap();
+        let min = fs::read_to_string(&c_svg.output_path).unwrap();
+        assert!(!min.contains("namedview"));
+        assert!(!min.contains("inkscape:"));
+        assert!(min.contains("data-desc=\"a > b\""));
+        assert!(min.contains("if (a < b && c > d) {}"));
+        assert!(min.contains("a   b"));
+
+        // 2) Lossless PNG & GIF metadata stripping.
+        let mut png_meta = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut png_meta, 2, 2);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            enc.add_text_chunk("Author".into(), "SecretGPS".into()).unwrap();
+            let mut w = enc.write_header().unwrap();
+            w.write_image_data(&[255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 255]).unwrap();
+        }
+        let png_stripped = optimize::strip_png_metadata_lossless(&png_meta).unwrap();
+        assert!(!png_stripped.windows(9).any(|w| w == b"SecretGPS"));
+        assert!(image::load_from_memory(&png_stripped).is_ok());
+
+        let gif_path = make_sample_gif(dir.path(), "commented.gif");
+        let mut gif_bytes = fs::read(&gif_path).unwrap();
+        let term = gif_bytes.pop().unwrap();
+        assert_eq!(term, 0x3B);
+        gif_bytes.extend_from_slice(&[0x21, 0xFE, 0x05, b'H', b'e', b'l', b'l', b'o', 0x00]);
+        gif_bytes.extend_from_slice(&[0x21, 0xFF, 0x0B]);
+        gif_bytes.extend_from_slice(b"XMP DataXMP");
+        gif_bytes.extend_from_slice(&[0x03, b'x', b'm', b'p', 0x00, 0x3B]);
+        let gif_stripped = optimize::strip_gif_metadata_lossless(&gif_bytes).unwrap();
+        assert!(!gif_stripped.windows(5).any(|w| w == b"Hello"));
+        assert!(!gif_stripped.windows(11).any(|w| w == b"XMP DataXMP"));
+        assert!(gif_stripped.windows(11).any(|w| w == b"NETSCAPE2.0"));
+
+        // 3) parse_page_spec_checked supports open ranges and rejects bad input.
+        assert_eq!(pdf_gif::parse_page_spec_checked("3-", 5).unwrap(), vec![2, 3, 4]);
+        assert_eq!(pdf_gif::parse_page_spec_checked("-2, 5", 5).unwrap(), vec![0, 1, 4]);
+        assert!(pdf_gif::parse_page_spec_checked("abc", 5).is_err());
+        assert!(pdf_gif::parse_page_spec_checked("99", 5).is_err());
+
+        // 4) extract_images_from_pdf composites /SMask onto /DCTDecode JPEG -> PNG.
+        let src_rgb = ImageBuffer::from_pixel(4, 4, Rgba([200u8, 50, 50, 255]));
+        let mut raw_jpg = Vec::new();
+        JpegEncoder::new_with_quality(&mut raw_jpg, 95)
+            .encode(DynamicImage::ImageRgba8(src_rgb).to_rgb8().as_raw(), 4, 4, ExtendedColorType::Rgb8)
+            .unwrap();
+        let mut pdf_doc = lopdf::Document::with_version("1.4");
+        let mut sm_dict = lopdf::Dictionary::new();
+        sm_dict.set("Type", "XObject");
+        sm_dict.set("Subtype", "Image");
+        sm_dict.set("Width", 4);
+        sm_dict.set("Height", 4);
+        sm_dict.set("ColorSpace", "DeviceGray");
+        sm_dict.set("BitsPerComponent", 8);
+        let mut sm_bytes = vec![255u8; 16];
+        sm_bytes[0] = 0; // transparent top-left corner
+        let sm_id = pdf_doc.add_object(lopdf::Stream::new(sm_dict, sm_bytes));
+        let mut j_dict = lopdf::Dictionary::new();
+        j_dict.set("Type", "XObject");
+        j_dict.set("Subtype", "Image");
+        j_dict.set("Width", 4);
+        j_dict.set("Height", 4);
+        j_dict.set("ColorSpace", "DeviceRGB");
+        j_dict.set("BitsPerComponent", 8);
+        j_dict.set("Filter", "DCTDecode");
+        j_dict.set("SMask", lopdf::Object::Reference(sm_id));
+        pdf_doc.add_object(lopdf::Stream::new(j_dict, raw_jpg));
+        let sm_pdf = dir.path().join("smask_jpg.pdf");
+        pdf_doc.save(&sm_pdf).unwrap();
+        let sm_zip = pdf_gif::extract_images_from_pdf(&sm_pdf, &out).unwrap();
+        let mut sm_za = ZipArchive::new(File::open(&sm_zip).unwrap()).unwrap();
+        assert_eq!(sm_za.len(), 1);
+        let mut e = sm_za.by_index(0).unwrap();
+        assert!(e.name().ends_with(".png"), "masked JPEG must extract as PNG: {}", e.name());
+        let mut png_out = Vec::new();
+        e.read_to_end(&mut png_out).unwrap();
+        let dec = image::load_from_memory(&png_out).unwrap().to_rgba8();
+        assert_eq!(dec.get_pixel(0, 0).0[3], 0);
+        assert_eq!(dec.get_pixel(3, 3).0[3], 255);
+
+        // 5) Base64 URL-safe unpadded, data-src ignored, non-SVG text rejected.
+        let p_tiny = make_sample_png(dir.path(), "tiny_b64.png", 4, 4);
+        let raw_p = fs::read(&p_tiny).unwrap();
+        let b64_url = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&raw_p);
+        let html_ds = format!("<img data-src=\"junk\" src = \"data:image/png;base64,{}\">", b64_url);
+        let dec_ds = utilities::decode_base64_to_image(&html_ds, &out).unwrap();
+        assert_eq!(fs::read(&dec_ds).unwrap(), raw_p);
+        let fake_svg = base64::engine::general_purpose::STANDARD.encode(b"hello <svg not xml");
+        assert!(utilities::decode_base64_to_image(&fake_svg, &out).is_err());
+
+        // 6) QR vector PDF + Favicon apple-touch-icon opaque background.
+        let (qr_pdf, _) = utilities::generate_qr_code_ex(
+            "https://github.com/hngoos/hustfy",
+            &out,
+            "#111111",
+            "#FFFFFF",
+            256,
+            "pdf",
+            utilities::QrEcLevel::H,
+            Some(&p_tiny),
+        )
+        .unwrap();
+        assert!(fs::read(&qr_pdf).unwrap().starts_with(b"%PDF-"));
+        let fav_zip = utilities::generate_favicon_ico_ex(&p_tiny, &out, true, [10, 20, 30]).unwrap();
+        let mut fza = ZipArchive::new(File::open(&fav_zip).unwrap()).unwrap();
+        let mut apple_png = Vec::new();
+        fza.by_name("apple-touch-icon.png").unwrap().read_to_end(&mut apple_png).unwrap();
+        let apple_im = image::load_from_memory(&apple_png).unwrap().to_rgba8();
+        assert!(apple_im.pixels().all(|p| p[3] == 255));
+
+        // 7) Compare metrics: identical transparent PNGs score 100% / PSNR inf / SSIM 1.0.
+        let trans_a = DynamicImage::ImageRgba8(ImageBuffer::from_fn(32, 32, |x, y| {
+            if x < 16 { Rgba([0, 0, 0, 0]) } else { Rgba([100, (y * 7) as u8, 200, 255]) }
+        }));
+        let trans_b = DynamicImage::ImageRgba8(ImageBuffer::from_fn(32, 32, |x, y| {
+            if x < 16 { Rgba([255, 10, 99, 0]) } else { Rgba([100, (y * 7) as u8, 200, 255]) }
+        }));
+        let rep = utilities::compare_images_metrics(&trans_a, &trans_b);
+        assert!(rep.similarity_pct > 99.99, "sim={}", rep.similarity_pct);
+        assert!(rep.psnr_db.is_infinite(), "psnr={}", rep.psnr_db);
+        assert!((rep.ssim - 1.0).abs() < 1e-4, "ssim={}", rep.ssim);
+
+        // 8) ResizeMode Fit / Fill / Stretch + no_upscale.
+        let rect_p = make_sample_png(dir.path(), "rect.png", 200, 100);
+        let fill_p = geometry::resize_image_ex(&rect_p, &out, Some(100), Some(100), geometry::ResizeMode::Fill, None, false, Some("png"), None).unwrap();
+        assert_eq!(image::image_dimensions(&fill_p).unwrap(), (100, 100));
+        let noup_p = geometry::resize_image_ex(&rect_p, &out, Some(500), Some(500), geometry::ResizeMode::Fit, None, true, Some("png"), None).unwrap();
+        assert_eq!(image::image_dimensions(&noup_p).unwrap(), (200, 100));
+
+        // 9) Pixel Art Bayer dithering + RLE SVG + Tone exposure/warmth/sharpen/invert.
+        let px_svg = edit::image_to_pixel_art_ex(&rect_p, &out, 10, 8, true, true).unwrap();
+        let px_txt = fs::read_to_string(&px_svg).unwrap();
+        assert!(px_txt.contains("<rect "));
+        let inv_im = edit::apply_contrast_duotone_img_ex(&trans_a, 0.0, 0.0, 0.0, 0.2, 0.3, 0.4, true, None).to_rgba8();
+        assert_eq!(inv_im.get_pixel(0, 0).0[3], 0);
+        assert_ne!(inv_im.get_pixel(20, 10).0[0], 100);
+
+        // 10) Native WinRT OCR flattens transparent PNG black text onto white and upscales <1000px.
+        if cfg!(windows) {
+            let mut trans_txt = RgbaImage::from_pixel(360, 100, Rgba([0, 0, 0, 0]));
+            edit::draw_text_rgba(&mut trans_txt, "HUSTFY", 40, 20, 60.0, [0, 0, 0, 255], false, None);
+            let ocr_p = dir.path().join("ocr_trans.png");
+            trans_txt.save(&ocr_p).unwrap();
+            let (ocr_out, lang_used) = ai_ocr::run_windows_ocr_ex(&ocr_p, Some("en-US")).unwrap();
+            assert!(!lang_used.is_empty());
+            assert!(ocr_out.to_ascii_uppercase().contains("HUSTFY"), "trans OCR got: {:?}", ocr_out);
+        }
+
+        // 11) Reduce PNG/JPG to target KB respects proportional aspect.
+        let big_p = make_sample_png(dir.path(), "big.png", 400, 200);
+        let red_png = optimize::reduce_image_to_kb(&big_p, &out, 10, "png").unwrap();
+        assert!(red_png.output_path.is_file());
+        let (rw, rh) = image::image_dimensions(&red_png.output_path).unwrap();
+        assert!((rw as f32 / rh.max(1) as f32 - 2.0).abs() < 0.2, "aspect skewed: {}x{}", rw, rh);
+
+        // 12) Check SSRF helpers directly.
+        assert!(utilities::is_blocked_ip("0.0.0.0".parse().unwrap()));
+        assert!(utilities::is_blocked_ip("192.0.0.1".parse().unwrap()));
+        assert!(utilities::is_blocked_ip("198.18.0.1".parse().unwrap()));
+        assert!(utilities::is_blocked_ip("240.0.0.1".parse().unwrap()));
+        assert!(utilities::is_blocked_ip("64:ff9b::1.2.3.4".parse().unwrap()));
+        assert!(!utilities::is_blocked_ip("1.1.1.1".parse().unwrap()));
+    }
+
+    #[test]
+    fn v150_round1_audit_regressions() {
+        use base64::Engine as _;
+        use lopdf::dictionary;
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out");
+        fs::create_dir_all(&out).unwrap();
+
+        // 1) read_gif_repeat returns None when no NETSCAPE2.0/ANIMEXTS1.0 block exists (play once), plus normalize_gif_delay_cs(10) == 10.
+        let once_gif = dir.path().join("once.gif");
+        {
+            let mut f = File::create(&once_gif).unwrap();
+            let mut enc = gif::Encoder::new(&mut f, 2, 2, &[]).unwrap();
+            let mut px = vec![255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 255];
+            let fr = gif::Frame::from_rgba_speed(2, 2, &mut px, 10);
+            enc.write_frame(&fr).unwrap();
+        }
+        assert_eq!(geometry::read_gif_repeat(&once_gif), None);
+        let loop_gif = dir.path().join("loop3.gif");
+        {
+            let mut f = File::create(&loop_gif).unwrap();
+            let mut enc = gif::Encoder::new(&mut f, 2, 2, &[]).unwrap();
+            enc.set_repeat(gif::Repeat::Finite(3)).unwrap();
+            let mut px = vec![255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 255];
+            enc.write_frame(&gif::Frame::from_rgba_speed(2, 2, &mut px, 10)).unwrap();
+        }
+        assert_eq!(geometry::read_gif_repeat(&loop_gif), Some(gif::Repeat::Finite(3)));
+        let inf_gif = dir.path().join("inf.gif");
+        {
+            let mut f = File::create(&inf_gif).unwrap();
+            let mut enc = gif::Encoder::new(&mut f, 2, 2, &[]).unwrap();
+            enc.set_repeat(gif::Repeat::Infinite).unwrap();
+            let mut px = vec![255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 255];
+            enc.write_frame(&gif::Frame::from_rgba_speed(2, 2, &mut px, 10)).unwrap();
+        }
+        assert_eq!(geometry::read_gif_repeat(&inf_gif), Some(gif::Repeat::Infinite));
+        assert_eq!(geometry::normalize_gif_delay_cs(10), 10);
+        assert_eq!(geometry::normalize_gif_delay_cs(0), 10);
+        assert_eq!(geometry::normalize_gif_delay_cs(20), 2);
+
+        // 2) compute_dib_pixel_offset includes both BI_BITFIELDS 12-byte mask and palette bytes.
+        assert_eq!(compute_dib_pixel_offset(40, 32, 3, 2), 14 + 40 + 12 + 8);
+        assert_eq!(compute_dib_pixel_offset(40, 32, 3, 0), 14 + 40 + 12);
+
+        // 3) apply_straighten_img_bg budget cap check + apply_watermark_img_ex oversized text patch rejection.
+        let wide_img = DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(400, 100, image::Rgba([20, 40, 80, 255])));
+        let straight = geometry::apply_straighten_img_bg(&wide_img, 10.0, false, Some([255, 255, 255]));
+        assert!(straight.width() > 400 && straight.height() > 100);
+        let huge_txt = "W".repeat(500);
+        let wm_target = DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(2000, 2000, image::Rgba([10, 20, 30, 255])));
+        let wm_res = edit::apply_watermark_img_ex(
+            &wm_target,
+            &edit::WatermarkMode::Text(huge_txt),
+            0.5,
+            30.0,
+            edit::WatermarkPos::Center,
+            [255, 255, 255],
+            0.0,
+            None,
+        );
+        assert!(wm_res.is_err(), "expected oversized watermark patch rejection");
+
+        // 4) open_gif_decoder_bounded rejects crafted 20000x20000 GIF header without OOMing.
+        let bomb_gif = dir.path().join("bomb.gif");
+        let mut hdr = Vec::new();
+        hdr.extend_from_slice(b"GIF89a");
+        hdr.extend_from_slice(&20_000u16.to_le_bytes());
+        hdr.extend_from_slice(&20_000u16.to_le_bytes());
+        hdr.extend_from_slice(&[0x00, 0x00, 0x00, 0x3B]);
+        fs::write(&bomb_gif, hdr).unwrap();
+        assert!(open_gif_decoder_bounded(&bomb_gif).is_err());
+
+        // 5) encode_quantized_png / reduce_image_to_kb preserves a single sparse opaque pixel at x=1.
+        let mut sparse = image::RgbaImage::from_pixel(256, 256, image::Rgba([0, 0, 0, 0]));
+        sparse.put_pixel(1, 0, image::Rgba([255, 0, 0, 255]));
+        let sparse_p = dir.path().join("sparse.png");
+        sparse.save(&sparse_p).unwrap();
+        let red_sparse = optimize::reduce_image_to_kb(&sparse_p, &out, 5, "png").unwrap();
+        let red_im = image::open(&red_sparse.output_path).unwrap().to_rgba8();
+        assert!(red_im.pixels().any(|p| p[3] >= 128), "sparse opaque pixel vanished");
+
+        // 6) minify_svg_markup (via compress_svg): CDATA </script>, nested xml:space="default", <svg:text>.
+        let svg_p = dir.path().join("tricky.svg");
+        fs::write(
+            &svg_p,
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" xmlns:svg=\"http://www.w3.org/2000/svg\">\
+             <script><![CDATA[var s = \"</script>\"; var x = 1;]]></script>\
+             <g xml:space=\"preserve\"><g xml:space=\"default\">   a   b   </g></g>\
+             <svg:text>hello   world</svg:text></svg>",
+        )
+        .unwrap();
+        let svg_res = optimize::compress_svg(&svg_p, &out).unwrap();
+        let svg_out = fs::read_to_string(&svg_res.output_path).unwrap();
+        assert!(svg_out.contains("var x = 1;"), "script truncated at CDATA </script>: {}", svg_out);
+        assert!(svg_out.contains("a b"), "nested xml:space=default not applied: {}", svg_out);
+        assert!(svg_out.contains("hello   world"), "svg:text whitespace collapsed: {}", svg_out);
+
+        // 7) unwrap_embedded_base64 (via decode_base64_to_image) skips src= inside alt="..."
+        let raw_p = fs::read(make_sample_png(dir.path(), "tiny_b64.png", 4, 4)).unwrap();
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&raw_p);
+        let tricked = format!(
+            "<img alt=\"my src='data:image/png;base64,AAAA'\" src=\"data:image/png;base64,{}\">",
+            b64
+        );
+        let dec = utilities::decode_base64_to_image(&tricked, &out).unwrap();
+        assert_eq!(fs::read(&dec).unwrap(), raw_p);
+
+        // 8) safe_usvg_options blocks local file <image href="..."> while keeping data:image/png;base64,...
+        let local_png = make_sample_png(dir.path(), "secret.png", 8, 8);
+        let svg_local = format!(
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"8\" height=\"8\"><image href=\"file:///{}\" width=\"8\" height=\"8\"/></svg>",
+            local_png.to_string_lossy().replace('\\', "/")
+        );
+        let opts = utilities::safe_usvg_options(false);
+        let mut pm_local = tiny_skia::Pixmap::new(8, 8).unwrap();
+        let tree_local = usvg::Tree::from_data(svg_local.as_bytes(), &opts).unwrap();
+        resvg::render(&tree_local, tiny_skia::Transform::default(), &mut pm_local.as_mut());
+        assert!(pm_local.data().iter().all(|&b| b == 0), "local file image href was loaded!");
+        let svg_data = format!(
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"4\" height=\"4\"><image href=\"data:image/png;base64,{}\" width=\"4\" height=\"4\"/></svg>",
+            b64
+        );
+        let mut pm_data = tiny_skia::Pixmap::new(4, 4).unwrap();
+        let tree_data = usvg::Tree::from_data(svg_data.as_bytes(), &opts).unwrap();
+        resvg::render(&tree_data, tiny_skia::Transform::default(), &mut pm_data.as_mut());
+        assert!(pm_data.data().iter().any(|&b| b > 0), "embedded data URI image was blocked!");
+
+        // 9) is_blocked_ip rejects expanded IPv6 private/transition prefixes.
+        for bad in [
+            "64:ff9b:1::1",
+            "2002:7f00:0001::",
+            "2001::1",
+            "::127.0.0.1",
+            "fec0::1",
+        ] {
+            assert!(
+                utilities::is_blocked_ip(bad.parse().unwrap()),
+                "IPv6 {} should be blocked",
+                bad
+            );
+        }
+
+        // 10) Bounded PDF filters: Flate bomb cap, PNG Avg predictor fix, LZW + /Indexed LUT, indirect /Resources.
+        {
+            use flate2::write::ZlibEncoder;
+            use flate2::Compression;
+            use std::io::Write as _;
+            let mut z = ZlibEncoder::new(Vec::new(), Compression::best());
+            z.write_all(&vec![0u8; 4096]).unwrap();
+            let bomb = z.finish().unwrap();
+            assert!(pdf_gif::decode_flate_bounded(&bomb, 1024).is_err());
+
+            // PNG Avg filter row: row 0 = [100, 100], row 1 filter=3 raw=[10, 0] -> left=0,above=100 => 50+10=60; left=60,above=100 => (60+100)/2 + 0 = 80.
+            // (lopdf 0.42.0 computes 60 + 100/2 = 110 instead of 80!)
+            let png_pred = vec![0u8, 100, 100, 3u8, 10, 0];
+            let unfilt = pdf_gif::unfilter_png_predictor_bounded(&png_pred, 2, 1, 8, 64).unwrap();
+            assert_eq!(unfilt, vec![100, 100, 60, 80]);
+
+            // LZW decode: Clear(256), 'A'(65), 'B'(66), 'A'(65), EOD(257) in 9-bit MSB-first.
+            let codes = [256u32, 65, 66, 65, 257];
+            let mut lzw_bytes = Vec::new();
+            let mut acc = 0u32;
+            let mut bits = 0u32;
+            for c in codes {
+                acc = (acc << 9) | c;
+                bits += 9;
+                while bits >= 8 {
+                    bits -= 8;
+                    lzw_bytes.push((acc >> bits) as u8);
+                }
+            }
+            if bits > 0 {
+                lzw_bytes.push((acc << (8 - bits)) as u8);
+            }
+            assert_eq!(pdf_gif::decode_lzw_bounded(&lzw_bytes, 1, 64).unwrap(), b"ABA");
+
+            // PDF with indirect /Resources referencing a 2x2 /Indexed /LZWDecode image.
+            let mut doc = lopdf::Document::with_version("1.5");
+            let pages_id = doc.new_object_id();
+            let img_dict = lopdf::dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => 2,
+                "Height" => 2,
+                "BitsPerComponent" => 8,
+                "ColorSpace" => vec![
+                    lopdf::Object::Name(b"Indexed".to_vec()),
+                    lopdf::Object::Name(b"DeviceRGB".to_vec()),
+                    lopdf::Object::Integer(1),
+                    lopdf::Object::String(vec![255, 0, 0, 0, 0, 255], lopdf::StringFormat::Hexadecimal),
+                ],
+                "Filter" => "LZWDecode",
+            };
+            let img_codes = [256u32, 0, 1, 1, 0, 257];
+            let mut img_lzw = Vec::new();
+            let mut iacc = 0u32;
+            let mut ibits = 0u32;
+            for c in img_codes {
+                iacc = (iacc << 9) | c;
+                ibits += 9;
+                while ibits >= 8 {
+                    ibits -= 8;
+                    img_lzw.push((iacc >> ibits) as u8);
+                }
+            }
+            if ibits > 0 {
+                img_lzw.push((iacc << (8 - ibits)) as u8);
+            }
+            let img_id = doc.add_object(lopdf::Stream::new(img_dict, img_lzw));
+            let res_id = doc.add_object(lopdf::dictionary! {
+                "XObject" => lopdf::dictionary! { "Im0" => img_id }
+            });
+            let content_id = doc.add_object(lopdf::Stream::new(lopdf::dictionary! {}, b"q 2 0 0 2 0 0 cm /Im0 Do Q".to_vec()));
+            let page_id = doc.add_object(lopdf::dictionary! {
+                "Type" => "Page",
+                "Parent" => pages_id,
+                "MediaBox" => vec![0.into(), 0.into(), 10.into(), 10.into()],
+                "Resources" => res_id,
+                "Contents" => content_id,
+            });
+            doc.objects.insert(pages_id, lopdf::Object::Dictionary(lopdf::dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![page_id.into()],
+                "Count" => 1,
+            }));
+            let catalog_id = doc.add_object(lopdf::dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+            doc.trailer.set("Root", catalog_id);
+            let pdf_path = dir.path().join("indexed_lzw.pdf");
+            doc.save(&pdf_path).unwrap();
+            let zip_out = pdf_gif::extract_images_from_pdf(&pdf_path, &out).unwrap();
+            let mut za = ZipArchive::new(File::open(&zip_out).unwrap()).unwrap();
+            let mut extracted = Vec::new();
+            za.by_name("image_001.png").unwrap().read_to_end(&mut extracted).unwrap();
+            let ex_im = image::load_from_memory(&extracted).unwrap().to_rgb8();
+            assert_eq!(ex_im.get_pixel(0, 0).0, [255, 0, 0]);
+            assert_eq!(ex_im.get_pixel(1, 0).0, [0, 0, 255]);
+        }
+
+        // 11) luma_span detects interior contrast on a 1024x1024 image with uniform x=0 column.
+        let img_1024 = DynamicImage::ImageRgba8(image::RgbaImage::from_fn(1024, 1024, |x, _y| {
+            if x == 0 {
+                image::Rgba([0, 0, 0, 255])
+            } else {
+                image::Rgba([220, 220, 220, 255])
+            }
+        }));
+        assert!(ai_ocr::luma_span(&img_1024) > 16);
+
+        // 12) compute_restore_blurry_prep_dims preserves aspect ratio on wide banners.
+        assert_eq!(ai_ocr::compute_restore_blurry_prep_dims(1000, 100), (600, 60));
+
+        // 13) join_ocr_words preserves Korean word spacing and mixed Latin words inside Japanese.
+        assert_eq!(
+            ai_ocr::join_ocr_words(&["안녕".into(), "하세요".into()], "ko-KR"),
+            "안녕 하세요"
+        );
+        assert_eq!(
+            ai_ocr::join_ocr_words(
+                &["日本".into(), "語".into(), "Hello".into(), "World".into()],
+                "ja-JP"
+            ),
+            "日本語Hello World"
+        );
+
+        // 14) clamp_pdf_render_dims respects 64 MP cap as well as 8192 edge cap.
+        let (pw, ph) = pdf_gif::clamp_pdf_render_dims(8192.0, 8192.0, 1.0);
+        assert!((pw as u64) * (ph as u64) <= MAX_CANVAS_PIXELS);
+    }
+
+    #[test]
+    fn v150_round2_audit_regressions() {
+        use flate2::write::ZlibEncoder;
+        use flate2::Compression;
+        use std::io::{Read as _, Write as _};
+
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1) dilate_transparent_rgb expands RGB outward across all 4 passes (distance 4).
+        let mut dil = image::RgbaImage::from_pixel(10, 1, image::Rgba([0, 0, 0, 0]));
+        dil.put_pixel(0, 0, image::Rgba([200, 100, 50, 255]));
+        ai_ocr::dilate_transparent_rgb(&mut dil);
+        assert_eq!(dil.get_pixel(4, 0).0, [200, 100, 50, 0]);
+        assert_eq!(dil.get_pixel(5, 0).0, [0, 0, 0, 0]);
+
+        // 2) decontaminate_foreground propagates foreground color across rings 1-3 without touching opaque pixels.
+        let mut dec = image::RgbaImage::from_pixel(6, 1, image::Rgba([0, 0, 0, 128]));
+        dec.put_pixel(0, 0, image::Rgba([255, 0, 0, 255]));
+        ai_ocr::decontaminate_foreground(&mut dec);
+        assert_eq!(dec.get_pixel(0, 0).0, [255, 0, 0, 255]);
+        assert!(dec.get_pixel(1, 0).0[0] > 100);
+        assert!(dec.get_pixel(3, 0).0[0] > 100, "ring 3 not decontaminated: {:?}", dec.get_pixel(3, 0).0);
+        assert_eq!(dec.get_pixel(4, 0).0[0], 0);
+
+        // 3) join_ocr_words preserves spaces around ASCII punctuation in ja/zh while leaving full-width CJK unspaced.
+        assert_eq!(
+            ai_ocr::join_ocr_words(&["Hello,".into(), "World".into()], "ja-JP"),
+            "Hello, World"
+        );
+        assert_eq!(
+            ai_ocr::join_ocr_words(&["v1.5".into(), "(beta)".into()], "zh-CN"),
+            "v1.5 (beta)"
+        );
+        assert_eq!(
+            ai_ocr::join_ocr_words(&["日本語。".into(), "次".into()], "ja-JP"),
+            "日本語。次"
+        );
+
+        // 4) read_gif_repeat parses looping GIF after >64 KB comment extension and ignores fake NETSCAPE2.0 inside comment.
+        let fake_gif = dir.path().join("fake_comment.gif");
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"GIF89a");
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&[0x00, 0x00, 0x00]); // no GCT
+        // Comment extension containing fake NETSCAPE2.0 bytes inside comment sub-block.
+        bytes.extend_from_slice(&[0x21, 0xFE]);
+        let fake_payload = b"\x21\xFF\x0BNETSCAPE2.0\x03\x01\x00\x00";
+        bytes.push(fake_payload.len() as u8);
+        bytes.extend_from_slice(fake_payload);
+        bytes.push(0x00);
+        bytes.push(0x3B);
+        fs::write(&fake_gif, &bytes).unwrap();
+        assert_eq!(geometry::read_gif_repeat(&fake_gif), None);
+
+        let deep_gif = dir.path().join("deep_loop.gif");
+        let mut dbytes = Vec::new();
+        dbytes.extend_from_slice(b"GIF89a");
+        dbytes.extend_from_slice(&1u16.to_le_bytes());
+        dbytes.extend_from_slice(&1u16.to_le_bytes());
+        dbytes.extend_from_slice(&[0x00, 0x00, 0x00]);
+        dbytes.extend_from_slice(&[0x21, 0xFE]);
+        for _ in 0..300 {
+            dbytes.push(250);
+            dbytes.extend_from_slice(&[b'A'; 250]);
+        }
+        dbytes.push(0x00);
+        // Real NETSCAPE2.0 loop=5 after >75 KB of comments.
+        dbytes.extend_from_slice(b"\x21\xFF\x0BNETSCAPE2.0\x03\x01\x05\x00\x00\x3B");
+        fs::write(&deep_gif, &dbytes).unwrap();
+        assert_eq!(geometry::read_gif_repeat(&deep_gif), Some(gif::Repeat::Finite(5)));
+
+        // 5) NaN angles in straighten & watermark return valid non-zero images.
+        let sample = DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(32, 32, image::Rgba([10, 20, 30, 255])));
+        let st_nan = geometry::apply_straighten_img_bg(&sample, f32::NAN, false, None);
+        assert_eq!((st_nan.width(), st_nan.height()), (32, 32));
+        let wm_nan = edit::apply_watermark_img_ex(
+            &sample,
+            &edit::WatermarkMode::Text("Hi".into()),
+            0.5,
+            20.0,
+            edit::WatermarkPos::Center,
+            [255, 255, 255],
+            f32::NAN,
+            None,
+        )
+        .unwrap();
+        assert_eq!((wm_nan.width(), wm_nan.height()), (32, 32));
+
+        // 6) decode_pdf_stream_bounded allows intermediate zlib expansion above final_max and rejects malformed /Filter array.
+        let raw_8x8: Vec<u8> = (0u8..64).collect();
+        let mut z = ZlibEncoder::new(Vec::new(), Compression::none());
+        z.write_all(&raw_8x8).unwrap();
+        let zlib_bytes = z.finish().unwrap();
+        assert!(zlib_bytes.len() > 72); // larger than 64 + 8 final_max!
+        let mut a85 = Vec::new();
+        for chunk in zlib_bytes.chunks(4) {
+            let mut buf = [0u8; 4];
+            buf[..chunk.len()].copy_from_slice(chunk);
+            let mut val = u32::from_be_bytes(buf);
+            let mut digits = [0u8; 5];
+            for d in digits.iter_mut().rev() {
+                *d = (val % 85) as u8 + b'!';
+                val /= 85;
+            }
+            let take = if chunk.len() == 4 { 5 } else { chunk.len() + 1 };
+            a85.extend_from_slice(&digits[..take]);
+        }
+        a85.extend_from_slice(b"~>");
+        let doc = lopdf::Document::with_version("1.5");
+        let mut st_dict = lopdf::Dictionary::new();
+        st_dict.set(
+            "Filter",
+            lopdf::Object::Array(vec![
+                lopdf::Object::Name(b"ASCII85Decode".to_vec()),
+                lopdf::Object::Name(b"FlateDecode".to_vec()),
+            ]),
+        );
+        let st = lopdf::Stream::new(st_dict, a85);
+        let decoded = pdf_gif::decode_pdf_stream_bounded(&doc, &st, 0, 8, 1, 8192, 72).unwrap();
+        assert_eq!(decoded, raw_8x8);
+
+        let mut bad_dict = lopdf::Dictionary::new();
+        bad_dict.set(
+            "Filter",
+            lopdf::Object::Array(vec![
+                lopdf::Object::Reference((999, 0)),
+                lopdf::Object::Name(b"DCTDecode".to_vec()),
+            ]),
+        );
+        let bad_st = lopdf::Stream::new(bad_dict, b"\xFF\xD8\xFF\xE0".to_vec());
+        assert!(pdf_gif::decode_pdf_stream_bounded(&doc, &bad_st, 1, 1, 3, 1024, 1024).is_err());
+
+        // 7) SsrSafeSocksProxy blocks loopback, IPv6 loopback, localhost, and metadata IP.
+        let proxy = utilities::SsrSafeSocksProxy::start().unwrap();
+        let paddr = std::net::SocketAddr::from(([127, 0, 0, 1], proxy.port()));
+        let check_blocked = |req: &[u8]| {
+            let mut s = std::net::TcpStream::connect_timeout(&paddr, std::time::Duration::from_secs(2)).unwrap();
+            s.set_read_timeout(Some(std::time::Duration::from_secs(2))).unwrap();
+            s.write_all(&[0x05, 0x01, 0x00]).unwrap();
+            let mut greet = [0u8; 2];
+            s.read_exact(&mut greet).unwrap();
+            assert_eq!(greet, [0x05, 0x00]);
+            s.write_all(req).unwrap();
+            let mut rep = [0u8; 10];
+            s.read_exact(&mut rep).unwrap();
+            assert_eq!(rep[1], 0x02, "expected REP=0x02 ruleset block, got {:?}", rep);
+        };
+        check_blocked(&[0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1, 0, 80]);
+        check_blocked(&[0x05, 0x01, 0x00, 0x01, 169, 254, 169, 254, 0, 80]);
+        check_blocked(&[0x05, 0x01, 0x00, 0x04, 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1, 0, 80]);
+        let mut lh = vec![0x05, 0x01, 0x00, 0x03, 9];
+        lh.extend_from_slice(b"localhost");
+        lh.extend_from_slice(&[0, 80]);
+        check_blocked(&lh);
+    }
+
+    #[test]
+    fn v150_round3_audit_regressions() {
+        // 1) Screenshot beautifier with pad=1 and shadow=true must not panic on clamp.
+        let sample = DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            16,
+            16,
+            image::Rgba([20, 40, 60, 255]),
+        ));
+        let out = edit::apply_beautify_img_scaled(
+            &sample,
+            1,
+            4,
+            true,
+            false,
+            edit::BeautifyBg::Midnight,
+            1.0,
+        );
+        assert_eq!((out.width(), out.height()), (18, 18));
+
+        // 2) RFC 2765 IPv4-translated IPv6 address (::ffff:0:127.0.0.1) is blocked.
+        let rfc2765 = std::net::IpAddr::V6(std::net::Ipv6Addr::new(
+            0, 0, 0, 0, 0xffff, 0, 0x7f00, 1,
+        ));
+        assert!(utilities::is_blocked_ip(rfc2765));
+
+        // 3) TCP half-close relay forwards full response after client shuts down write side.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut req = Vec::new();
+            s.read_to_end(&mut req).unwrap();
+            assert_eq!(req, b"PING");
+            s.write_all(b"PONG_FULL_RESPONSE").unwrap();
+        });
+        let (tx_c, rx_c) = std::sync::mpsc::channel();
+        let local_l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let local_addr = local_l.local_addr().unwrap();
+        let relay_t = std::thread::spawn(move || {
+            let (c, _) = local_l.accept().unwrap();
+            let r = std::net::TcpStream::connect(addr).unwrap();
+            c.set_read_timeout(Some(std::time::Duration::from_millis(200))).unwrap();
+            r.set_read_timeout(Some(std::time::Duration::from_millis(200))).unwrap();
+            let stop = Arc::new(AtomicBool::new(false));
+            let done = Arc::new(AtomicBool::new(false));
+            let c2 = c.try_clone().unwrap();
+            let r2 = r.try_clone().unwrap();
+            let stop2 = Arc::clone(&stop);
+            let done2 = Arc::clone(&done);
+            let bg = std::thread::spawn(move || utilities::relay_half(r2, c2, &stop2, &done2));
+            utilities::relay_half(c, r, &stop, &done);
+            bg.join().unwrap();
+            let _ = tx_c.send(());
+        });
+        let mut client = std::net::TcpStream::connect(local_addr).unwrap();
+        client.set_read_timeout(Some(std::time::Duration::from_secs(2))).unwrap();
+        client.write_all(b"PING").unwrap();
+        client.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut resp = Vec::new();
+        client.read_to_end(&mut resp).unwrap();
+        assert_eq!(resp, b"PONG_FULL_RESPONSE");
+        rx_c.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+        relay_t.join().unwrap();
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn v150_round4_audit_regressions() {
+        // 1) Screenshot beautifier shadow has no blank gap immediately beneath the card.
+        let sample = DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            60,
+            40,
+            image::Rgba([255, 255, 255, 255]),
+        ));
+        let no_shadow = edit::apply_beautify_img_scaled(
+            &sample,
+            40,
+            8,
+            false,
+            false,
+            edit::BeautifyBg::Midnight,
+            1.0,
+        )
+        .to_rgba8();
+        let with_shadow = edit::apply_beautify_img_scaled(
+            &sample,
+            40,
+            8,
+            true,
+            false,
+            edit::BeautifyBg::Midnight,
+            1.0,
+        )
+        .to_rgba8();
+        let px_no = no_shadow.get_pixel(70, 80); // directly below card bottom (pad=40, h=40)
+        let px_yes = with_shadow.get_pixel(70, 80);
+        let lum = |p: &image::Rgba<u8>| p[0] as u32 + p[1] as u32 + p[2] as u32;
+        assert!(lum(px_yes) < lum(px_no), "expected shadow directly under card: {:?} vs {:?}", px_yes, px_no);
+
+        // 2) decode_pdf_stream_bounded ignores non-integer indirect refs in /DecodeParms while resolving Predictor.
+        let mut doc = lopdf::Document::with_version("1.5");
+        let big_str_id = doc.add_object(lopdf::Object::String(
+            vec![b'X'; 1024],
+            lopdf::StringFormat::Literal,
+        ));
+        let pred_id = doc.add_object(lopdf::Object::Integer(1));
+        let mut dp = lopdf::Dictionary::new();
+        dp.set("Predictor", lopdf::Object::Reference(pred_id));
+        dp.set("Junk", lopdf::Object::Reference(big_str_id));
+        let mut dict = lopdf::Dictionary::new();
+        dict.set("Filter", lopdf::Object::Name(b"ASCIIHexDecode".to_vec()));
+        dict.set("DecodeParms", lopdf::Object::Dictionary(dp));
+        let st = lopdf::Stream::new(dict, b"4142>".to_vec());
+        let decoded = pdf_gif::decode_pdf_stream_bounded(&doc, &st, 0, 2, 1, 16, 16).unwrap();
+        assert_eq!(decoded, b"AB");
     }
 }

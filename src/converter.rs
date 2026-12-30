@@ -4,7 +4,6 @@ use calamine::{open_workbook_auto, Reader};
 use flate2::read::MultiGzDecoder;
 use flate2::write::GzEncoder;
 use flate2::Compression;
-use image::codecs::gif::GifDecoder;
 use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::PngEncoder;
 use image::codecs::webp::WebPEncoder;
@@ -2133,9 +2132,8 @@ fn convert_image_native_cancel(
         "webp" => {
             let mut anim_fallback_note: Option<&'static str> = None;
             if ext == "gif" {
-                let is_anim = File::open(src)
+                let is_anim = crate::image_tools::open_gif_decoder_bounded(src)
                     .ok()
-                    .and_then(|f| GifDecoder::new(BufReader::new(f)).ok())
                     .map(|dec| dec.into_frames().take(2).count() > 1)
                     .unwrap_or(false);
                 if is_anim {
@@ -4821,6 +4819,12 @@ impl MediaProbe {
                 .all(|&i| self.subtitle_codecs.get(i).is_some_and(|c| c == "mov_text"))
     }
 
+    fn has_mkv_incompatible_subs(&self) -> bool {
+        self.subtitle_codecs
+            .iter()
+            .any(|c| matches!(c.as_str(), "mov_text" | "tx3g"))
+    }
+
     fn safe_color_tag(kind: &str, val: Option<&str>) -> Option<&'static str> {
         let v = val?;
         match kind {
@@ -5088,6 +5092,20 @@ fn parse_ffmpeg_stderr_probe(stderr: &str) -> MediaProbe {
             }
             if after.contains("24-bit") || after.contains("32-bit") {
                 probe.audio_bits.push(24);
+            }
+        } else if let Some(idx) = lower.find("subtitle:") {
+            let after = lower[idx + 9..].trim();
+            if let Some(codec) = after.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').next() {
+                if !codec.is_empty() {
+                    let sub_idx = probe.subtitle_codecs.len();
+                    if matches!(
+                        codec,
+                        "subrip" | "srt" | "ass" | "ssa" | "webvtt" | "mov_text" | "text" | "tx3g"
+                    ) {
+                        probe.text_sub_indices.push(sub_idx);
+                    }
+                    probe.subtitle_codecs.push(codec.to_string());
+                }
             }
         }
     }
@@ -5406,10 +5424,18 @@ pub fn convert_ffmpeg(
             if !skip_remux {
                 let try_mp4_subs_remux = matches!(target_ext, "mp4" | "mov" | "m4v")
                     && !probe.text_sub_indices.is_empty();
+                let try_mkv_subs_transcode = target_ext == "mkv" && probe.has_mkv_incompatible_subs();
                 let mut remux = std::process::Command::new(bin);
                 remux.arg("-y").arg("-i").arg(src);
                 if target_ext == "mkv" {
-                    remux.args(["-map", "0:V?", "-map", "0:a?", "-map", "0:s?", "-map_metadata", "0", "-c", "copy"]);
+                    if try_mkv_subs_transcode {
+                        remux.args([
+                            "-map", "0:V?", "-map", "0:a?", "-map", "0:s?", "-map_metadata", "0",
+                            "-c:v", "copy", "-c:a", "copy", "-c:s", "srt",
+                        ]);
+                    } else {
+                        remux.args(["-map", "0:V?", "-map", "0:a?", "-map", "0:s?", "-map_metadata", "0", "-c", "copy"]);
+                    }
                 } else if try_mp4_subs_remux {
                     remux.args(["-map", "0:V?", "-map", "0:a?", "-map_metadata", "0", "-c:v", "copy", "-c:a", "copy"]);
                     push_mp4_text_subs(&mut remux, &probe);
@@ -5424,11 +5450,20 @@ pub fn convert_ffmpeg(
                 }
                 remux.arg(dst);
                 match run_ffmpeg_with_progress(remux, dst, duration_secs, cancel, on_progress) {
-                    Ok(()) => return Ok("Lossless remux (-c copy)".into()),
+                    Ok(()) => {
+                        return Ok(if try_mkv_subs_transcode {
+                            "Lossless video/audio remux (SRT subs)".into()
+                        } else {
+                            "Lossless remux (-c copy)".into()
+                        });
+                    }
                     Err(e) if e == "Cancelled" => return Err(e),
                     Err(_) => {
                         let _ = fs::remove_file(dst);
-                        if try_mp4_subs_remux {
+                        if try_mp4_subs_remux
+                            || (target_ext == "mkv"
+                                && (!probe.subtitle_codecs.is_empty() || !probed_ok))
+                        {
                             let mut remux_no_sub = std::process::Command::new(bin);
                             remux_no_sub.arg("-y").arg("-i").arg(src).args([
                                 "-map",
@@ -5440,10 +5475,13 @@ pub fn convert_ffmpeg(
                                 "-c",
                                 "copy",
                             ]);
-                            if probe.has_hevc() {
-                                remux_no_sub.args(["-tag:v", "hvc1"]);
+                            if matches!(target_ext, "mp4" | "mov" | "m4v") {
+                                if probe.has_hevc() {
+                                    remux_no_sub.args(["-tag:v", "hvc1"]);
+                                }
+                                remux_no_sub.args(["-movflags", "+faststart"]);
                             }
-                            remux_no_sub.args(["-movflags", "+faststart"]).arg(dst);
+                            remux_no_sub.arg(dst);
                             match run_ffmpeg_with_progress(
                                 remux_no_sub,
                                 dst,
@@ -5548,52 +5586,83 @@ pub fn convert_ffmpeg(
             }
             let note = match target_ext {
                 "mkv" => {
-                    let mut copy_audio = std::process::Command::new(bin);
-                    copy_audio.arg("-y").arg("-i").arg(src);
-                    copy_audio.args([
-                        "-map",
-                        "0:V?",
-                        "-map",
-                        "0:a?",
-                        "-map",
-                        "0:s?",
-                        "-map_metadata",
-                        "0",
-                        "-vf",
-                        scale_vf.as_str(),
-                    ]);
-                    if is_hdr_10 {
-                        copy_audio.args([
-                            "-c:v",
-                            "libx265",
-                            "-crf",
-                            "18",
-                            "-preset",
-                            "medium",
-                            "-pix_fmt",
-                            "yuv420p10le",
-                        ]);
-                    } else {
-                        copy_audio.args([
-                            "-c:v",
-                            "libx264",
-                            "-crf",
-                            "18",
-                            "-preset",
-                            "medium",
-                            "-pix_fmt",
-                            "yuv420p",
-                        ]);
+                    #[derive(Clone, Copy)]
+                    enum MkvSubMode {
+                        Copy,
+                        AutoTranscode,
+                        Drop,
                     }
-                    push_color_metadata(&mut copy_audio, &probe);
-                    copy_audio.args(["-c:a", "copy"]).arg(dst);
+                    let build_mkv = |copy_audio: bool, sub_mode: MkvSubMode| {
+                        let mut c = std::process::Command::new(bin);
+                        c.arg("-y").arg("-i").arg(src);
+                        if matches!(sub_mode, MkvSubMode::Drop) {
+                            c.args(["-map", "0:V?", "-map", "0:a?", "-map_metadata", "0"]);
+                        } else {
+                            c.args(["-map", "0:V?", "-map", "0:a?", "-map", "0:s?", "-map_metadata", "0"]);
+                        }
+                        c.args(["-vf", scale_vf.as_str()]);
+                        if is_hdr_10 {
+                            c.args([
+                                "-c:v",
+                                "libx265",
+                                "-crf",
+                                "18",
+                                "-preset",
+                                "medium",
+                                "-pix_fmt",
+                                "yuv420p10le",
+                            ]);
+                        } else {
+                            c.args([
+                                "-c:v",
+                                "libx264",
+                                "-crf",
+                                "18",
+                                "-preset",
+                                "medium",
+                                "-pix_fmt",
+                                "yuv420p",
+                            ]);
+                        }
+                        push_color_metadata(&mut c, &probe);
+                        if copy_audio {
+                            c.args(["-c:a", "copy"]);
+                        } else {
+                            c.args(["-c:a", "aac", "-b:a", "320k"]);
+                        }
+                        match sub_mode {
+                            MkvSubMode::Copy => {
+                                c.args(["-c:s", "copy"]);
+                            }
+                            MkvSubMode::AutoTranscode => {
+                                if probe.has_mkv_incompatible_subs() {
+                                    c.args(["-c:s", "srt"]);
+                                }
+                            }
+                            MkvSubMode::Drop => {}
+                        }
+                        c.arg(dst);
+                        c
+                    };
+                    let prefer_copy_subs = probed_ok && !probe.has_mkv_incompatible_subs();
+                    let sub_mode = if prefer_copy_subs {
+                        MkvSubMode::Copy
+                    } else {
+                        MkvSubMode::AutoTranscode
+                    };
+                    let has_any_subs = !probe.subtitle_codecs.is_empty() || !probed_ok;
                     let mkv_note = if is_hdr_10 {
                         "HQ 10-bit HEVC (CRF 18)"
                     } else {
                         "HQ re-encode (CRF 18)"
                     };
+                    let mkv_nosub_note = if is_hdr_10 {
+                        "HQ 10-bit HEVC (CRF 18, no subs)"
+                    } else {
+                        "HQ re-encode (CRF 18, no subs)"
+                    };
                     match run_ffmpeg_with_progress(
-                        copy_audio,
+                        build_mkv(true, sub_mode),
                         dst,
                         duration_secs,
                         cancel,
@@ -5605,33 +5674,27 @@ pub fn convert_ffmpeg(
                             let _ = fs::remove_file(dst);
                         }
                     }
-                    cmd.args(["-vf", scale_vf.as_str()]);
-                    if is_hdr_10 {
-                        cmd.args([
-                            "-c:v",
-                            "libx265",
-                            "-crf",
-                            "18",
-                            "-preset",
-                            "medium",
-                            "-pix_fmt",
-                            "yuv420p10le",
-                        ]);
-                    } else {
-                        cmd.args([
-                            "-c:v",
-                            "libx264",
-                            "-crf",
-                            "18",
-                            "-preset",
-                            "medium",
-                            "-pix_fmt",
-                            "yuv420p",
-                        ]);
+                    match run_ffmpeg_with_progress(
+                        build_mkv(false, sub_mode),
+                        dst,
+                        duration_secs,
+                        cancel,
+                        on_progress,
+                    ) {
+                        Ok(()) => return Ok(mkv_note.into()),
+                        Err(e) if e == "Cancelled" || !has_any_subs => return Err(e),
+                        Err(_) => {
+                            let _ = fs::remove_file(dst);
+                            run_ffmpeg_with_progress(
+                                build_mkv(false, MkvSubMode::Drop),
+                                dst,
+                                duration_secs,
+                                cancel,
+                                on_progress,
+                            )?;
+                            return Ok(mkv_nosub_note.into());
+                        }
                     }
-                    push_color_metadata(&mut cmd, &probe);
-                    cmd.args(["-c:a", "aac", "-b:a", "320k"]);
-                    mkv_note
                 }
                 "avi" => {
                     // AVI only plays reliably with MP3/AC3/PCM audio, never AAC/Opus.
@@ -7169,5 +7232,32 @@ mod tests {
             let (out_probe, ok) = probe_media(&ff, &dst, &cancel).unwrap();
             assert!(ok && out_probe.has_attached_pic && out_probe.video_codecs.is_empty());
         }
+
+        // 7) MKV subtitle compatibility helper detects mov_text/tx3g only.
+        let p_mov = MediaProbe {
+            subtitle_codecs: vec!["mov_text".into()],
+            ..Default::default()
+        };
+        assert!(p_mov.has_mkv_incompatible_subs());
+        let p_tx3g = MediaProbe {
+            subtitle_codecs: vec!["tx3g".into()],
+            ..Default::default()
+        };
+        assert!(p_tx3g.has_mkv_incompatible_subs());
+        let p_ok = MediaProbe {
+            subtitle_codecs: vec!["subrip".into(), "ass".into(), "hdmv_pgs_subtitle".into()],
+            ..Default::default()
+        };
+        assert!(!p_ok.has_mkv_incompatible_subs());
+
+        // 8) parse_ffmpeg_stderr_probe extracts subtitle codecs when ffprobe is unavailable.
+        let stderr_sample = "  Duration: 00:00:10.00, start: 0.000000, bitrate: 1000 kb/s\n\
+            Stream #0:0(und): Video: h264 (High), yuv420p, 1280x720\n\
+            Stream #0:1(eng): Audio: aac (LC), 48000 Hz, stereo, fltp\n\
+            Stream #0:2(eng): Subtitle: mov_text (tx3g / 0x67337874)\n";
+        let sp = parse_ffmpeg_stderr_probe(stderr_sample);
+        assert_eq!(sp.subtitle_codecs, vec!["mov_text".to_string()]);
+        assert_eq!(sp.text_sub_indices, vec![0]);
+        assert!(sp.has_mkv_incompatible_subs());
     }
 }

@@ -1,7 +1,9 @@
 use super::optimize::read_exif_datetime;
-use super::{image_output_path, load_image_oriented, save_image_format, save_image_hq, source_stem};
+use super::{
+    blur_premultiplied_rgba, image_output_path, load_image_oriented, resize_premultiplied,
+    save_image_format, save_image_hq, source_stem,
+};
 use ab_glyph::{Font, FontVec, PxScale, ScaleFont};
-use color_quant::NeuQuant;
 use image::imageops::{self, FilterType};
 use image::{DynamicImage, Rgba, RgbaImage};
 use std::fs;
@@ -137,7 +139,15 @@ pub fn load_system_font() -> Option<&'static FontVec> {
             let mut candidates = Vec::new();
             if let Some(windir) = std::env::var_os("WINDIR") {
                 let fonts = PathBuf::from(windir).join("Fonts");
-                for name in ["segoeuib.ttf", "segoeui.ttf", "arialbd.ttf", "arial.ttf", "consolab.ttf"] {
+                for name in [
+                    "segoeuib.ttf",
+                    "segoeui.ttf",
+                    "arialbd.ttf",
+                    "arial.ttf",
+                    "consolab.ttf",
+                    "msyh.ttc",
+                    "meiryo.ttc",
+                ] {
                     candidates.push(fonts.join(name));
                 }
             }
@@ -148,6 +158,7 @@ pub fn load_system_font() -> Option<&'static FontVec> {
                 r"C:\Windows\Fonts\arial.ttf",
                 r"C:\Windows\Fonts\consolab.ttf",
                 "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+                "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
             ] {
                 candidates.push(PathBuf::from(p));
             }
@@ -324,14 +335,20 @@ pub fn normalize_vietnamese_nfc(s: &str) -> String {
     out
 }
 
+fn normalize_text_lines(s: &str) -> String {
+    normalize_vietnamese_nfc(&s.replace("\r\n", "\n").replace('\r', "\n"))
+}
+
 pub fn measure_text(text: &str, px_size: f32) -> (u32, u32) {
-    let text = normalize_vietnamese_nfc(text);
-    let top_pad = (px_size * 0.28).ceil();
+    let text = normalize_text_lines(text);
+    let top_pad = (px_size * 0.2).ceil();
     let Some(font) = load_system_font() else {
-        let w = (text.chars().count() as f32 * px_size * 0.6).ceil().max(1.0) as u32;
-        return (w, (px_size + top_pad).ceil().max(1.0) as u32);
+        let lines = text.split('\n').count().max(1) as f32;
+        let max_chars = text.split('\n').map(|l| l.chars().count()).max().unwrap_or(1) as f32;
+        let w = (max_chars * px_size * 0.6).ceil().max(1.0) as u32;
+        return (w, (top_pad * 2.0 + px_size * 1.2 * lines).ceil().max(1.0) as u32);
     };
-    let scale = PxScale::from(px_size.max(4.0));
+    let scale = PxScale::from(px_size.max(1.0));
     let scaled = font.as_scaled(scale);
     let mut max_w = 0.0f32;
     let lines: Vec<&str> = text.split('\n').collect();
@@ -348,7 +365,8 @@ pub fn measure_text(text: &str, px_size: f32) -> (u32, u32) {
         }
         max_w = max_w.max(w);
     }
-    let line_h = scaled.height().max(px_size);
+    let line_gap = scaled.line_gap().max(px_size * 0.14);
+    let line_h = scaled.height().max(px_size) + line_gap;
     (
         max_w.ceil().max(1.0) as u32,
         (top_pad + line_h * lines.len().max(1) as f32).ceil().max(1.0) as u32,
@@ -369,11 +387,16 @@ pub fn draw_text_rgba(
     if text.is_empty() {
         return;
     }
-    let text = normalize_vietnamese_nfc(text);
-    let top_pad = (px_size * 0.28).ceil();
+    let text = normalize_text_lines(text);
+    let top_pad = (px_size * 0.2).ceil();
     let (tw, th) = measure_text(&text, px_size);
     let cw = canvas.width() as i32;
     let ch_img = canvas.height() as i32;
+
+    let Some(font) = load_system_font() else {
+        // Skip solid-box fallback when no system font exists so images are never defaced.
+        return;
+    };
 
     if let Some(bg) = pill_bg {
         let pad_x = (px_size * 0.35).round() as i32;
@@ -390,25 +413,11 @@ pub fn draw_text_rgba(
         }
     }
 
-    let Some(font) = load_system_font() else {
-        // Minimal solid fallback box if no system font exists.
-        let x0 = x.max(0);
-        let y0 = y.max(0);
-        let x1 = (x + tw as i32).min(cw);
-        let y1 = (y + th as i32).min(ch_img);
-        let a = color[3] as f32 / 255.0;
-        for py in y0..y1 {
-            for px in x0..x1 {
-                blend_pixel(canvas.get_pixel_mut(px as u32, py as u32), color[0], color[1], color[2], a);
-            }
-        }
-        return;
-    };
-
-    let scale = PxScale::from(px_size.max(4.0));
+    let scale = PxScale::from(px_size.max(1.0));
     let scaled = font.as_scaled(scale);
     let ascent = scaled.ascent();
-    let line_h = scaled.height().max(px_size);
+    let line_gap = scaled.line_gap().max(px_size * 0.14);
+    let line_h = scaled.height().max(px_size) + line_gap;
     let base_a = color[3] as f32 / 255.0;
 
     let render_pass = |canvas: &mut RgbaImage, ox: i32, oy: i32, rgb: [u8; 3], a_mult: f32| {
@@ -477,6 +486,148 @@ fn anchor_origin(iw: u32, ih: u32, ow: u32, oh: u32, pos: WatermarkPos, margin: 
     (x, y)
 }
 
+fn rotate_patch_rgba(src: &RgbaImage, angle_deg: f32) -> RgbaImage {
+    let clamped = if angle_deg.is_finite() {
+        angle_deg.clamp(-180.0, 180.0)
+    } else {
+        0.0
+    };
+    if clamped.abs() < 0.25 {
+        return src.clone();
+    }
+    let (w, h) = src.dimensions();
+    let rad = clamped.to_radians();
+    let cos_a = rad.cos();
+    let sin_a = rad.sin();
+    let dst_w = (w as f32 * cos_a.abs() + h as f32 * sin_a.abs()).ceil().max(1.0) as u32;
+    let dst_h = (w as f32 * sin_a.abs() + h as f32 * cos_a.abs()).ceil().max(1.0) as u32;
+    let cx = (w.saturating_sub(1)) as f32 * 0.5;
+    let cy = (h.saturating_sub(1)) as f32 * 0.5;
+    let dcx = (dst_w.saturating_sub(1)) as f32 * 0.5;
+    let dcy = (dst_h.saturating_sub(1)) as f32 * 0.5;
+    let mut out = RgbaImage::new(dst_w, dst_h);
+    for (x, y, px) in out.enumerate_pixels_mut() {
+        let dx = x as f32 - dcx;
+        let dy = y as f32 - dcy;
+        let sx = dx * cos_a + dy * sin_a + cx;
+        let sy = -dx * sin_a + dy * cos_a + cy;
+        if sx < -0.5 || sy < -0.5 || sx > w as f32 - 0.5 || sy > h as f32 - 0.5 {
+            continue;
+        }
+        let x0 = sx.floor().clamp(0.0, w as f32 - 1.0) as u32;
+        let y0 = sy.floor().clamp(0.0, h as f32 - 1.0) as u32;
+        let x1 = (x0 + 1).min(w - 1);
+        let y1 = (y0 + 1).min(h - 1);
+        let fx = (sx - x0 as f32).clamp(0.0, 1.0);
+        let fy = (sy - y0 as f32).clamp(0.0, 1.0);
+        let mut prem = [0.0f32; 4];
+        for (ix, iy, wt) in [
+            (x0, y0, (1.0 - fx) * (1.0 - fy)),
+            (x1, y0, fx * (1.0 - fy)),
+            (x0, y1, (1.0 - fx) * fy),
+            (x1, y1, fx * fy),
+        ] {
+            let p = src.get_pixel(ix, iy).0;
+            let a = p[3] as f32 / 255.0;
+            prem[0] += p[0] as f32 * a * wt;
+            prem[1] += p[1] as f32 * a * wt;
+            prem[2] += p[2] as f32 * a * wt;
+            prem[3] += a * wt;
+        }
+        if prem[3] > 1e-4 {
+            *px = Rgba([
+                (prem[0] / prem[3]).round().clamp(0.0, 255.0) as u8,
+                (prem[1] / prem[3]).round().clamp(0.0, 255.0) as u8,
+                (prem[2] / prem[3]).round().clamp(0.0, 255.0) as u8,
+                (prem[3] * 255.0).round().clamp(0.0, 255.0) as u8,
+            ]);
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn apply_watermark_img_ex(
+    img: &DynamicImage,
+    mode: &WatermarkMode,
+    opacity: f32,
+    scale_pct: f32,
+    pos: WatermarkPos,
+    color: [u8; 3],
+    angle_deg: f32,
+    custom_norm_pos: Option<(f32, f32)>,
+) -> Result<DynamicImage, String> {
+    let mut canvas = img.to_rgba8();
+    let (iw, ih) = canvas.dimensions();
+    let op = opacity.clamp(0.05, 1.0);
+    // Fully proportional sizing so 760px preview matches 4K/banner exports 1:1.
+    let margin = ((iw.min(ih) as f32) * 0.035).round().max(1.0) as i32;
+
+    match mode {
+        WatermarkMode::Text(txt) => {
+            let clean = txt.trim();
+            if clean.is_empty() {
+                return Ok(DynamicImage::ImageRgba8(canvas));
+            }
+            if load_system_font().is_none() {
+                return Err("No system font found for text watermark.".into());
+            }
+            let px_size = (iw.min(ih) as f32 * (scale_pct.clamp(2.0, 30.0) / 100.0)).max(2.0);
+            let (tw, th) = measure_text(clean, px_size);
+            let pad = (px_size * 0.15).ceil() as u32 + 2;
+            let pw = tw.saturating_add(pad.saturating_mul(2));
+            let ph = th.saturating_add(pad.saturating_mul(2));
+            super::check_canvas_budget(pw, ph)
+                .map_err(|_| "Watermark text is too large; shorten the text or reduce scale.".to_string())?;
+            let clamped_ang = if angle_deg.is_finite() {
+                angle_deg.clamp(-180.0, 180.0)
+            } else {
+                0.0
+            };
+            if clamped_ang.abs() >= 0.25 {
+                let rad = clamped_ang.to_radians();
+                let rw = (pw as f32 * rad.cos().abs() + ph as f32 * rad.sin().abs()).ceil().max(1.0) as u32;
+                let rh = (pw as f32 * rad.sin().abs() + ph as f32 * rad.cos().abs()).ceil().max(1.0) as u32;
+                super::check_canvas_budget(rw, rh)
+                    .map_err(|_| "Rotated watermark text exceeds the safety limit; shorten text or reduce scale.".to_string())?;
+            }
+            let mut patch = RgbaImage::new(pw, ph);
+            let col = [color[0], color[1], color[2], (op * 255.0).round() as u8];
+            draw_text_rgba(&mut patch, clean, pad as i32, pad as i32, px_size, col, true, None);
+            let stamp = rotate_patch_rgba(&patch, angle_deg);
+            let (sw, sh) = stamp.dimensions();
+            if pos == WatermarkPos::Tiled {
+                let step_x = (sw as i32 + margin * 3).max(8);
+                let step_y = (sh as i32 + margin * 3).max(8);
+                let mut y = -(sh as i32 / 3);
+                while y < ih as i32 {
+                    let mut x = -(sw as i32 / 3);
+                    while x < iw as i32 {
+                        imageops::overlay(&mut canvas, &stamp, x as i64, y as i64);
+                        x += step_x;
+                    }
+                    y += step_y;
+                }
+            } else if let Some((nx, ny)) = custom_norm_pos {
+                let x = (nx.clamp(0.0, 1.0) * (iw as f32 - sw as f32)).round() as i64;
+                let y = (ny.clamp(0.0, 1.0) * (ih as f32 - sh as f32)).round() as i64;
+                imageops::overlay(&mut canvas, &stamp, x, y);
+            } else {
+                let (x, y) = anchor_origin(iw, ih, sw, sh, pos, margin);
+                imageops::overlay(&mut canvas, &stamp, x as i64, y as i64);
+            }
+        }
+        WatermarkMode::Logo(logo_path) => {
+            let logo = load_image_oriented(logo_path)?;
+            stamp_logo(&mut canvas, &logo, iw, ih, opacity, scale_pct, pos, margin, angle_deg, custom_norm_pos)?;
+        }
+        WatermarkMode::LogoImage(logo) => {
+            stamp_logo(&mut canvas, logo, iw, ih, opacity, scale_pct, pos, margin, angle_deg, custom_norm_pos)?;
+        }
+    }
+    Ok(DynamicImage::ImageRgba8(canvas))
+}
+
 pub fn apply_watermark_img(
     img: &DynamicImage,
     mode: &WatermarkMode,
@@ -485,46 +636,7 @@ pub fn apply_watermark_img(
     pos: WatermarkPos,
     color: [u8; 3],
 ) -> Result<DynamicImage, String> {
-    let mut canvas = img.to_rgba8();
-    let (iw, ih) = canvas.dimensions();
-    let op = opacity.clamp(0.05, 1.0);
-    let margin = ((iw.min(ih) as f32) * 0.035).round().max(12.0) as i32;
-
-    match mode {
-        WatermarkMode::Text(txt) => {
-            let clean = txt.trim();
-            if clean.is_empty() {
-                return Ok(DynamicImage::ImageRgba8(canvas));
-            }
-            let px_size = (iw.min(ih) as f32 * (scale_pct.clamp(2.0, 30.0) / 100.0)).max(14.0);
-            let (tw, th) = measure_text(clean, px_size);
-            let col = [color[0], color[1], color[2], (op * 255.0).round() as u8];
-            if pos == WatermarkPos::Tiled {
-                let step_x = (tw as i32 + margin * 3).max(80);
-                let step_y = (th as i32 + margin * 3).max(60);
-                let mut y = margin;
-                while y < ih as i32 {
-                    let mut x = margin;
-                    while x < iw as i32 {
-                        draw_text_rgba(&mut canvas, clean, x, y, px_size, col, true, None);
-                        x += step_x;
-                    }
-                    y += step_y;
-                }
-            } else {
-                let (x, y) = anchor_origin(iw, ih, tw, th, pos, margin);
-                draw_text_rgba(&mut canvas, clean, x, y, px_size, col, true, None);
-            }
-        }
-        WatermarkMode::Logo(logo_path) => {
-            let logo = load_image_oriented(logo_path)?;
-            stamp_logo(&mut canvas, &logo, iw, ih, opacity, scale_pct, pos, margin);
-        }
-        WatermarkMode::LogoImage(logo) => {
-            stamp_logo(&mut canvas, logo, iw, ih, opacity, scale_pct, pos, margin);
-        }
-    }
-    Ok(DynamicImage::ImageRgba8(canvas))
+    apply_watermark_img_ex(img, mode, opacity, scale_pct, pos, color, 0.0, None)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -537,33 +649,87 @@ fn stamp_logo(
     scale_pct: f32,
     pos: WatermarkPos,
     margin: i32,
-) {
+    angle_deg: f32,
+    custom_norm_pos: Option<(f32, f32)>,
+) -> Result<(), String> {
     let op = opacity.clamp(0.05, 1.0);
-    let target_w = ((iw as f32) * (scale_pct.clamp(5.0, 60.0) / 100.0))
+    let max_w = ((iw as f32) * (scale_pct.clamp(5.0, 60.0) / 100.0))
         .round()
-        .max(16.0) as u32;
-    let resized = logo.resize(target_w, iw.max(ih), FilterType::Lanczos3);
-    let mut lrgba = resized.to_rgba8();
+        .max(2.0) as u32;
+    // Clamp logo height inside image bounds so tall/square logos never overflow wide banners.
+    let max_h = ih.saturating_sub((margin * 2).max(0) as u32).max(2);
+    let ls = (max_w as f64 / logo.width().max(1) as f64).min(max_h as f64 / logo.height().max(1) as f64);
+    let dw = (logo.width() as f64 * ls).round().max(1.0) as u32;
+    let dh = (logo.height() as f64 * ls).round().max(1.0) as u32;
+    let clamped_ang = if angle_deg.is_finite() {
+        angle_deg.clamp(-180.0, 180.0)
+    } else {
+        0.0
+    };
+    if clamped_ang.abs() >= 0.25 {
+        let rad = clamped_ang.to_radians();
+        let rw = (dw as f32 * rad.cos().abs() + dh as f32 * rad.sin().abs()).ceil().max(1.0) as u32;
+        let rh = (dw as f32 * rad.sin().abs() + dh as f32 * rad.cos().abs()).ceil().max(1.0) as u32;
+        super::check_canvas_budget(rw, rh)
+            .map_err(|_| "Rotated logo watermark exceeds the safety limit; reduce logo scale.".to_string())?;
+    }
+    let mut lrgba = resize_premultiplied(logo, dw, dh, FilterType::Lanczos3).to_rgba8();
     for px in lrgba.pixels_mut() {
         px[3] = (px[3] as f32 * op).round().clamp(0.0, 255.0) as u8;
     }
-    let (lw, lh) = lrgba.dimensions();
+    let stamp = rotate_patch_rgba(&lrgba, clamped_ang);
+    let (lw, lh) = stamp.dimensions();
     if pos == WatermarkPos::Tiled {
-        let step_x = (lw as i32 + margin * 2).max(64);
-        let step_y = (lh as i32 + margin * 2).max(64);
+        let step_x = (lw as i32 + margin * 2).max(8);
+        let step_y = (lh as i32 + margin * 2).max(8);
         let mut y = margin;
         while y < ih as i32 {
             let mut x = margin;
             while x < iw as i32 {
-                imageops::overlay(canvas, &lrgba, x as i64, y as i64);
+                imageops::overlay(canvas, &stamp, x as i64, y as i64);
                 x += step_x;
             }
             y += step_y;
         }
+    } else if let Some((nx, ny)) = custom_norm_pos {
+        let x = (nx.clamp(0.0, 1.0) * (iw as f32 - lw as f32)).round() as i64;
+        let y = (ny.clamp(0.0, 1.0) * (ih as f32 - lh as f32)).round() as i64;
+        imageops::overlay(canvas, &stamp, x, y);
     } else {
         let (x, y) = anchor_origin(iw, ih, lw, lh, pos, margin);
-        imageops::overlay(canvas, &lrgba, x as i64, y as i64);
+        imageops::overlay(canvas, &stamp, x as i64, y as i64);
     }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn watermark_image_ex(
+    input: &Path,
+    out_dir: &Path,
+    mode: &WatermarkMode,
+    opacity: f32,
+    scale_pct: f32,
+    pos: WatermarkPos,
+    color: [u8; 3],
+    angle_deg: f32,
+    custom_norm_pos: Option<(f32, f32)>,
+    out_ext: &str,
+) -> Result<PathBuf, String> {
+    let img = load_image_oriented(input)?;
+    let out = apply_watermark_img_ex(&img, mode, opacity, scale_pct, pos, color, angle_deg, custom_norm_pos)?;
+    let ext = if out_ext.eq_ignore_ascii_case("original") || out_ext.is_empty() {
+        input
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .filter(|e| matches!(e.as_str(), "jpg" | "jpeg" | "png" | "webp" | "bmp" | "tiff" | "tif"))
+            .unwrap_or_else(|| "png".into())
+    } else {
+        out_ext.to_ascii_lowercase()
+    };
+    let out_path = image_output_path(out_dir, &source_stem(input), "watermark", &ext);
+    save_image_hq(&out, &out_path, &ext, 95)?;
+    Ok(out_path)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -577,11 +743,7 @@ pub fn watermark_image(
     color: [u8; 3],
     out_ext: &str,
 ) -> Result<PathBuf, String> {
-    let img = load_image_oriented(input)?;
-    let out = apply_watermark_img(&img, mode, opacity, scale_pct, pos, color)?;
-    let out_path = image_output_path(out_dir, &source_stem(input), "watermark", out_ext);
-    save_image_hq(&out, &out_path, out_ext, 95)?;
-    Ok(out_path)
+    watermark_image_ex(input, out_dir, mode, opacity, scale_pct, pos, color, 0.0, None, out_ext)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -596,8 +758,15 @@ pub fn apply_add_text_img(
 ) -> DynamicImage {
     let mut canvas = img.to_rgba8();
     let (tw, th) = measure_text(text, px_size);
-    let x = (norm_x.clamp(0.0, 1.0) * (canvas.width().saturating_sub(tw) as f32)).round() as i32;
-    let y = (norm_y.clamp(0.0, 1.0) * (canvas.height().saturating_sub(th) as f32)).round() as i32;
+    let pad_x = if backdrop { (px_size * 0.35).round() as i32 } else { 0 };
+    let pad_y = if backdrop { (px_size * 0.22).round() as i32 } else { 0 };
+    let box_w = tw as i32 + pad_x * 2;
+    let box_h = th as i32 + pad_y * 2;
+    // Allow negative slack when text exceeds canvas width so the X/Y sliders stay responsive.
+    let slack_x = canvas.width() as i32 - box_w;
+    let slack_y = canvas.height() as i32 - box_h;
+    let x = pad_x + (norm_x.clamp(0.0, 1.0) * slack_x as f32).round() as i32;
+    let y = pad_y + (norm_y.clamp(0.0, 1.0) * slack_y as f32).round() as i32;
     let bg = backdrop.then_some([0, 0, 0, 165]);
     draw_text_rgba(
         &mut canvas,
@@ -638,77 +807,65 @@ fn format_date_from_exif_or_mtime(path: &Path, style: DateStampStyle) -> String 
         let norm = exif_dt.replace(':', "-");
         let digits: Vec<&str> = norm.split(|c: char| !c.is_ascii_digit()).filter(|s| !s.is_empty()).collect();
         if digits.len() >= 3 {
-            let y = digits[0];
-            let m = digits[1];
-            let d = digits[2];
-            if style == DateStampStyle::Film90s {
-                let yy = if y.len() >= 4 { &y[2..4] } else { y };
-                return format!("'{} {} {}", yy, m, d);
+            let y_num = digits[0].parse::<u32>().unwrap_or(0);
+            let m_num = digits[1].parse::<u32>().unwrap_or(0);
+            let d_num = digits[2].parse::<u32>().unwrap_or(0);
+            if y_num >= 1970 && (1..=12).contains(&m_num) && (1..=31).contains(&d_num) {
+                if style == DateStampStyle::Film90s {
+                    return format!("'{:02} {:02} {:02}", y_num % 100, m_num, d_num);
+                }
+                if digits.len() >= 5 {
+                    let hh = digits[3].parse::<u32>().unwrap_or(0).min(23);
+                    let mm = digits[4].parse::<u32>().unwrap_or(0).min(59);
+                    return format!("{:04}-{:02}-{:02} {:02}:{:02}", y_num, m_num, d_num, hh, mm);
+                }
+                return format!("{:04}-{:02}-{:02}", y_num, m_num, d_num);
             }
-            if digits.len() >= 5 {
-                return format!("{}-{}-{} {}:{}", y, m, d, digits[3], digits[4]);
-            }
-            return format!("{}-{}-{}", y, m, d);
         }
     }
-    // Fallback to file modified timestamp in local time on Windows, UTC elsewhere.
-    let secs = fs::metadata(path)
+    // Fallback to file modified timestamp in accurate historical local time on Windows, UTC elsewhere.
+    let Some(secs) = fs::metadata(path)
         .and_then(|m| m.modified())
         .ok()
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|d| d.as_secs())
-        .unwrap_or(0);
+    else {
+        return if style == DateStampStyle::Film90s {
+            "'-- -- --".into()
+        } else {
+            "----/--/--".into()
+        };
+    };
     #[cfg(windows)]
     {
-        #[repr(C)]
-        struct FileTime {
-            low: u32,
-            high: u32,
-        }
-        #[repr(C)]
-        struct SystemTime {
-            year: u16,
-            month: u16,
-            day_of_week: u16,
-            day: u16,
-            hour: u16,
-            minute: u16,
-            second: u16,
-            milliseconds: u16,
-        }
-        extern "system" {
-            fn FileTimeToLocalFileTime(src: *const FileTime, dst: *mut FileTime) -> i32;
-            fn FileTimeToSystemTime(ft: *const FileTime, st: *mut SystemTime) -> i32;
-        }
+        use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
+        use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
         let ticks = (secs.saturating_add(11_644_473_600)).saturating_mul(10_000_000);
-        let ft = FileTime {
-            low: ticks as u32,
-            high: (ticks >> 32) as u32,
+        let ft = FILETIME {
+            dwLowDateTime: ticks as u32,
+            dwHighDateTime: (ticks >> 32) as u32,
         };
-        let mut local_ft = FileTime { low: 0, high: 0 };
-        let mut st = SystemTime {
-            year: 0,
-            month: 0,
-            day_of_week: 0,
-            day: 0,
-            hour: 0,
-            minute: 0,
-            second: 0,
-            milliseconds: 0,
-        };
+        let mut utc_st = SYSTEMTIME::default();
+        let mut loc_st = SYSTEMTIME::default();
         unsafe {
-            if FileTimeToLocalFileTime(&ft, &mut local_ft) != 0
-                && FileTimeToSystemTime(&local_ft, &mut st) != 0
+            if FileTimeToSystemTime(&ft, &mut utc_st).is_ok()
+                && SystemTimeToTzSpecificLocalTime(None, &utc_st, &mut loc_st).is_ok()
             {
                 return if style == DateStampStyle::Film90s {
-                    format!("'{:02} {:02} {:02}", st.year % 100, st.month, st.day)
+                    format!("'{:02} {:02} {:02}", loc_st.wYear % 100, loc_st.wMonth, loc_st.wDay)
                 } else {
-                    format!("{:04}-{:02}-{:02}", st.year, st.month, st.day)
+                    format!(
+                        "{:04}-{:02}-{:02} {:02}:{:02}",
+                        loc_st.wYear, loc_st.wMonth, loc_st.wDay, loc_st.wHour, loc_st.wMinute
+                    )
                 };
             }
         }
     }
     let days = (secs / 86_400) as i64;
+    let rem_secs = secs % 86_400;
+    let hh = rem_secs / 3600;
+    let mm = (rem_secs % 3600) / 60;
     let z = days + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
     let doe = (z - era * 146_097) as u64;
@@ -722,7 +879,7 @@ fn format_date_from_exif_or_mtime(path: &Path, style: DateStampStyle) -> String 
     if style == DateStampStyle::Film90s {
         format!("'{:02} {:02} {:02}", yr.rem_euclid(100), m, d)
     } else {
-        format!("{:04}-{:02}-{:02}", yr, m, d)
+        format!("{:04}-{:02}-{:02} {:02}:{:02}", yr, m, d, hh, mm)
     }
 }
 
@@ -749,20 +906,21 @@ pub fn apply_date_stamp_img(
                     }
                 })
         });
-    let base_px = (iw.min(ih) as f32 * 0.042).clamp(16.0, 220.0);
+    let base_px = (iw.min(ih) as f32 * 0.042).max(2.0);
     let px_size = if style == DateStampStyle::CleanMinimal {
         base_px * 0.85
     } else {
         base_px
     };
-    let margin = ((iw.min(ih) as f32) * 0.04).round().max(14.0) as i32;
+    let margin = ((iw.min(ih) as f32) * 0.04).round().max(1.0) as i32;
     let (tw, th) = measure_text(&stamp, px_size);
     let (x, y) = anchor_origin(iw, ih, tw, th, pos, margin);
 
     match style {
         DateStampStyle::Film90s => {
-            draw_text_rgba(&mut canvas, &stamp, x + 1, y + 1, px_size, [255, 80, 10, 110], false, None);
-            draw_text_rgba(&mut canvas, &stamp, x - 1, y - 1, px_size, [255, 80, 10, 90], false, None);
+            let glow = (px_size * 0.04).round().max(1.0) as i32;
+            draw_text_rgba(&mut canvas, &stamp, x + glow, y + glow, px_size, [255, 80, 10, 110], false, None);
+            draw_text_rgba(&mut canvas, &stamp, x - glow, y - glow, px_size, [255, 80, 10, 90], false, None);
             draw_text_rgba(&mut canvas, &stamp, x, y, px_size, [255, 162, 58, 245], false, None);
         }
         DateStampStyle::CleanMinimal => {
@@ -791,33 +949,69 @@ pub fn add_date_stamp(
 ) -> Result<PathBuf, String> {
     let img = load_image_oriented(input)?;
     let out = apply_date_stamp_img(&img, Some(input), custom_text, style, pos);
-    let out_path = image_output_path(out_dir, &source_stem(input), "dated", out_ext);
-    save_image_hq(&out, &out_path, out_ext, 95)?;
+    let ext = if out_ext.eq_ignore_ascii_case("original") || out_ext.is_empty() {
+        input
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .filter(|e| matches!(e.as_str(), "jpg" | "jpeg" | "png" | "webp" | "bmp" | "tiff" | "tif"))
+            .unwrap_or_else(|| "png".into())
+    } else {
+        out_ext.to_ascii_lowercase()
+    };
+    let out_path = image_output_path(out_dir, &source_stem(input), "dated", &ext);
+    save_image_hq(&out, &out_path, &ext, 95)?;
     Ok(out_path)
 }
 
-pub fn apply_contrast_duotone_img(
+#[allow(clippy::too_many_arguments)]
+pub fn apply_contrast_duotone_img_ex(
     img: &DynamicImage,
     brightness: f32,
     contrast: f32,
     saturation: f32,
+    exposure: f32,
+    warmth: f32,
+    sharpen: f32,
+    invert: bool,
     duotone: Option<([u8; 3], [u8; 3])>,
 ) -> DynamicImage {
     let mut rgba = img.to_rgba8();
     let b = brightness.clamp(-1.0, 1.0) * 255.0;
     let c = (1.0 + contrast.clamp(-0.9, 1.5)).max(0.05);
     let s = (1.0 + saturation.clamp(-1.0, 1.5)).max(0.0);
+    let exp_mult = 2.0f32.powf(exposure.clamp(-2.0, 2.0));
+    let w_shift = warmth.clamp(-1.0, 1.0) * 28.0;
 
     for px in rgba.pixels_mut() {
-        let mut r = ((px[0] as f32 - 128.0) * c + 128.0 + b).clamp(0.0, 255.0);
-        let mut g = ((px[1] as f32 - 128.0) * c + 128.0 + b).clamp(0.0, 255.0);
-        let mut bl = ((px[2] as f32 - 128.0) * c + 128.0 + b).clamp(0.0, 255.0);
+        if px[3] == 0 {
+            px.0 = [0, 0, 0, 0];
+            continue;
+        }
+        // Apply exposure, warmth, brightness/contrast, and saturation before clamping to avoid clipping highlights.
+        let mut r = px[0] as f32 * exp_mult + w_shift;
+        let mut g = px[1] as f32 * exp_mult;
+        let mut bl = px[2] as f32 * exp_mult - w_shift;
+
+        r = (r - 128.0) * c + 128.0 + b;
+        g = (g - 128.0) * c + 128.0 + b;
+        bl = (bl - 128.0) * c + 128.0 + b;
 
         let luma = 0.2126 * r + 0.7152 * g + 0.0722 * bl;
         if (s - 1.0).abs() > 0.001 {
-            r = (luma + (r - luma) * s).clamp(0.0, 255.0);
-            g = (luma + (g - luma) * s).clamp(0.0, 255.0);
-            bl = (luma + (bl - luma) * s).clamp(0.0, 255.0);
+            r = luma + (r - luma) * s;
+            g = luma + (g - luma) * s;
+            bl = luma + (bl - luma) * s;
+        }
+
+        r = r.clamp(0.0, 255.0);
+        g = g.clamp(0.0, 255.0);
+        bl = bl.clamp(0.0, 255.0);
+
+        if invert {
+            r = 255.0 - r;
+            g = 255.0 - g;
+            bl = 255.0 - bl;
         }
 
         if let Some((dark_c, light_c)) = duotone {
@@ -831,7 +1025,54 @@ pub fn apply_contrast_duotone_img(
         px[1] = g.round().clamp(0.0, 255.0) as u8;
         px[2] = bl.round().clamp(0.0, 255.0) as u8;
     }
+
+    let sh = sharpen.clamp(0.0, 2.0);
+    if sh > 0.01 && rgba.width() >= 3 && rgba.height() >= 3 {
+        let blurred = blur_premultiplied_rgba(&rgba, 1.0);
+        for (px, bp) in rgba.pixels_mut().zip(blurred.pixels()) {
+            if px[3] == 0 {
+                continue;
+            }
+            for c_i in 0..3 {
+                let v = px[c_i] as f32 + sh * (px[c_i] as f32 - bp[c_i] as f32);
+                px[c_i] = v.round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
     DynamicImage::ImageRgba8(rgba)
+}
+
+pub fn apply_contrast_duotone_img(
+    img: &DynamicImage,
+    brightness: f32,
+    contrast: f32,
+    saturation: f32,
+    duotone: Option<([u8; 3], [u8; 3])>,
+) -> DynamicImage {
+    apply_contrast_duotone_img_ex(img, brightness, contrast, saturation, 0.0, 0.0, 0.0, false, duotone)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn adjust_contrast_duotone_ex(
+    input: &Path,
+    out_dir: &Path,
+    brightness: f32,
+    contrast: f32,
+    saturation: f32,
+    exposure: f32,
+    warmth: f32,
+    sharpen: f32,
+    invert: bool,
+    duotone: Option<([u8; 3], [u8; 3])>,
+    out_ext: &str,
+) -> Result<PathBuf, String> {
+    let img = load_image_oriented(input)?;
+    let out = apply_contrast_duotone_img_ex(
+        &img, brightness, contrast, saturation, exposure, warmth, sharpen, invert, duotone,
+    );
+    let out_path = image_output_path(out_dir, &source_stem(input), "tuned", out_ext);
+    save_image_hq(&out, &out_path, out_ext, 95)?;
+    Ok(out_path)
 }
 
 pub fn adjust_contrast_duotone(
@@ -843,11 +1084,9 @@ pub fn adjust_contrast_duotone(
     duotone: Option<([u8; 3], [u8; 3])>,
     out_ext: &str,
 ) -> Result<PathBuf, String> {
-    let img = load_image_oriented(input)?;
-    let out = apply_contrast_duotone_img(&img, brightness, contrast, saturation, duotone);
-    let out_path = image_output_path(out_dir, &source_stem(input), "tuned", out_ext);
-    save_image_hq(&out, &out_path, out_ext, 95)?;
-    Ok(out_path)
+    adjust_contrast_duotone_ex(
+        input, out_dir, brightness, contrast, saturation, 0.0, 0.0, 0.0, false, duotone, out_ext,
+    )
 }
 
 pub fn apply_redactions_img(img: &DynamicImage, boxes: &[RedactBox]) -> DynamicImage {
@@ -873,31 +1112,38 @@ pub fn apply_redactions_img(img: &DynamicImage, boxes: &[RedactBox]) -> DynamicI
                 }
             }
             RedactKind::Pixelate => {
-                // Scale strength against preview baseline so 4K redactions match what the user saw.
+                // Scale proportionally with no small ceiling so 24-48MP redactions match preview.
                 let scale = (iw.max(ih) as f32 / 760.0).max(1.0);
-                let block = ((b.strength as f32 * scale).round() as u32).clamp(4, 256);
+                let block = ((b.strength as f32 * scale).round() as u32).max(2);
                 let mut by = y0;
                 while by < y0 + rh {
                     let mut bx = x0;
                     let bh = block.min(y0 + rh - by);
                     while bx < x0 + rw {
                         let bw = block.min(x0 + rw - bx);
-                        let mut sum = [0u64; 4];
-                        let cnt = (bw as u64) * (bh as u64);
+                        let mut sum_rgb = [0.0f64; 3];
+                        let mut sum_a = 0.0f64;
+                        let cnt = (bw as f64) * (bh as f64);
                         for py in by..(by + bh) {
                             for px in bx..(bx + bw) {
                                 let p = canvas.get_pixel(px, py).0;
-                                for c in 0..4 {
-                                    sum[c] += p[c] as u64;
-                                }
+                                let a = p[3] as f64 / 255.0;
+                                sum_rgb[0] += p[0] as f64 * a;
+                                sum_rgb[1] += p[1] as f64 * a;
+                                sum_rgb[2] += p[2] as f64 * a;
+                                sum_a += a;
                             }
                         }
-                        let avg = Rgba([
-                            (sum[0] / cnt) as u8,
-                            (sum[1] / cnt) as u8,
-                            (sum[2] / cnt) as u8,
-                            (sum[3] / cnt) as u8,
-                        ]);
+                        let avg = if sum_a <= 1e-6 {
+                            Rgba([0, 0, 0, 0])
+                        } else {
+                            Rgba([
+                                (sum_rgb[0] / sum_a).round().clamp(0.0, 255.0) as u8,
+                                (sum_rgb[1] / sum_a).round().clamp(0.0, 255.0) as u8,
+                                (sum_rgb[2] / sum_a).round().clamp(0.0, 255.0) as u8,
+                                ((sum_a / cnt) * 255.0).round().clamp(0.0, 255.0) as u8,
+                            ])
+                        };
                         for py in by..(by + bh) {
                             for px in bx..(bx + bw) {
                                 canvas.put_pixel(px, py, avg);
@@ -909,10 +1155,32 @@ pub fn apply_redactions_img(img: &DynamicImage, boxes: &[RedactBox]) -> DynamicI
                 }
             }
             RedactKind::Blur => {
+                // Downscale large-sigma ROIs so high-res exports keep exact preview blur strength fast.
                 let scale = (iw.max(ih) as f32 / 760.0).max(1.0);
+                let sigma = (b.strength as f32 * scale).max(1.0);
                 let region = imageops::crop_imm(&canvas, x0, y0, rw, rh).to_image();
-                let sigma = (b.strength as f32 * scale).clamp(2.0, 120.0);
-                let blurred = imageops::fast_blur(&region, sigma);
+                let blurred = if sigma > 32.0 {
+                    let factor = sigma / 16.0;
+                    let sw = ((rw as f32 / factor).round().max(1.0)) as u32;
+                    let sh = ((rh as f32 / factor).round().max(1.0)) as u32;
+                    let small = resize_premultiplied(
+                        &DynamicImage::ImageRgba8(region),
+                        sw,
+                        sh,
+                        FilterType::Triangle,
+                    )
+                    .to_rgba8();
+                    let small_blur = blur_premultiplied_rgba(&small, 16.0);
+                    resize_premultiplied(
+                        &DynamicImage::ImageRgba8(small_blur),
+                        rw,
+                        rh,
+                        FilterType::Triangle,
+                    )
+                    .to_rgba8()
+                } else {
+                    blur_premultiplied_rgba(&region, sigma)
+                };
                 imageops::replace(&mut canvas, &blurred, x0 as i64, y0 as i64);
             }
         }
@@ -944,10 +1212,10 @@ pub fn apply_beautify_img_scaled(
 ) -> DynamicImage {
     let shot = img.to_rgba8();
     let (sw, sh) = shot.dimensions();
-    let s = ui_scale.clamp(0.15, 2.0);
-    let pad = padding.clamp(4, 240);
+    let s = ui_scale.clamp(0.05, 4.0);
+    let pad = padding.clamp(1, 240);
     let bar_h = if window_dots {
-        ((34.0 * s).round() as u32).max(10)
+        ((34.0 * s).round() as u32).max(1)
     } else {
         0u32
     };
@@ -968,44 +1236,41 @@ pub fn apply_beautify_img_scaled(
     }
 
     let rad = radius.min(card_w.min(card_h) / 2) as f32;
+    // Exact signed distance to a rounded rectangle centered at (w/2, h/2).
+    let sd_rounded_box = |x: f32, y: f32, w: f32, h: f32, r: f32| -> f32 {
+        let hw = w * 0.5;
+        let hh = h * 0.5;
+        let qx = (x - hw).abs() - (hw - r);
+        let qy = (y - hh).abs() - (hh - r);
+        let ox = qx.max(0.0);
+        let oy = qy.max(0.0);
+        (ox * ox + oy * oy).sqrt() + qx.max(qy).min(0.0) - r
+    };
     let is_inside_rounded = |x: f32, y: f32, w: f32, h: f32, r: f32| -> f32 {
         if r <= 0.5 {
-            return if x >= 0.0 && y >= 0.0 && x < w && y < h { 1.0 } else { 0.0 };
+            return if x >= 0.0 && y >= 0.0 && x <= w && y <= h { 1.0 } else { 0.0 };
         }
-        let cx = if x < r {
-            r
-        } else if x > w - r {
-            w - r
-        } else {
-            x
-        };
-        let cy = if y < r {
-            r
-        } else if y > h - r {
-            h - r
-        } else {
-            y
-        };
-        let dist = ((x - cx).powi(2) + (y - cy).powi(2)).sqrt();
-        if (cx == x && cy == y) || dist <= r - 0.7 {
-            1.0
-        } else if dist >= r + 0.7 {
-            0.0
-        } else {
-            ((r + 0.7) - dist) / 1.4
-        }
+        let sd = sd_rounded_box(x, y, w, h, r);
+        (0.5 - sd).clamp(0.0, 1.0)
     };
 
-    if shadow {
-        let off_y = (pad as f32 * 0.22).round().max(2.0) as i32;
-        let spread = (pad as f32 * 0.45).round().clamp(4.0, pad as f32);
+    if shadow && pad >= 2 {
+        let off_y = (pad as f32 * 0.22).round().max(1.0) as i32;
+        let spread = (pad as f32 * 0.45).round().clamp(2.0, pad as f32);
         let sx0 = (pad as i32 - spread as i32).max(0) as u32;
         let sy0 = (pad as i32 + off_y - spread as i32).max(0) as u32;
         let sx1 = (pad + card_w + spread as u32).min(cw);
         let sy1 = ((pad + card_h) as i32 + off_y + spread as i32).clamp(0, ch as i32) as u32;
+        let inner_x0 = pad + rad.ceil() as u32;
+        let inner_x1 = (pad + card_w).saturating_sub(rad.ceil() as u32);
+        let inner_y0 = pad + rad.ceil() as u32;
+        let inner_y1 = (pad + card_h).saturating_sub(rad.ceil() as u32);
         for py in sy0..sy1 {
+            let in_y = py >= inner_y0 && py < inner_y1;
             for px in sx0..sx1 {
-                // Skip pixels inside the rounded card so transparent screenshots aren't darkened.
+                if in_y && px >= inner_x0 && px < inner_x1 {
+                    continue;
+                }
                 let inside = is_inside_rounded(
                     (px as i32 - pad as i32) as f32 + 0.5,
                     (py as i32 - pad as i32) as f32 + 0.5,
@@ -1016,13 +1281,16 @@ pub fn apply_beautify_img_scaled(
                 if inside >= 0.999 {
                     continue;
                 }
-                let lx = (px as f32 - pad as f32).clamp(0.0, card_w as f32);
-                let ly = (py as f32 - (pad as i32 + off_y) as f32).clamp(0.0, card_h as f32);
-                let dx = (px as f32 - pad as f32 - lx).abs();
-                let dy = (py as f32 - (pad as i32 + off_y) as f32 - ly).abs();
-                let dist = (dx * dx + dy * dy).sqrt();
-                if dist < spread {
-                    let t = 1.0 - dist / spread;
+                // True rounded-rect SDF eliminates dark 90° square ears behind rounded corners.
+                let sd = sd_rounded_box(
+                    (px as i32 - pad as i32) as f32 + 0.5,
+                    (py as i32 - (pad as i32 + off_y)) as f32 + 0.5,
+                    card_w as f32,
+                    card_h as f32,
+                    rad,
+                );
+                if sd < spread {
+                    let t = 1.0 - sd.max(0.0) / spread;
                     blend_pixel(canvas.get_pixel_mut(px, py), 0, 0, 0, t * t * 0.42 * (1.0 - inside));
                 }
             }
@@ -1054,9 +1322,9 @@ pub fn apply_beautify_img_scaled(
     if window_dots {
         let dot_colors = [[255, 95, 86], [255, 189, 46], [39, 201, 63]];
         let cy = (pad + bar_h / 2) as f32;
-        let dot_r = (6.0 * s).max(2.0);
-        let step_x = (20.0 * s).max(6.0);
-        let start_x = (18.0 * s).max(6.0);
+        let dot_r = (6.0 * s).max(0.8);
+        let step_x = (20.0 * s).max(2.0);
+        let start_x = (18.0 * s).max(2.0);
         let box_r = dot_r.ceil() as i32 + 1;
         for (i, col) in dot_colors.iter().enumerate() {
             let cx = pad as f32 + start_x + i as f32 * step_x;
@@ -1117,61 +1385,199 @@ pub fn beautify_screenshot(
     Ok(out_path)
 }
 
-pub fn apply_pixel_art_img(img: &DynamicImage, block_size: u32, palette_colors: usize) -> (RgbaImage, u32, u32) {
-    let block = block_size.clamp(2, 48);
-    let small_w = (img.width() / block).max(1);
-    let small_h = (img.height() / block).max(1);
-    let mut small = img
-        .resize_exact(small_w, small_h, FilterType::Triangle)
-        .to_rgba8();
-    let colors = palette_colors.clamp(2, 64);
-    let mut opaque_samples = Vec::new();
-    for px in small.pixels() {
-        if px[3] >= 128 {
-            opaque_samples.extend_from_slice(&[px[0], px[1], px[2], 255]);
+/// Deterministic median-cut + 4-iteration K-means++ RGB palette (works cleanly for 2..=64 colors).
+pub(crate) fn quantize_median_cut_kmeans(samples: &[[u8; 3]], target_k: usize) -> Vec<[u8; 3]> {
+    if samples.is_empty() || target_k == 0 {
+        return Vec::new();
+    }
+    let mut boxes: Vec<Vec<[u8; 3]>> = vec![samples.to_vec()];
+    while boxes.len() < target_k {
+        let mut split_idx = None;
+        let mut best_range = 0i32;
+        let mut best_ch = 0usize;
+        for (i, b) in boxes.iter().enumerate() {
+            if b.len() < 2 {
+                continue;
+            }
+            let (mut mn, mut mx) = ([255u8; 3], [0u8; 3]);
+            for p in b {
+                for c in 0..3 {
+                    mn[c] = mn[c].min(p[c]);
+                    mx[c] = mx[c].max(p[c]);
+                }
+            }
+            for c in 0..3 {
+                let r = mx[c] as i32 - mn[c] as i32;
+                if r > best_range {
+                    best_range = r;
+                    best_ch = c;
+                    split_idx = Some(i);
+                }
+            }
+        }
+        let Some(idx) = split_idx else { break };
+        if best_range == 0 {
+            break;
+        }
+        let mut b = boxes.swap_remove(idx);
+        b.sort_unstable_by_key(|p| p[best_ch]);
+        let mid = b.len() / 2;
+        let right = b.split_off(mid);
+        boxes.push(b);
+        boxes.push(right);
+    }
+
+    let mut centroids: Vec<[f32; 3]> = boxes
+        .iter()
+        .filter(|b| !b.is_empty())
+        .map(|b| {
+            let (mut sr, mut sg, mut sb) = (0.0f64, 0.0f64, 0.0f64);
+            for p in b {
+                sr += p[0] as f64;
+                sg += p[1] as f64;
+                sb += p[2] as f64;
+            }
+            let n = b.len() as f64;
+            [(sr / n) as f32, (sg / n) as f32, (sb / n) as f32]
+        })
+        .collect();
+
+    // Refine with capped subset for speed while keeping palette faithful.
+    let step = (samples.len() / 4096).max(1);
+    for _ in 0..4 {
+        let mut acc = vec![[0.0f64; 3]; centroids.len()];
+        let mut cnt = vec![0usize; centroids.len()];
+        let mut i = 0;
+        while i < samples.len() {
+            let p = samples[i];
+            let (mut bi, mut bd) = (0usize, f32::INFINITY);
+            for (ci, c) in centroids.iter().enumerate() {
+                let dr = p[0] as f32 - c[0];
+                let dg = p[1] as f32 - c[1];
+                let db = p[2] as f32 - c[2];
+                let d = dr * dr + dg * dg + db * db;
+                if d < bd {
+                    bd = d;
+                    bi = ci;
+                }
+            }
+            acc[bi][0] += p[0] as f64;
+            acc[bi][1] += p[1] as f64;
+            acc[bi][2] += p[2] as f64;
+            cnt[bi] += 1;
+            i += step;
+        }
+        for (ci, c) in centroids.iter_mut().enumerate() {
+            if cnt[ci] > 0 {
+                let n = cnt[ci] as f64;
+                *c = [(acc[ci][0] / n) as f32, (acc[ci][1] / n) as f32, (acc[ci][2] / n) as f32];
+            }
         }
     }
-    if !opaque_samples.is_empty() {
-        let opaque_count = opaque_samples.len() / 4;
-        if opaque_count <= colors {
-            for px in small.pixels_mut() {
-                if px[3] < 128 {
-                    px.0 = [0, 0, 0, 0];
-                }
-            }
-        } else {
-            let sample_fac = (opaque_count / 256).clamp(1, 10) as i32;
-            let nq = NeuQuant::new(sample_fac, colors, &opaque_samples);
-            for px in small.pixels_mut() {
-                if px[3] < 128 {
-                    px.0 = [0, 0, 0, 0];
-                } else {
-                    let a = px[3];
-                    let mut rgb_px = [px[0], px[1], px[2], 255];
-                    nq.map_pixel(&mut rgb_px);
-                    px.0 = [rgb_px[0], rgb_px[1], rgb_px[2], a];
-                }
-            }
+
+    centroids
+        .into_iter()
+        .map(|c| [c[0].round().clamp(0.0, 255.0) as u8, c[1].round().clamp(0.0, 255.0) as u8, c[2].round().clamp(0.0, 255.0) as u8])
+        .collect()
+}
+
+fn nearest_palette_rgb(palette: &[[u8; 3]], r: f32, g: f32, b: f32) -> [u8; 3] {
+    let mut best = palette[0];
+    let mut best_d = f32::INFINITY;
+    for &c in palette {
+        let dr = r - c[0] as f32;
+        let dg = g - c[1] as f32;
+        let db = b - c[2] as f32;
+        let d = dr * dr + dg * dg + db * db;
+        if d < best_d {
+            best_d = d;
+            best = c;
         }
-    } else {
+    }
+    best
+}
+
+pub fn apply_pixel_art_img_ex(
+    img: &DynamicImage,
+    block_size: u32,
+    palette_colors: usize,
+    dither: bool,
+    target_grid_override: Option<(u32, u32)>,
+) -> (RgbaImage, u32, u32) {
+    let block = block_size.clamp(2, 48);
+    let (small_w, small_h) = target_grid_override.unwrap_or_else(|| {
+        (
+            ((img.width() as f32 / block as f32).round() as u32).max(1),
+            ((img.height() as f32 / block as f32).round() as u32).max(1),
+        )
+    });
+    let mut small = resize_premultiplied(img, small_w, small_h, FilterType::Triangle).to_rgba8();
+    let colors = palette_colors.clamp(2, 64);
+    let opaque_samples: Vec<[u8; 3]> = small
+        .pixels()
+        .filter(|px| px[3] >= 128)
+        .map(|px| [px[0], px[1], px[2]])
+        .collect();
+    if opaque_samples.is_empty() {
         for px in small.pixels_mut() {
             px.0 = [0, 0, 0, 0];
         }
+        return (small, small_w, small_h);
+    }
+    if opaque_samples.len() <= colors {
+        for px in small.pixels_mut() {
+            if px[3] < 128 {
+                px.0 = [0, 0, 0, 0];
+            }
+        }
+        return (small, small_w, small_h);
+    }
+    let palette = quantize_median_cut_kmeans(&opaque_samples, colors);
+    const BAYER4: [[f32; 4]; 4] = [
+        [0.0, 8.0, 2.0, 10.0],
+        [12.0, 4.0, 14.0, 6.0],
+        [3.0, 11.0, 1.0, 9.0],
+        [15.0, 7.0, 13.0, 5.0],
+    ];
+    for (x, y, px) in small.enumerate_pixels_mut() {
+        if px[3] < 128 {
+            px.0 = [0, 0, 0, 0];
+            continue;
+        }
+        let bias = if dither {
+            (BAYER4[(y % 4) as usize][(x % 4) as usize] / 16.0 - 0.5) * 28.0
+        } else {
+            0.0
+        };
+        let q = nearest_palette_rgb(
+            &palette,
+            (px[0] as f32 + bias).clamp(0.0, 255.0),
+            (px[1] as f32 + bias).clamp(0.0, 255.0),
+            (px[2] as f32 + bias).clamp(0.0, 255.0),
+        );
+        px.0 = [q[0], q[1], q[2], px[3]];
     }
     (small, small_w, small_h)
 }
 
-pub fn image_to_pixel_art(
+pub fn apply_pixel_art_img(img: &DynamicImage, block_size: u32, palette_colors: usize) -> (RgbaImage, u32, u32) {
+    apply_pixel_art_img_ex(img, block_size, palette_colors, false, None)
+}
+
+pub fn image_to_pixel_art_ex(
     input: &Path,
     out_dir: &Path,
     block_size: u32,
     palette_colors: usize,
+    dither: bool,
     export_svg: bool,
 ) -> Result<PathBuf, String> {
     let img = load_image_oriented(input)?;
     let block = block_size.clamp(2, 48);
-    let (small, sw, sh) = apply_pixel_art_img(&img, block, palette_colors);
+    let (small, sw, sh) = apply_pixel_art_img_ex(&img, block, palette_colors, dither, None);
     if export_svg {
+        const MAX_SVG_RECTS: usize = 100_000;
+        let mut rect_count = 0usize;
         let mut svg = format!(
             "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 {} {}\" width=\"{}\" height=\"{}\" shape-rendering=\"crispEdges\">",
             sw,
@@ -1179,31 +1585,40 @@ pub fn image_to_pixel_art(
             sw * block,
             sh * block
         );
-        for (x, y, px) in small.enumerate_pixels() {
-            if px[3] < 10 {
-                continue;
-            }
-            if px[3] < 255 {
-                svg.push_str(&format!(
-                    "<rect x=\"{}\" y=\"{}\" width=\"1\" height=\"1\" fill=\"#{:02x}{:02x}{:02x}\" fill-opacity=\"{:.2}\"/>",
-                    x,
-                    y,
-                    px[0],
-                    px[1],
-                    px[2],
-                    px[3] as f32 / 255.0
-                ));
-            } else {
-                svg.push_str(&format!(
-                    "<rect x=\"{}\" y=\"{}\" width=\"1\" height=\"1\" fill=\"#{:02x}{:02x}{:02x}\"/>",
-                    x, y, px[0], px[1], px[2]
-                ));
+        // Horizontal run-length merging shrinks SVGs 3-20x and avoids DOM bombs.
+        for y in 0..sh {
+            let mut x = 0u32;
+            while x < sw {
+                let px = small.get_pixel(x, y).0;
+                if px[3] < 10 {
+                    x += 1;
+                    continue;
+                }
+                let mut run = 1u32;
+                while x + run < sw && small.get_pixel(x + run, y).0 == px {
+                    run += 1;
+                }
+                rect_count += 1;
+                if rect_count > MAX_SVG_RECTS {
+                    return Err("Pixel Art SVG would exceed 100,000 shapes; increase Block size or export as PNG.".into());
+                }
+                if px[3] < 255 {
+                    svg.push_str(&format!(
+                        "<rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"1\" fill=\"#{:02x}{:02x}{:02x}\" fill-opacity=\"{:.2}\"/>",
+                        x, y, run, px[0], px[1], px[2], px[3] as f32 / 255.0
+                    ));
+                } else {
+                    svg.push_str(&format!(
+                        "<rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"1\" fill=\"#{:02x}{:02x}{:02x}\"/>",
+                        x, y, run, px[0], px[1], px[2]
+                    ));
+                }
+                x += run;
             }
         }
         svg.push_str("</svg>");
         let out_path = image_output_path(out_dir, &source_stem(input), "pixel", "svg");
-        fs::create_dir_all(out_dir).map_err(|e| e.to_string())?;
-        fs::write(&out_path, svg).map_err(|e| e.to_string())?;
+        crate::state::write_file_atomic(&out_path, svg.as_bytes())?;
         Ok(out_path)
     } else {
         let up = DynamicImage::ImageRgba8(small).resize_exact(
@@ -1215,4 +1630,14 @@ pub fn image_to_pixel_art(
         save_image_format(&up, &out_path, "png", 100)?;
         Ok(out_path)
     }
+}
+
+pub fn image_to_pixel_art(
+    input: &Path,
+    out_dir: &Path,
+    block_size: u32,
+    palette_colors: usize,
+    export_svg: bool,
+) -> Result<PathBuf, String> {
+    image_to_pixel_art_ex(input, out_dir, block_size, palette_colors, false, export_svg)
 }
