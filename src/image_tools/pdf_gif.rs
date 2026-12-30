@@ -140,7 +140,7 @@ pub fn write_images_to_pdf_path(
     let bytes = doc
         .finish()
         .map_err(|e| format!("Failed to write PDF document: {:?}", e))?;
-    if let Some(parent) = dst.parent() {
+    if let Some(parent) = dst.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     fs::write(dst, bytes).map_err(|e| e.to_string())
@@ -281,8 +281,22 @@ fn with_pdfium<R>(f: impl FnOnce(&PdfiumApi) -> Result<R, String>) -> Result<R, 
     f(guard.as_ref().unwrap())
 }
 
+fn read_pdf_bounded(input: &Path) -> Result<Vec<u8>, String> {
+    use std::io::Read as _;
+    const MAX_PDF_BYTES: u64 = 256 * 1024 * 1024;
+    let file = File::open(input).map_err(|e| format!("Failed to read PDF: {}", e))?;
+    let mut pdf_bytes = Vec::new();
+    file.take(MAX_PDF_BYTES + 1)
+        .read_to_end(&mut pdf_bytes)
+        .map_err(|e| format!("Failed to read PDF: {}", e))?;
+    if pdf_bytes.len() as u64 > MAX_PDF_BYTES {
+        return Err("PDF exceeds the 256 MB memory safety limit.".into());
+    }
+    Ok(pdf_bytes)
+}
+
 pub fn pdf_preview_page1(input: &Path) -> Result<(usize, PreviewBitmap), String> {
-    let pdf_bytes = fs::read(input).map_err(|e| format!("Failed to read PDF: {}", e))?;
+    let pdf_bytes = read_pdf_bounded(input)?;
     with_pdfium(|api| unsafe {
         let doc = (api.load_mem_doc)(
             pdf_bytes.as_ptr() as *const c_void,
@@ -313,9 +327,16 @@ pub fn pdf_preview_page1(input: &Path) -> Result<(usize, PreviewBitmap), String>
             (api.bitmap_fill_rect)(bitmap, 0, 0, px_w, px_h, 0xFFFF_FFFF);
             (api.render_page_bitmap)(bitmap, page, 0, 0, px_w, px_h, 0, 0x01 | 0x800);
             let buf = (api.bitmap_get_buffer)(bitmap) as *const u8;
-            let stride = (api.bitmap_get_stride)(bitmap) as usize;
+            let raw_stride = (api.bitmap_get_stride)(bitmap);
             let w = px_w as usize;
             let h = px_h as usize;
+            if buf.is_null() || raw_stride < 0 || (raw_stride as usize) < w.saturating_mul(4) {
+                (api.bitmap_destroy)(bitmap);
+                (api.close_page)(page);
+                (api.close_doc)(doc);
+                return Err("PDFium returned an invalid bitmap buffer".into());
+            }
+            let stride = raw_stride as usize;
             let mut rgba = vec![255u8; w * h * 4];
             for y in 0..h {
                 let row = std::slice::from_raw_parts(buf.add(y * stride), w * 4);
@@ -372,8 +393,14 @@ pub fn parse_page_spec(spec: &str, total_pages: usize) -> Vec<usize> {
 }
 
 pub(crate) fn clamp_pdf_render_dims(pw: f64, ph: f64, scale: f64) -> (u32, u32) {
-    let mut w = (pw.max(1.0) * scale).max(1.0);
-    let mut h = (ph.max(1.0) * scale).max(1.0);
+    let safe_pw = if pw.is_finite() && pw > 0.0 { pw } else { 1.0 };
+    let safe_ph = if ph.is_finite() && ph > 0.0 { ph } else { 1.0 };
+    let safe_scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+    let mut w = (safe_pw.max(1.0) * safe_scale).max(1.0);
+    let mut h = (safe_ph.max(1.0) * safe_scale).max(1.0);
+    if !w.is_finite() || !h.is_finite() {
+        return (1, 1);
+    }
     let max_edge = w.max(h);
     if max_edge > 8192.0 {
         let s = 8192.0 / max_edge;
@@ -384,6 +411,110 @@ pub(crate) fn clamp_pdf_render_dims(pw: f64, ph: f64, scale: f64) -> (u32, u32) 
         w.round().clamp(1.0, 8192.0) as u32,
         h.round().clamp(1.0, 8192.0) as u32,
     )
+}
+
+pub fn pdf_render_pages_with_callback(
+    input: &Path,
+    dpi: u32,
+    out_ext: &str,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+    mut on_page: impl FnMut(usize, usize, Vec<u8>) -> Result<(), String>,
+) -> Result<usize, String> {
+    if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
+        return Err("Cancelled".into());
+    }
+    let pdf_bytes = read_pdf_bounded(input)?;
+    let scale = (dpi.clamp(72, 600) as f64) / 72.0;
+    let ext = out_ext.trim_start_matches('.').to_ascii_lowercase();
+
+    with_pdfium(|api| unsafe {
+        let doc = (api.load_mem_doc)(
+            pdf_bytes.as_ptr() as *const c_void,
+            pdf_bytes.len() as c_int,
+            std::ptr::null(),
+        );
+        if doc.is_null() {
+            return Err("Failed to open PDF (file may be corrupted or password-protected)".into());
+        }
+        let total = (api.get_page_count)(doc).max(0) as usize;
+        if total == 0 {
+            (api.close_doc)(doc);
+            return Err("PDF contains no pages".into());
+        }
+
+        let mut rendered = 0usize;
+        for page_idx in 0..total {
+            if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
+                (api.close_doc)(doc);
+                return Err("Cancelled".into());
+            }
+            let page = (api.load_page)(doc, page_idx as c_int);
+            if page.is_null() {
+                continue;
+            }
+            let pw = (api.get_page_width)(page).max(1.0);
+            let ph = (api.get_page_height)(page).max(1.0);
+            let (rw, rh) = clamp_pdf_render_dims(pw, ph, scale);
+            let px_w = rw as c_int;
+            let px_h = rh as c_int;
+
+            let bitmap = (api.bitmap_create)(px_w, px_h, 0);
+            if bitmap.is_null() {
+                (api.close_page)(page);
+                (api.close_doc)(doc);
+                return Err("Failed to allocate PDF page bitmap".into());
+            }
+            (api.bitmap_fill_rect)(bitmap, 0, 0, px_w, px_h, 0xFFFF_FFFF);
+            (api.render_page_bitmap)(bitmap, page, 0, 0, px_w, px_h, 0, 0x01 | 0x800);
+            let buf = (api.bitmap_get_buffer)(bitmap) as *const u8;
+            let raw_stride = (api.bitmap_get_stride)(bitmap);
+            let w = px_w as usize;
+            let h = px_h as usize;
+            if buf.is_null() || raw_stride < 0 || (raw_stride as usize) < w.saturating_mul(4) {
+                (api.bitmap_destroy)(bitmap);
+                (api.close_page)(page);
+                (api.close_doc)(doc);
+                return Err("PDFium returned an invalid bitmap buffer".into());
+            }
+            let stride = raw_stride as usize;
+            let mut rgba = vec![255u8; w * h * 4];
+            for y in 0..h {
+                let row = std::slice::from_raw_parts(buf.add(y * stride), w * 4);
+                let dst_row = &mut rgba[y * w * 4..(y + 1) * w * 4];
+                for x in 0..w {
+                    let si = x * 4;
+                    dst_row[si] = row[si + 2];
+                    dst_row[si + 1] = row[si + 1];
+                    dst_row[si + 2] = row[si];
+                    dst_row[si + 3] = 255;
+                }
+            }
+            (api.bitmap_destroy)(bitmap);
+            (api.close_page)(page);
+
+            let Some(rgba_img) = RgbaImage::from_raw(px_w as u32, px_h as u32, rgba) else {
+                (api.close_doc)(doc);
+                return Err("Bitmap buffer mismatch".into());
+            };
+            let encoded = match encode_image_bytes(&DynamicImage::ImageRgba8(rgba_img), &ext, 95) {
+                Ok(b) => b,
+                Err(e) => {
+                    (api.close_doc)(doc);
+                    return Err(e);
+                }
+            };
+            if let Err(e) = on_page(page_idx + 1, total, encoded) {
+                (api.close_doc)(doc);
+                return Err(e);
+            }
+            rendered += 1;
+        }
+        (api.close_doc)(doc);
+        if rendered == 0 {
+            return Err("PDFium rendered no pages".into());
+        }
+        Ok(rendered)
+    })
 }
 
 pub fn pdf_to_images(
@@ -398,7 +529,7 @@ pub fn pdf_to_images(
     use zip::write::SimpleFileOptions;
     use zip::ZipWriter;
 
-    let pdf_bytes = fs::read(input).map_err(|e| format!("Failed to read PDF: {}", e))?;
+    let pdf_bytes = read_pdf_bounded(input)?;
     let scale = (dpi.clamp(72, 600) as f64) / 72.0;
     let ext = out_ext.trim_start_matches('.').to_ascii_lowercase();
     let stem = source_stem(input);
@@ -457,9 +588,16 @@ pub fn pdf_to_images(
                 // FPDF_ANNOT (0x01) | FPDF_PRINTING (0x800)
                 (api.render_page_bitmap)(bitmap, page, 0, 0, px_w, px_h, 0, 0x01 | 0x800);
                 let buf = (api.bitmap_get_buffer)(bitmap) as *const u8;
-                let stride = (api.bitmap_get_stride)(bitmap) as usize;
+                let raw_stride = (api.bitmap_get_stride)(bitmap);
                 let w = px_w as usize;
                 let h = px_h as usize;
+                if buf.is_null() || raw_stride < 0 || (raw_stride as usize) < w.saturating_mul(4) {
+                    (api.bitmap_destroy)(bitmap);
+                    (api.close_page)(page);
+                    (api.close_doc)(doc);
+                    return Err("PDFium returned an invalid bitmap buffer".into());
+                }
+                let stride = raw_stride as usize;
                 let mut rgba = vec![255u8; w * h * 4];
                 for y in 0..h {
                     let row = std::slice::from_raw_parts(buf.add(y * stride), w * 4);

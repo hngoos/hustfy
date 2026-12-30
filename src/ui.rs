@@ -134,7 +134,10 @@ pub enum Message {
     WindowFocused,
     WindowMaximizedChecked(bool, Size),
     FlushWindowSize(u64),
-    MissingFilesChecked(HashSet<String>),
+    MissingFilesChecked {
+        seq: u64,
+        set: HashSet<String>,
+    },
     PortableUpdateFailure(Option<String>),
     WindowCloseRequested(window::Id),
     FinishExit,
@@ -192,15 +195,24 @@ pub enum Message {
     OpenPath(String),
 
     // Shared tool detection & local install
-    EnginesDetected(Result<(Vec<EngineStatus>, Vec<ConverterJob>), String>),
+    EnginesDetected {
+        seq: u64,
+        res: Result<(Vec<EngineStatus>, Vec<ConverterJob>), String>,
+    },
     InstallEngine(String),
+    CancelToolInstall,
     ToolInstalled(Result<String, String>),
 
     // Converter
     PickConverterFiles,
-    ConverterFilesAdded(Result<Vec<ConverterJob>, String>),
+    ConverterFilesAdded {
+        from_picker: bool,
+        res: Result<converter::AddFilesReport, String>,
+    },
     SetConverterTarget { id: String, target: String },
     ConverterTargetUpdated(Result<ConverterJob, String>),
+    SetAllConverterTargets(String),
+    AllConverterTargetsUpdated(Result<Vec<ConverterJob>, String>),
     StartConvertJob(String),
     CancelConvertJob(String),
     ConvertJobStarted(Result<(), String>),
@@ -281,6 +293,7 @@ pub struct App {
     dl_filter: DownloadFilter,
     downloads: Vec<DownloadItem>,
     missing_paths: HashSet<String>,
+    missing_check_seq: u64,
     dl_error: Option<String>,
     dl_error_url: Option<String>,
     copied_dl: Option<(String, u64)>,
@@ -293,9 +306,12 @@ pub struct App {
 
     // Converter state
     engines: Vec<EngineStatus>,
+    engines_seq: u64,
     jobs: Vec<ConverterJob>,
     drag_hover: bool,
+    conv_picking: bool,
     conv_error: Option<String>,
+    conv_drop_note: Option<String>,
 
     // Image toolkit state
     image_ws: ImageWorkspace,
@@ -461,6 +477,7 @@ impl App {
             dl_filter: DownloadFilter::All,
             downloads: persisted_downloads,
             missing_paths: HashSet::new(),
+            missing_check_seq: 0,
             dl_error: None,
             dl_error_url: None,
             copied_dl: None,
@@ -469,9 +486,12 @@ impl App {
             tool_install_progress: 0.0,
             tool_install_stage: String::new(),
             engines: Vec::new(),
+            engines_seq: 0,
             jobs: Vec::new(),
             drag_hover: false,
+            conv_picking: false,
             conv_error: None,
+            conv_drop_note: None,
             image_ws,
             update_checking: false,
             update_manual: false,
@@ -495,10 +515,12 @@ impl App {
             app.main_window = Some(id);
             tasks.push(open_task);
             if route == Route::Converter {
+                app.engines_seq = app.engines_seq.wrapping_add(1);
+                let seq = app.engines_seq;
                 let core = Arc::clone(&app.core);
                 tasks.push(Task::perform(
                     converter::detect_engines_and_sync(core),
-                    Message::EnginesDetected,
+                    move |res| Message::EnginesDetected { seq, res },
                 ));
             }
         }
@@ -616,7 +638,9 @@ impl App {
             })
     }
 
-    fn refresh_missing_files_task(&self) -> Task<Message> {
+    fn refresh_missing_files_task(&mut self) -> Task<Message> {
+        self.missing_check_seq = self.missing_check_seq.wrapping_add(1);
+        let seq = self.missing_check_seq;
         let mut paths = Vec::new();
         for d in &self.downloads {
             if d.status == "done" && !d.file_path.is_empty() {
@@ -643,7 +667,7 @@ impl App {
                 .await
                 .unwrap_or_default()
             },
-            Message::MissingFilesChecked,
+            move |set| Message::MissingFilesChecked { seq, set },
         )
     }
 
@@ -654,9 +678,16 @@ impl App {
         self.save_config();
         downloader::cancel_all_downloads(&self.core);
         converter::cancel_all_conversions(&self.core);
+        converter::cancel_tool_install();
         Task::perform(
             async {
-                tokio::time::sleep(Duration::from_millis(200)).await;
+                let deadline = std::time::Instant::now() + Duration::from_millis(2000);
+                while (converter::active_worker_count() > 0
+                    || converter::is_tool_install_active())
+                    && std::time::Instant::now() < deadline
+                {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
             },
             |_| Message::FinishExit,
         )
@@ -676,16 +707,19 @@ impl App {
                 .any(|j| matches!(j.status.as_str(), "converting" | "queued"))
     }
 
-    fn office_ready(&self) -> bool {
+    fn office_hint_label(&self) -> Option<&'static str> {
         // Don't flash the reminder before initial detection completes.
         if self.engines.is_empty() {
-            return true;
+            return None;
         }
-        self.engines
-            .iter()
-            .find(|e| e.name == "Office")
-            .map(|e| e.ready)
-            .unwrap_or(false)
+        let office = self.engines.iter().find(|e| e.name == "Office")?;
+        if office.ready {
+            None
+        } else if office.display_name.contains("partial") {
+            Some("Some Office apps missing · Install LibreOffice")
+        } else {
+            Some("MS Office not detected · Install LibreOffice")
+        }
     }
 
     fn upsert_download(&mut self, item: DownloadItem) {
@@ -714,10 +748,12 @@ impl App {
                     window::gain_focus(id),
                 ];
                 if self.route == Route::Converter && self.engines.is_empty() {
+                    self.engines_seq = self.engines_seq.wrapping_add(1);
+                    let seq = self.engines_seq;
                     let core = Arc::clone(&self.core);
                     tasks.push(Task::perform(
                         converter::detect_engines_and_sync(core),
-                        Message::EnginesDetected,
+                        move |res| Message::EnginesDetected { seq, res },
                     ));
                 }
                 if self.image_ws.has_active_tool() {
@@ -813,7 +849,9 @@ impl App {
             }
             Message::FinishExit => iced::exit(),
             Message::FileHovered => {
-                self.drag_hover = true;
+                if !self.signin_active && !self.cookie_modal_open {
+                    self.drag_hover = true;
+                }
                 Task::none()
             }
             Message::FileHoverLeft => {
@@ -834,15 +872,20 @@ impl App {
                 let paths = vec![path.to_string_lossy().to_string()];
                 let add_task = Task::perform(
                     converter::add_converter_files(core, paths),
-                    Message::ConverterFilesAdded,
+                    |res| Message::ConverterFilesAdded {
+                        from_picker: false,
+                        res,
+                    },
                 );
                 if self.engines.is_empty() {
+                    self.engines_seq = self.engines_seq.wrapping_add(1);
+                    let seq = self.engines_seq;
                     let core = Arc::clone(&self.core);
                     Task::batch([
                         add_task,
                         Task::perform(
                             converter::detect_engines_and_sync(core),
-                            Message::EnginesDetected,
+                            move |res| Message::EnginesDetected { seq, res },
                         ),
                     ])
                 } else {
@@ -868,6 +911,7 @@ impl App {
                     .then(|| item.title.clone());
                     if item.status == "done" && !item.file_path.is_empty() {
                         self.missing_paths.remove(&item.file_path);
+                        self.missing_check_seq = self.missing_check_seq.wrapping_add(1);
                     }
                     self.upsert_download(item);
                     if let Some(title) = finished_title {
@@ -891,6 +935,7 @@ impl App {
                     let done_name = job.name.clone();
                     if job.status == "done" && !job.output_path.is_empty() {
                         self.missing_paths.remove(&job.output_path);
+                        self.missing_check_seq = self.missing_check_seq.wrapping_add(1);
                     }
                     self.upsert_job(job);
                     if just_done
@@ -918,7 +963,9 @@ impl App {
                     if matches!(name.as_str(), "Remove Background" | "Upscale AI") {
                         self.image_ws
                             .on_tool_install_progress(name, progress, stage);
-                    } else if self.installing_tool.as_deref() == Some(name.as_str()) {
+                    } else if self.installing_tool.as_deref() == Some(name.as_str())
+                        && self.tool_install_stage != "Cancelling..."
+                    {
                         self.tool_install_progress = progress;
                         self.tool_install_stage = stage;
                     }
@@ -952,22 +999,26 @@ impl App {
                 self.route = route;
                 self.save_config();
                 let missing_task = self.refresh_missing_files_task();
-                if route == Route::Converter && self.engines.is_empty() {
+                if route == Route::Converter {
+                    self.engines_seq = self.engines_seq.wrapping_add(1);
+                    let seq = self.engines_seq;
                     let core = Arc::clone(&self.core);
                     return Task::batch([
                         missing_task,
                         Task::perform(
                             converter::detect_engines_and_sync(core),
-                            Message::EnginesDetected,
+                            move |res| Message::EnginesDetected { seq, res },
                         ),
                     ]);
                 }
                 missing_task
             }
             Message::WindowFocused => self.refresh_missing_files_task(),
-            Message::MissingFilesChecked(set) => {
-                self.missing_paths = set.clone();
-                self.image_ws.set_missing_paths(set);
+            Message::MissingFilesChecked { seq, set } => {
+                if seq == self.missing_check_seq {
+                    self.missing_paths = set.clone();
+                    self.image_ws.set_missing_paths(set);
+                }
                 Task::none()
             }
             Message::ToggleTheme => {
@@ -1007,6 +1058,9 @@ impl App {
                         self.dl_error = None;
                         self.dl_error_url = None;
                     }
+                } else if self.route == Route::Converter {
+                    self.conv_error = None;
+                    self.conv_drop_note = None;
                 }
                 Task::none()
             }
@@ -1351,6 +1405,7 @@ impl App {
                         }
                         if !item.file_path.is_empty() {
                             self.missing_paths.remove(&item.file_path);
+                            self.missing_check_seq = self.missing_check_seq.wrapping_add(1);
                         }
                         let exists_in_core = hustfy_lib::state::lock_unpoison(&self.core.downloads)
                             .iter()
@@ -1585,6 +1640,7 @@ impl App {
             Message::OpenPath(path) => {
                 if !std::path::Path::new(&path).exists() {
                     self.missing_paths.insert(path);
+                    self.missing_check_seq = self.missing_check_seq.wrapping_add(1);
                     self.image_ws.set_missing_paths(self.missing_paths.clone());
                     return Task::none();
                 }
@@ -1599,21 +1655,28 @@ impl App {
             }
 
             // Shared tools
-            Message::EnginesDetected(res) => match res {
-                Ok((list, synced_jobs)) => {
-                    self.engines = list;
-                    for sj in synced_jobs {
-                        if let Some(local) = self.jobs.iter_mut().find(|j| j.id == sj.id) {
-                            local.engine_ready = sj.engine_ready;
+            Message::EnginesDetected { seq, res } => {
+                if seq != self.engines_seq {
+                    return Task::none();
+                }
+                match res {
+                    Ok((list, synced_jobs)) => {
+                        self.engines = list;
+                        for sj in synced_jobs {
+                            if let Some(local) = self.jobs.iter_mut().find(|j| j.id == sj.id) {
+                                if local.engine == sj.engine {
+                                    local.engine_ready = sj.engine_ready;
+                                }
+                            }
                         }
+                        Task::none()
                     }
-                    Task::none()
+                    Err(e) => {
+                        self.conv_error = Some(e);
+                        Task::none()
+                    }
                 }
-                Err(e) => {
-                    self.conv_error = Some(e);
-                    Task::none()
-                }
-            },
+            }
             Message::InstallEngine(name) => {
                 if self.installing_tool.is_some() {
                     return Task::none();
@@ -1624,50 +1687,95 @@ impl App {
                     name
                 };
                 self.installing_tool = Some(canonical.clone());
-                self.tool_install_progress = 0.0;
-                self.tool_install_stage = format!("Preparing {}...", canonical);
+                self.tool_install_progress = -1.0;
+                self.tool_install_stage = "Preparing...".into();
                 self.conv_error = None;
+                let cancel = converter::begin_tool_install_token();
                 let core = Arc::clone(&self.core);
                 Task::perform(
-                    converter::install_tool_local(core, canonical),
+                    converter::install_tool_local(core, canonical, cancel),
                     Message::ToolInstalled,
                 )
+            }
+            Message::CancelToolInstall => {
+                converter::cancel_tool_install();
+                self.tool_install_progress = -1.0;
+                self.tool_install_stage = "Cancelling...".into();
+                Task::none()
             }
             Message::ToolInstalled(res) => {
                 self.installing_tool = None;
                 self.tool_install_progress = 0.0;
                 self.tool_install_stage.clear();
                 if let Err(e) = res {
-                    self.conv_error = Some(e);
+                    if e != "Cancelled" {
+                        self.conv_error = Some(e);
+                    }
                 }
+                self.engines_seq = self.engines_seq.wrapping_add(1);
+                let seq = self.engines_seq;
                 let core = Arc::clone(&self.core);
                 Task::perform(
                     converter::detect_engines_and_sync(core),
-                    Message::EnginesDetected,
+                    move |res| Message::EnginesDetected { seq, res },
                 )
             }
 
             // Converter
             Message::PickConverterFiles => {
+                if self.conv_picking {
+                    return Task::none();
+                }
+                self.conv_picking = true;
                 let core = Arc::clone(&self.core);
                 Task::perform(
                     converter::pick_converter_files(core),
-                    Message::ConverterFilesAdded,
+                    |res| Message::ConverterFilesAdded {
+                        from_picker: true,
+                        res,
+                    },
                 )
             }
-            Message::ConverterFilesAdded(res) => match res {
-                Ok(added) => {
-                    self.conv_error = None;
-                    for job in added.into_iter().rev() {
-                        self.upsert_job(job);
+            Message::ConverterFilesAdded { from_picker, res } => {
+                if from_picker {
+                    self.conv_picking = false;
+                }
+                match res {
+                    Ok(report) => {
+                        if !report.added.is_empty() {
+                            self.conv_error = None;
+                        }
+                        let mut notes = Vec::new();
+                        if report.skipped_duplicates > 0 {
+                            notes.push(format!(
+                                "{} duplicate{} skipped",
+                                report.skipped_duplicates,
+                                if report.skipped_duplicates == 1 { "" } else { "s" }
+                            ));
+                        }
+                        if report.skipped_unsupported > 0 {
+                            notes.push(format!(
+                                "{} unsupported skipped",
+                                report.skipped_unsupported
+                            ));
+                        }
+                        if report.hit_cap {
+                            notes.push("max 200 files per batch".into());
+                        }
+                        if from_picker || !notes.is_empty() {
+                            self.conv_drop_note = (!notes.is_empty()).then(|| notes.join(" · "));
+                        }
+                        for job in report.added {
+                            self.upsert_job(job);
+                        }
+                        Task::none()
                     }
-                    Task::none()
+                    Err(e) => {
+                        self.conv_error = Some(e);
+                        Task::none()
+                    }
                 }
-                Err(e) => {
-                    self.conv_error = Some(e);
-                    Task::none()
-                }
-            },
+            }
             Message::SetConverterTarget { id, target } => {
                 let core = Arc::clone(&self.core);
                 Task::perform(
@@ -1677,8 +1785,43 @@ impl App {
             }
             Message::ConverterTargetUpdated(res) => match res {
                 Ok(job) => {
+                    let current = hustfy_lib::state::lock_unpoison(&self.core.converter_jobs)
+                        .iter()
+                        .find(|j| j.id == job.id)
+                        .cloned();
+                    if let Some(live) = current {
+                        self.conv_error = None;
+                        self.upsert_job(live);
+                    }
+                    Task::none()
+                }
+                Err(e) => {
+                    if e != "Job not found" {
+                        self.conv_error = Some(e);
+                    }
+                    Task::none()
+                }
+            },
+            Message::SetAllConverterTargets(target) => {
+                let core = Arc::clone(&self.core);
+                Task::perform(
+                    converter::set_all_converter_targets(core, target),
+                    Message::AllConverterTargetsUpdated,
+                )
+            }
+            Message::AllConverterTargetsUpdated(res) => match res {
+                Ok(updated) => {
+                    let live_map: HashMap<String, ConverterJob> =
+                        hustfy_lib::state::lock_unpoison(&self.core.converter_jobs)
+                            .iter()
+                            .map(|j| (j.id.clone(), j.clone()))
+                            .collect();
+                    for job in updated {
+                        if let Some(live) = live_map.get(&job.id) {
+                            self.upsert_job(live.clone());
+                        }
+                    }
                     self.conv_error = None;
-                    self.upsert_job(job);
                     Task::none()
                 }
                 Err(e) => {
@@ -1695,11 +1838,14 @@ impl App {
             }
             Message::ConvertJobStarted(res) => {
                 if let Err(e) = res {
-                    self.conv_error = Some(e);
+                    if e != "Job not found" {
+                        self.conv_error = Some(e);
+                    }
                 }
                 Task::none()
             }
             Message::ConvertAllJobs => {
+                self.conv_drop_note = None;
                 let core = Arc::clone(&self.core);
                 Task::perform(
                     converter::convert_all_jobs(core),
@@ -1718,8 +1864,14 @@ impl App {
                 Task::none()
             }
             Message::ClearDoneConverterJobs => {
+                self.conv_drop_note = None;
                 converter::clear_done_converter_jobs(&self.core);
-                self.jobs.retain(|j| j.status != "done");
+                let live_ids: HashSet<String> =
+                    hustfy_lib::state::lock_unpoison(&self.core.converter_jobs)
+                        .iter()
+                        .map(|j| j.id.clone())
+                        .collect();
+                self.jobs.retain(|j| live_ids.contains(&j.id));
                 Task::none()
             }
 
@@ -3185,60 +3337,114 @@ impl App {
     }
 
     fn view_converter(&self, p: theme::Palette) -> Element<'_, Message> {
-        let drop_zone = container(
-            column![
-                icons::upload(20.0, if self.drag_hover { p.text } else { p.muted }),
-                text(if self.drag_hover {
-                    "Release to add files"
-                } else {
-                    "Drop files here to convert locally"
-                })
-                .size(14.0)
-                .color(p.text),
-                space::vertical().height(4),
-                button(text("Choose Files").size(12.5))
-                    .on_press(Message::PickConverterFiles)
-                    .padding(Padding::from([8, 18]))
-                    .style(theme::primary_btn_style(p)),
-            ]
-            .spacing(8)
-            .align_x(Alignment::Center),
-        )
-        .padding(Padding::from([28, 20]))
-        .width(Length::Fill)
-        .center_x(Length::Fill)
-        .style(theme::dropzone_style(p, self.drag_hover));
+        let mut drop_col = column![
+            icons::upload(20.0, if self.drag_hover { p.text } else { p.muted }),
+            text(if self.drag_hover {
+                "Release to add files"
+            } else {
+                "Drop files here to convert locally"
+            })
+            .size(14.0)
+            .color(p.text),
+        ]
+        .spacing(8)
+        .align_x(Alignment::Center);
+        if self.jobs.is_empty() && !self.drag_hover {
+            drop_col = drop_col.push(
+                text("Images · Video & Audio · PDF & Office · Data · Archives")
+                    .size(11.5)
+                    .color(p.muted),
+            );
+        }
+        drop_col = drop_col.push(space::vertical().height(4)).push(
+            button(text("Choose Files").size(12.5))
+                .on_press_maybe((!self.conv_picking).then_some(Message::PickConverterFiles))
+                .padding(Padding::from([8, 18]))
+                .style(theme::primary_btn_style(p)),
+        );
+
+        let drop_box = container(drop_col)
+            .padding(Padding::from([26, 20]))
+            .width(Length::Fill)
+            .center_x(Length::Fill)
+            .style(theme::dropzone_style(p, self.drag_hover));
+        let drop_zone: Element<'_, Message> = if self.conv_picking {
+            drop_box.into()
+        } else {
+            mouse_area(drop_box)
+                .on_press(Message::PickConverterFiles)
+                .interaction(iced::mouse::Interaction::Pointer)
+                .into()
+        };
 
         let ready_count = self
             .jobs
             .iter()
             .filter(|j| j.status == "ready" && j.engine_ready)
             .count();
+        let done_count = self.jobs.iter().filter(|j| j.status == "done").count();
 
-        let summary_bar = row![
-            text(format!(
-                "{} file{} · {} ready",
-                self.jobs.len(),
-                if self.jobs.len() == 1 { "" } else { "s" },
-                ready_count
-            ))
-            .size(12.0)
-            .color(p.muted),
-            space::horizontal(),
-            button(text("Clear done").size(12.0))
-                .on_press(Message::ClearDoneConverterJobs)
-                .padding(Padding::from([6, 10]))
-                .style(theme::ghost_btn_style(p)),
-            button(text("Convert All").size(12.5))
-                .on_press_maybe((ready_count > 0).then_some(Message::ConvertAllJobs))
-                .padding(Padding::from([7, 14]))
-                .style(theme::primary_btn_style(p)),
-        ]
+        // Offer batch target picker when 2+ non-active jobs share a compatible target format.
+        let mut target_counts: HashMap<&str, usize> = HashMap::new();
+        let mut target_order: Vec<&str> = Vec::new();
+        for job in &self.jobs {
+            if matches!(job.status.as_str(), "converting" | "queued" | "done") {
+                continue;
+            }
+            for t in &job.targets {
+                let entry = target_counts.entry(t.as_str()).or_insert(0);
+                if *entry == 0 {
+                    target_order.push(t.as_str());
+                }
+                *entry += 1;
+            }
+        }
+        let batch_targets: Vec<String> = target_order
+            .into_iter()
+            .filter(|t| target_counts.get(t).copied().unwrap_or(0) >= 2)
+            .map(|t| t.to_uppercase())
+            .collect();
+
+        let mut summary_bar = row![text(format!(
+            "{} file{} · {} ready",
+            self.jobs.len(),
+            if self.jobs.len() == 1 { "" } else { "s" },
+            ready_count
+        ))
+        .size(12.0)
+        .color(p.muted)]
         .spacing(8)
         .align_y(Alignment::Center);
+        summary_bar = summary_bar.push(space::horizontal());
+        if !batch_targets.is_empty() {
+            summary_bar = summary_bar.push(
+                pick_list(batch_targets, None::<String>, |upper| {
+                    Message::SetAllConverterTargets(upper.to_ascii_lowercase())
+                })
+                .placeholder("All to...")
+                .text_size(12.0)
+                .padding(Padding::from([5, 10]))
+                .width(106)
+                .style(theme::pick_style(p))
+                .menu_style(theme::menu_style(p)),
+            );
+        }
+        summary_bar = summary_bar
+            .push(
+                button(text("Clear done").size(12.0))
+                    .on_press_maybe((done_count > 0).then_some(Message::ClearDoneConverterJobs))
+                    .padding(Padding::from([6, 10]))
+                    .style(theme::ghost_btn_style(p)),
+            )
+            .push(
+                button(text("Convert All").size(12.5))
+                    .on_press_maybe((ready_count > 0).then_some(Message::ConvertAllJobs))
+                    .padding(Padding::from([7, 14]))
+                    .style(theme::primary_btn_style(p)),
+            );
 
         let mut content = Column::new()
-            .spacing(14)
+            .spacing(12)
             .width(Length::Fill)
             .height(Length::Fill);
         content = content.push(drop_zone);
@@ -3248,7 +3454,11 @@ impl App {
                 container(
                     row![
                         icons::alert(14.0, p.error_fg),
-                        text(err.as_str()).size(12.0).color(p.error_fg).width(Length::Fill),
+                        text(err.as_str())
+                            .size(12.0)
+                            .color(p.error_fg)
+                            .width(Length::Fill)
+                            .wrapping(text::Wrapping::WordOrGlyph),
                         button(icons::close(11.0, p.error_fg))
                             .on_press(Message::DismissConvError)
                             .padding(Padding::from([2, 4]))
@@ -3264,11 +3474,21 @@ impl App {
         }
 
         content = content.push(summary_bar);
+        if let Some(note) = &self.conv_drop_note {
+            content = content.push(text(note.as_str()).size(11.5).color(p.muted));
+        }
 
         if !self.jobs.is_empty() {
+            let mut name_counts: HashMap<&str, usize> = HashMap::new();
+            for j in &self.jobs {
+                *name_counts.entry(j.name.as_str()).or_insert(0) += 1;
+            }
+            let content_w = self.viewport_width - 232.0 - 1.0 - 52.0;
+            let narrow = content_w < 680.0;
             let mut list = Column::new().spacing(8).width(Length::Fill);
             for job in &self.jobs {
-                list = list.push(self.view_converter_job(job, p));
+                let show_parent = name_counts.get(job.name.as_str()).copied().unwrap_or(0) > 1;
+                list = list.push(self.view_converter_job(job, p, show_parent, narrow));
             }
             content = content.push(
                 scrollable(list)
@@ -3280,36 +3500,51 @@ impl App {
             content = content.push(space::vertical().height(Length::Fill));
         }
 
-        // Show install progress for Office/LibreOffice/FFmpeg; show LibreOffice hint when Office is missing.
+        // Show install progress for LibreOffice/FFmpeg with cancel button, or Office hint when missing.
         if let Some(ref tool) = self.installing_tool {
-            let note = row![
-                space::horizontal(),
-                text(format!(
+            let label = if self.tool_install_progress >= 0.0 {
+                format!(
                     "{} · {} {:.0}%",
                     tool,
                     self.tool_install_stage,
                     self.tool_install_progress.clamp(0.0, 100.0)
-                ))
-                .size(11.0)
-                .color(p.muted),
-            ]
-            .width(Length::Fill);
-            content = content.push(note);
-        } else if !self.office_ready() {
+                )
+            } else {
+                format!("{} · {}", tool, self.tool_install_stage)
+            };
+            let mut bar = row![space::horizontal(), text(label).size(11.0).color(p.muted)]
+                .spacing(8)
+                .align_y(Alignment::Center)
+                .width(Length::Fill);
+            if self.tool_install_progress >= 0.0 {
+                bar = bar.push(
+                    container(
+                        progress_bar(0.0..=100.0, self.tool_install_progress.clamp(0.0, 100.0))
+                            .girth(4)
+                            .style(theme::progress_style(p)),
+                    )
+                    .width(106),
+                );
+            }
+            let cancelling = self.tool_install_stage == "Cancelling...";
+            bar = bar.push(
+                button(text("Cancel").size(11.0).color(p.muted))
+                    .on_press_maybe((!cancelling).then_some(Message::CancelToolInstall))
+                    .padding(Padding::from([2, 8]))
+                    .style(theme::ghost_btn_style(p)),
+            );
+            content = content.push(bar);
+        } else if let Some(hint) = self.office_hint_label() {
             let note = row![
                 space::horizontal(),
-                button(
-                    text("MS Office not detected · Install LibreOffice")
-                        .size(11.0)
-                        .color(p.muted),
-                )
-                .on_press_maybe(
-                    self.installing_tool
-                        .is_none()
-                        .then(|| Message::InstallEngine("Office".into())),
-                )
-                .padding(Padding::from([3, 8]))
-                .style(theme::ghost_btn_style(p)),
+                button(text(hint).size(11.0).color(p.muted))
+                    .on_press_maybe(
+                        self.installing_tool
+                            .is_none()
+                            .then(|| Message::InstallEngine("Office".into())),
+                    )
+                    .padding(Padding::from([3, 8]))
+                    .style(theme::ghost_btn_style(p)),
             ]
             .width(Length::Fill);
             content = content.push(note);
@@ -3322,8 +3557,11 @@ impl App {
         &'a self,
         job: &'a ConverterJob,
         p: theme::Palette,
+        show_parent: bool,
+        narrow: bool,
     ) -> Element<'a, Message> {
         let id_for_pick = job.id.clone();
+        let is_active = matches!(job.status.as_str(), "converting" | "queued");
         let is_deleted = job.status == "done"
             && !job.output_path.is_empty()
             && self.missing_paths.contains(&job.output_path);
@@ -3333,7 +3571,7 @@ impl App {
         let action_btn: Element<'_, Message> = match job.status.as_str() {
             "converting" => {
                 let label = match job.progress {
-                    Some(pct) => format!("Converting... {:.0}%", pct.clamp(0.0, 99.9)),
+                    Some(pct) => format!("Converting... {:.0}%", pct.floor().clamp(0.0, 99.0)),
                     None => "Converting...".into(),
                 };
                 row![
@@ -3393,15 +3631,26 @@ impl App {
             .spacing(8)
             .align_y(Alignment::Center)
             .into(),
-            _ if !job.engine_ready => button(text("Install").size(12.0))
-                .on_press_maybe(
-                    self.installing_tool
-                        .is_none()
-                        .then(|| Message::InstallEngine(job.engine.clone())),
+            _ if !job.engine_ready => {
+                let tip = if job.engine == "Office" {
+                    "Download LibreOffice locally"
+                } else {
+                    "Download FFmpeg locally"
+                };
+                icon_tooltip(
+                    button(text("Install").size(12.0))
+                        .on_press_maybe(
+                            self.installing_tool
+                                .is_none()
+                                .then(|| Message::InstallEngine(job.engine.clone())),
+                        )
+                        .padding(Padding::from([6, 12]))
+                        .style(theme::secondary_btn_style(p)),
+                    tip,
+                    p,
+                    tooltip::Position::Top,
                 )
-                .padding(Padding::from([6, 12]))
-                .style(theme::secondary_btn_style(p))
-                .into(),
+            }
             _ => button(text("Convert").size(12.0))
                 .on_press(Message::StartConvertJob(job.id.clone()))
                 .padding(Padding::from([6, 12]))
@@ -3409,66 +3658,123 @@ impl App {
                 .into(),
         };
 
-        let meta_row = row![text(format!(
-            "{} · {}",
-            format_bytes(job.size_bytes),
-            job.category
-        ))
-        .size(11.5)
-        .color(p.muted)]
+        let mut meta_parts = format!("{} · {}", format_bytes(job.size_bytes), job.category);
+        if show_parent {
+            if let Some(parent_name) = std::path::Path::new(&job.input_path)
+                .parent()
+                .and_then(|d| d.file_name())
+                .and_then(|n| n.to_str())
+            {
+                meta_parts = format!("{} · {}", meta_parts, parent_name);
+            }
+        }
+        if job.status == "done" && !is_deleted {
+            if let Some(note) = &job.quality_note {
+                if !note.is_empty() {
+                    meta_parts = format!("{} · {}", meta_parts, note);
+                }
+            }
+        }
+        let meta_row = row![text(meta_parts)
+            .size(11.5)
+            .color(p.muted)
+            .wrapping(text::Wrapping::WordOrGlyph)]
         .spacing(8)
         .align_y(Alignment::Center);
 
-        let target_widget: Element<'_, Message> =
-            if matches!(job.status.as_str(), "converting" | "queued") {
-                container(text(job.to_ext.to_uppercase()).size(12.0).color(p.muted))
-                    .padding(Padding::from([6, 10]))
-                    .width(92)
-                    .style(theme::card_style(p))
-                    .into()
-            } else {
-                pick_list(target_options, selected_target, move |upper| {
-                    Message::SetConverterTarget {
-                        id: id_for_pick.clone(),
-                        target: upper.to_ascii_lowercase(),
-                    }
-                })
-                .text_size(12.0)
+        let target_widget: Element<'_, Message> = if is_active {
+            container(text(job.to_ext.to_uppercase()).size(12.0).color(p.muted))
                 .padding(Padding::from([6, 10]))
                 .width(92)
-                .style(theme::pick_style(p))
-                .menu_style(theme::menu_style(p))
+                .style(theme::card_style(p))
                 .into()
-            };
+        } else {
+            pick_list(target_options, selected_target, move |upper| {
+                Message::SetConverterTarget {
+                    id: id_for_pick.clone(),
+                    target: upper.to_ascii_lowercase(),
+                }
+            })
+            .text_size(12.0)
+            .padding(Padding::from([6, 10]))
+            .width(92)
+            .style(theme::pick_style(p))
+            .menu_style(theme::menu_style(p))
+            .into()
+        };
 
-        let main_row = row![
-            column![
-                text(job.name.as_str())
-                    .size(13.0)
-                    .color(if is_deleted { p.muted } else { p.text })
-                    .wrapping(text::Wrapping::WordOrGlyph),
-                meta_row
-            ]
-            .spacing(3)
-            .width(Length::Fill),
-            text("to").size(12.0).color(p.muted),
-            target_widget,
-            action_btn,
+        let remove_btn = icon_tooltip(
             button(icons::close(12.0, p.muted))
                 .on_press(Message::RemoveConverterJob(job.id.clone()))
                 .padding(Padding::from([6, 8]))
                 .style(theme::ghost_btn_style(p)),
-        ]
-        .spacing(10)
-        .align_y(Alignment::Center);
+            if is_active { "Cancel & remove" } else { "Remove" },
+            p,
+            tooltip::Position::Top,
+        );
 
-        let mut card = column![main_row].spacing(8).width(Length::Fill);
+        let info_col = column![
+            text(job.name.as_str())
+                .size(13.0)
+                .color(if is_deleted { p.muted } else { p.text })
+                .wrapping(text::Wrapping::WordOrGlyph),
+            meta_row
+        ]
+        .spacing(3)
+        .width(Length::Fill);
+
+        let mut card = Column::new().spacing(8).width(Length::Fill);
+        if narrow {
+            card = card.push(
+                row![info_col, remove_btn]
+                    .spacing(10)
+                    .align_y(Alignment::Center),
+            );
+            card = card.push(
+                row![
+                    text("to").size(12.0).color(p.muted),
+                    target_widget,
+                    space::horizontal(),
+                    action_btn,
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            );
+        } else {
+            card = card.push(
+                row![
+                    info_col,
+                    text("to").size(12.0).color(p.muted),
+                    target_widget,
+                    action_btn,
+                    remove_btn,
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+            );
+        }
+
+        if job.status == "converting" {
+            if let Some(pct) = job.progress {
+                card = card.push(
+                    progress_bar(0.0..=100.0, pct.clamp(0.0, 99.0))
+                        .girth(3)
+                        .style(theme::progress_style(p)),
+                );
+            }
+        }
         if let Some(err) = &job.error {
             card = card.push(
-                container(text(err.as_str()).size(11.5).color(p.error_fg))
-                    .padding(Padding::from([6, 10]))
-                    .width(Length::Fill)
-                    .style(theme::error_box_style(p)),
+                container(
+                    text(err.as_str())
+                        .size(11.5)
+                        .color(p.error_fg)
+                        .width(Length::Fill)
+                        .wrapping(text::Wrapping::WordOrGlyph),
+                )
+                .padding(Padding::from([6, 10]))
+                .width(Length::Fill)
+                .style(theme::error_box_style(p)),
             );
         }
 

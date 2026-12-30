@@ -294,16 +294,20 @@ pub fn verify_sha256_file(path: &Path, expected: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Copies stream bytes up to `*remaining`, rejecting oversized archives (Zip/Gzip bombs).
-pub fn copy_bounded<R: Read, W: Write>(
+/// Copies stream bytes up to `*remaining` with optional cooperative cancel, rejecting oversized archives.
+pub fn copy_bounded_cancel<R: Read, W: Write>(
     reader: &mut R,
     writer: &mut W,
     remaining: &mut u64,
     limit_label: &str,
+    cancel: Option<&Arc<AtomicBool>>,
 ) -> Result<u64, String> {
     let mut buf = [0u8; 65536];
     let mut copied = 0u64;
     loop {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err("Cancelled".into());
+        }
         let n = reader
             .read(&mut buf)
             .map_err(|e| format!("Read error during extraction: {}", e))?;
@@ -320,6 +324,39 @@ pub fn copy_bounded<R: Read, W: Write>(
         copied += n as u64;
     }
     Ok(copied)
+}
+
+/// Copies stream bytes up to `*remaining`, rejecting oversized archives (Zip/Gzip bombs).
+pub fn copy_bounded<R: Read, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    remaining: &mut u64,
+    limit_label: &str,
+) -> Result<u64, String> {
+    copy_bounded_cancel(reader, writer, remaining, limit_label, None)
+}
+
+/// Reads a subprocess stderr stream while retaining only the last `max_bytes` bytes.
+pub fn read_stderr_tail<R: Read>(mut reader: R, max_bytes: usize) -> Vec<u8> {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                if buf.len() > max_bytes.saturating_mul(2) {
+                    let keep_from = buf.len() - max_bytes;
+                    buf.drain(..keep_from);
+                }
+            }
+        }
+    }
+    if buf.len() > max_bytes {
+        let keep_from = buf.len() - max_bytes;
+        buf.drain(..keep_from);
+    }
+    buf
 }
 
 /// Runs a subprocess with a wall-clock timeout, optional cooperative cancel flag,
@@ -350,13 +387,10 @@ pub fn run_command_with_timeout_cancel(
             buf
         })
     });
-    let err_reader = child.stderr.take().map(|mut s| {
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = s.read_to_end(&mut buf);
-            buf
-        })
-    });
+    let err_reader = child
+        .stderr
+        .take()
+        .map(|s| std::thread::spawn(move || read_stderr_tail(s, 65_536)));
 
     let deadline = Instant::now() + timeout;
     let status = loop {
@@ -491,6 +525,11 @@ pub fn find_binary_in_roots(name: &str, roots: &[PathBuf]) -> Option<PathBuf> {
                 root.join("ffmpeg").join("bin").join("ffmpeg.exe"),
                 root.join("ffmpeg.exe"),
             ],
+            "ffprobe" => vec![
+                root.join("ffmpeg").join("ffprobe.exe"),
+                root.join("ffmpeg").join("bin").join("ffprobe.exe"),
+                root.join("ffprobe.exe"),
+            ],
             "yt-dlp" => vec![
                 root.join("yt-dlp").join("yt-dlp.exe"),
                 root.join("yt-dlp.exe"),
@@ -557,6 +596,21 @@ pub fn find_binary(name: &str) -> Option<PathBuf> {
                 return Some(p);
             }
             return find_in_winget_packages("ffmpeg.exe", "ffmpeg", 5);
+        }
+        "ffprobe" => {
+            if let Some(ff) = find_binary("ffmpeg") {
+                if let Some(parent) = ff.parent() {
+                    let sib = parent.join(&exe);
+                    if sib.is_file() {
+                        return Some(sib);
+                    }
+                }
+            }
+            extra.push(PathBuf::from(r"C:\ffmpeg\bin\ffprobe.exe"));
+            if let Some(p) = extra.into_iter().find(|p| p.is_file()) {
+                return Some(p);
+            }
+            return find_in_winget_packages("ffprobe.exe", "ffmpeg", 5);
         }
         "libreoffice" | "soffice" => {
             extra.push(PathBuf::from(r"C:\Program Files\LibreOffice\program\soffice.exe"));
@@ -803,21 +857,7 @@ pub struct AppCore {
     pub events: EventTx,
 }
 
-pub fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    let tmp = PathBuf::from(format!(
-        "{}.{}.{}.tmp",
-        path.display(),
-        std::process::id(),
-        uuid::Uuid::new_v4().simple()
-    ));
-    {
-        let mut f = File::create(&tmp).map_err(|e| e.to_string())?;
-        f.write_all(bytes).map_err(|e| e.to_string())?;
-        f.sync_all().map_err(|e| e.to_string())?;
-    }
+pub fn replace_file_atomic(tmp: &Path, dst: &Path) -> Result<(), String> {
     #[cfg(windows)]
     {
         use std::os::windows::ffi::OsStrExt;
@@ -828,7 +868,7 @@ pub fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
         const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
         const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
         let src_w: Vec<u16> = tmp.as_os_str().encode_wide().chain(Some(0)).collect();
-        let dst_w: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        let dst_w: Vec<u16> = dst.as_os_str().encode_wide().chain(Some(0)).collect();
         let ok = unsafe {
             MoveFileExW(
                 src_w.as_ptr(),
@@ -838,15 +878,39 @@ pub fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
         };
         if ok == 0 {
             let err = io::Error::last_os_error();
-            let _ = fs::remove_file(&tmp);
-            return Err(format!("Atomic write failed: {}", err));
+            let _ = fs::remove_file(tmp);
+            return Err(format!("Atomic replace failed: {}", err));
         }
         Ok(())
     }
     #[cfg(not(windows))]
     {
-        fs::rename(&tmp, path).map_err(|e| e.to_string())
+        if let Err(e) = fs::rename(tmp, dst) {
+            let _ = fs::remove_file(tmp);
+            return Err(e.to_string());
+        }
+        Ok(())
     }
+}
+
+pub fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let tmp = PathBuf::from(format!(
+        "{}.{}.{}.tmp",
+        path.display(),
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    ));
+    {
+        let mut f = File::create(&tmp).map_err(|e| e.to_string())?;
+        if let Err(e) = f.write_all(bytes).and_then(|_| f.sync_all()) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e.to_string());
+        }
+    }
+    replace_file_atomic(&tmp, path)
 }
 
 impl AppCore {

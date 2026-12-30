@@ -25,7 +25,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
@@ -105,7 +105,6 @@ pub fn detect_ms_office() -> OfficeApps {
         r"Microsoft Office\root\Office16",
         r"Microsoft Office\Office16",
         r"Microsoft Office\Office15",
-        r"Microsoft Office\Office14",
     ];
     for root in roots.into_iter().flatten() {
         for sub in subdirs {
@@ -142,6 +141,10 @@ pub fn office_ready_for_ext(office: &OfficeApps, from_ext: &str) -> bool {
 }
 
 pub fn detect_engines_sync() -> Vec<EngineStatus> {
+    detect_engines_with_office().0
+}
+
+fn detect_engines_with_office() -> (Vec<EngineStatus>, OfficeApps) {
     let office = detect_ms_office();
     let libre = find_binary("soffice");
     let ffmpeg = find_binary("ffmpeg");
@@ -158,9 +161,14 @@ pub fn detect_engines_sync() -> Vec<EngineStatus> {
             installable: false,
         }
     } else if let Some(lo) = libre {
+        let label = if office.any() {
+            "MS Office + LibreOffice"
+        } else {
+            "LibreOffice"
+        };
         EngineStatus {
             name: "Office".into(),
-            display_name: "LibreOffice".into(),
+            display_name: label.into(),
             ready: true,
             path: Some(lo.to_string_lossy().to_string()),
             installable: false,
@@ -185,7 +193,7 @@ pub fn detect_engines_sync() -> Vec<EngineStatus> {
         }
     };
 
-    vec![
+    let statuses = vec![
         EngineStatus {
             name: "Rust Native".into(),
             display_name: "Rust Native".into(),
@@ -201,31 +209,117 @@ pub fn detect_engines_sync() -> Vec<EngineStatus> {
             path: ffmpeg.as_ref().map(|p| p.to_string_lossy().to_string()),
             installable: ffmpeg.is_none(),
         },
-    ]
+    ];
+    (statuses, office)
 }
 
-type EnginesCache = OnceLock<Mutex<Option<(Instant, Vec<EngineStatus>)>>>;
+type EnginesCache = OnceLock<Mutex<Option<(Instant, Vec<EngineStatus>, OfficeApps)>>>;
 static ENGINES_CACHE: EnginesCache = OnceLock::new();
+static ENGINES_CACHE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static CONV_ACTIVE_WORKERS: AtomicUsize = AtomicUsize::new(0);
+static TOOL_INSTALL_CANCEL: OnceLock<Mutex<Option<Arc<AtomicBool>>>> = OnceLock::new();
+
+pub fn active_worker_count() -> usize {
+    CONV_ACTIVE_WORKERS.load(Ordering::Acquire)
+}
+
+pub fn begin_tool_install_token() -> Arc<AtomicBool> {
+    let flag = Arc::new(AtomicBool::new(false));
+    *crate::state::lock_unpoison(TOOL_INSTALL_CANCEL.get_or_init(|| Mutex::new(None))) =
+        Some(Arc::clone(&flag));
+    flag
+}
+
+pub fn is_tool_install_active() -> bool {
+    TOOL_INSTALL_CANCEL
+        .get()
+        .is_some_and(|m| crate::state::lock_unpoison(m).is_some())
+}
+
+pub fn cancel_tool_install() {
+    if let Some(m) = TOOL_INSTALL_CANCEL.get() {
+        if let Some(flag) = crate::state::lock_unpoison(m).as_ref() {
+            flag.store(true, Ordering::Release);
+        }
+    }
+}
+
+struct WorkerGuard;
+impl Drop for WorkerGuard {
+    fn drop(&mut self) {
+        CONV_ACTIVE_WORKERS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+struct InstallCancelGuard(Arc<AtomicBool>);
+impl Drop for InstallCancelGuard {
+    fn drop(&mut self) {
+        if let Some(m) = TOOL_INSTALL_CANCEL.get() {
+            let mut guard = crate::state::lock_unpoison(m);
+            if guard.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &self.0)) {
+                *guard = None;
+            }
+        }
+    }
+}
+
+struct TempFileGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn sibling_tmp_path(dst: &Path) -> PathBuf {
+    let dir = dst.parent().unwrap_or_else(|| Path::new("."));
+    let ext = dst.extension().and_then(|s| s.to_str()).unwrap_or("tmp");
+    dir.join(format!(".hustfy-{}.{}", Uuid::new_v4().simple(), ext))
+}
 
 pub fn invalidate_engines_cache() {
+    ENGINES_CACHE_GEN.fetch_add(1, Ordering::AcqRel);
     if let Some(m) = ENGINES_CACHE.get() {
         *m.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 }
 
-pub fn detect_engines_cached_sync() -> Vec<EngineStatus> {
+fn detect_engines_cached_pair() -> (Vec<EngineStatus>, OfficeApps) {
     let cell = ENGINES_CACHE.get_or_init(|| Mutex::new(None));
-    {
+    let gen = {
         let guard = cell.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((at, ref cached)) = *guard {
+        if let Some((at, ref cached, ref office)) = *guard {
             if at.elapsed() < Duration::from_secs(60) {
-                return cached.clone();
+                return (cached.clone(), office.clone());
             }
         }
+        ENGINES_CACHE_GEN.load(Ordering::Acquire)
+    };
+    let (fresh, office) = detect_engines_with_office();
+    let mut guard = cell.lock().unwrap_or_else(|e| e.into_inner());
+    // Don't let an older scan overwrite a cache invalidated mid-flight (e.g. after ToolInstalled).
+    if ENGINES_CACHE_GEN.load(Ordering::Acquire) == gen {
+        *guard = Some((Instant::now(), fresh.clone(), office.clone()));
     }
-    let fresh = detect_engines_sync();
-    *cell.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), fresh.clone()));
-    fresh
+    (fresh, office)
+}
+
+pub fn detect_engines_cached_sync() -> Vec<EngineStatus> {
+    detect_engines_cached_pair().0
 }
 
 pub async fn detect_engines() -> Result<Vec<EngineStatus>, String> {
@@ -238,8 +332,7 @@ pub async fn detect_engines_and_sync(
     core: Arc<AppCore>,
 ) -> Result<(Vec<EngineStatus>, Vec<ConverterJob>), String> {
     tokio::task::spawn_blocking(move || {
-        let statuses = detect_engines_cached_sync();
-        let office = detect_ms_office();
+        let (statuses, office) = detect_engines_cached_pair();
         let office_global = engine_is_ready("Office", &statuses);
         let ff_ready = engine_is_ready("FFmpeg", &statuses);
         let mut guard = crate::state::lock_unpoison(&core.converter_jobs);
@@ -264,17 +357,31 @@ async fn download_to_file_stream(
     url: &str,
     dst: &Path,
     progress: Option<(&EventTx, &str, f32, &str)>,
+    cancel: &Arc<AtomicBool>,
 ) -> Result<(), String> {
     use futures_util::StreamExt;
     use tokio::io::AsyncWriteExt;
 
+    if cancel.load(Ordering::Acquire) {
+        return Err("Cancelled".into());
+    }
     let resp = client
         .get(url)
         .send()
         .await
-        .map_err(|e| format!("Download failed: {}", e))?;
+        .map_err(|e| {
+            if cancel.load(Ordering::Acquire) {
+                "Cancelled".to_string()
+            } else {
+                format!("Download failed: {}", e)
+            }
+        })?;
     if !resp.status().is_success() {
-        return Err(format!("Download returned HTTP {}", resp.status()));
+        return Err(if cancel.load(Ordering::Acquire) {
+            "Cancelled".into()
+        } else {
+            format!("Download returned HTTP {}", resp.status())
+        });
     }
     let total = resp.content_length().unwrap_or(0);
     let mut file = tokio::fs::File::create(dst)
@@ -284,40 +391,107 @@ async fn download_to_file_stream(
     let mut downloaded = 0u64;
     let mut last_emit = Instant::now();
     while let Some(chunk) = stream.next().await {
-        let bytes = chunk.map_err(|e| format!("Stream error: {}", e))?;
+        if cancel.load(Ordering::Acquire) {
+            return Err("Cancelled".into());
+        }
+        let bytes = chunk.map_err(|e| {
+            if cancel.load(Ordering::Acquire) {
+                "Cancelled".to_string()
+            } else {
+                format!("Stream error: {}", e)
+            }
+        })?;
         file.write_all(&bytes)
             .await
             .map_err(|e| format!("Write error: {}", e))?;
         downloaded += bytes.len() as u64;
         if let Some((tx, name, max_pct, stage)) = progress {
-            if last_emit.elapsed() >= Duration::from_millis(180) && total > 0 {
+            if last_emit.elapsed() >= Duration::from_millis(180) {
                 last_emit = Instant::now();
-                let pct = (downloaded as f64 / total as f64 * max_pct as f64)
-                    .clamp(0.0, max_pct as f64) as f32;
-                let _ = tx.send(CoreEvent::ToolInstallProgress {
-                    name: name.to_string(),
-                    progress: pct,
-                    stage: stage.to_string(),
-                });
+                if total > 0 {
+                    let pct = (downloaded as f64 / total as f64 * max_pct as f64)
+                        .clamp(0.0, max_pct as f64) as f32;
+                    let _ = tx.send(CoreEvent::ToolInstallProgress {
+                        name: name.to_string(),
+                        progress: pct,
+                        stage: stage.to_string(),
+                    });
+                } else {
+                    let mb = downloaded as f64 / (1024.0 * 1024.0);
+                    let _ = tx.send(CoreEvent::ToolInstallProgress {
+                        name: name.to_string(),
+                        progress: -1.0,
+                        stage: format!("{} {:.1} MB", stage, mb),
+                    });
+                }
             }
         }
     }
     file.flush()
         .await
         .map_err(|e| format!("Flush error: {}", e))?;
+    file.sync_all()
+        .await
+        .map_err(|e| format!("Sync error: {}", e))?;
     Ok(())
+}
+
+async fn verify_optional_remote_sha256(
+    client: &reqwest::Client,
+    checksum_url: &str,
+    match_filename: Option<&str>,
+    file_path: &Path,
+) -> Result<(), String> {
+    let Ok(resp) = client
+        .get(checksum_url)
+        .timeout(Duration::from_secs(15))
+        .send()
+        .await
+    else {
+        return Ok(());
+    };
+    if !resp.status().is_success() {
+        return Ok(());
+    }
+    let Ok(body) = resp.text().await else {
+        return Ok(());
+    };
+    let expected = body.lines().find_map(|line| {
+        let mut parts = line.split_whitespace();
+        let hash = parts.next()?;
+        if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        match match_filename {
+            None => Some(hash.to_string()),
+            Some(want) => {
+                let fname = parts.next()?.trim_start_matches('*');
+                fname.eq_ignore_ascii_case(want).then(|| hash.to_string())
+            }
+        }
+    });
+    if let Some(hex) = expected {
+        let p = file_path.to_path_buf();
+        tokio::task::spawn_blocking(move || crate::state::verify_sha256_file(&p, &hex))
+            .await
+            .map_err(|e| e.to_string())??;
+    }
+    Ok(())
+}
+
+fn find_href_attr_ci(mut rest: &str) -> Option<(&str, &str)> {
+    let lower = rest.to_ascii_lowercase();
+    let pos = lower.find("href=\"")?;
+    rest = &rest[pos + 6..];
+    let end = rest.find('"')?;
+    Some((&rest[..end], &rest[end + 1..]))
 }
 
 pub fn parse_latest_libreoffice_version(html: &str) -> Option<String> {
     let mut best: Option<((u64, u64, u64), String)> = None;
     let mut rest = html;
-    while let Some(pos) = rest.find("href=\"") {
-        rest = &rest[pos + 6..];
-        let Some(end) = rest.find('"') else {
-            break;
-        };
-        let href = &rest[..end];
-        rest = &rest[end + 1..];
+    while let Some((href, next_rest)) = find_href_attr_ci(rest) {
+        rest = next_rest;
         let Some(ver) = href.strip_suffix('/') else {
             continue;
         };
@@ -340,13 +514,8 @@ pub fn parse_latest_libreoffice_version(html: &str) -> Option<String> {
 
 pub fn parse_libreoffice_msi_name(html: &str) -> Option<String> {
     let mut rest = html;
-    while let Some(pos) = rest.find("href=\"") {
-        rest = &rest[pos + 6..];
-        let Some(end) = rest.find('"') else {
-            break;
-        };
-        let href = &rest[..end];
-        rest = &rest[end + 1..];
+    while let Some((href, next_rest)) = find_href_attr_ci(rest) {
+        rest = next_rest;
         if href.starts_with("LibreOffice_") && href.ends_with("_Win_x86-64.msi") {
             return Some(href.to_string());
         }
@@ -354,55 +523,85 @@ pub fn parse_libreoffice_msi_name(html: &str) -> Option<String> {
     None
 }
 
-pub async fn install_tool_local(core: Arc<AppCore>, name: String) -> Result<String, String> {
+pub async fn install_tool_local(
+    core: Arc<AppCore>,
+    name: String,
+    cancel: Arc<AtomicBool>,
+) -> Result<String, String> {
+    let _cancel_guard = InstallCancelGuard(Arc::clone(&cancel));
+
     let tools_dir = crate::state::resolve_tools_dir(&core.app_data_dir);
     match name.as_str() {
         "yt-dlp" => {
             let dir = tools_dir.join("yt-dlp");
             fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-            let tmp = dir.join("yt-dlp.exe.tmp");
+            let tmp = dir.join(format!("yt-dlp.exe.{}.tmp", Uuid::new_v4().simple()));
+            let mut tmp_guard = TempFileGuard::new(tmp.clone());
             let final_path = dir.join("yt-dlp.exe");
-            let res = download_to_file_stream(
+            download_to_file_stream(
                 &core.http_client,
                 "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe",
                 &tmp,
-                Some((&core.events, "yt-dlp", 100.0, "Downloading yt-dlp...")),
+                Some((&core.events, "yt-dlp", 95.0, "Downloading...")),
+                &cancel,
             )
-            .await;
-            if let Err(e) = res {
-                let _ = fs::remove_file(&tmp);
-                return Err(e);
+            .await?;
+            if cancel.load(Ordering::Acquire) {
+                return Err("Cancelled".into());
             }
-            if final_path.exists() {
-                let _ = fs::remove_file(&final_path);
-            }
-            fs::rename(&tmp, &final_path).map_err(|e| e.to_string())?;
+            verify_optional_remote_sha256(
+                &core.http_client,
+                "https://github.com/yt-dlp/yt-dlp/releases/latest/download/SHA2-256SUMS",
+                Some("yt-dlp.exe"),
+                &tmp,
+            )
+            .await?;
+            crate::state::replace_file_atomic(&tmp, &final_path)?;
+            tmp_guard.disarm();
             Ok(format!("Installed yt-dlp in {}", dir.display()))
         }
         "FFmpeg" => {
             let dir = tools_dir.join("ffmpeg");
             fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-            let zip_tmp = dir.join("ffmpeg-essentials.zip.tmp");
-            let exe_tmp = dir.join("ffmpeg.exe.tmp");
+            let zip_tmp = dir.join(format!("ffmpeg-{}.zip.tmp", Uuid::new_v4().simple()));
+            let _zip_guard = TempFileGuard::new(zip_tmp.clone());
+            let exe_tmp = dir.join(format!("ffmpeg.exe.{}.tmp", Uuid::new_v4().simple()));
+            let mut exe_guard = TempFileGuard::new(exe_tmp.clone());
+            let probe_tmp = dir.join(format!("ffprobe.exe.{}.tmp", Uuid::new_v4().simple()));
+            let mut probe_guard = TempFileGuard::new(probe_tmp.clone());
             let final_path = dir.join("ffmpeg.exe");
-            let res = download_to_file_stream(
+            let probe_final = dir.join("ffprobe.exe");
+
+            download_to_file_stream(
                 &core.http_client,
                 "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip",
                 &zip_tmp,
-                Some((&core.events, "FFmpeg", 90.0, "Downloading FFmpeg...")),
+                Some((&core.events, "FFmpeg", 88.0, "Downloading...")),
+                &cancel,
             )
-            .await;
-            if let Err(e) = res {
-                let _ = fs::remove_file(&zip_tmp);
-                return Err(e);
+            .await?;
+            if cancel.load(Ordering::Acquire) {
+                return Err("Cancelled".into());
             }
+            verify_optional_remote_sha256(
+                &core.http_client,
+                "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip.sha256",
+                None,
+                &zip_tmp,
+            )
+            .await?;
+
+            let _ = core.events.send(CoreEvent::ToolInstallProgress {
+                name: "FFmpeg".into(),
+                progress: 92.0,
+                stage: "Extracting...".into(),
+            });
 
             let zip_path = zip_tmp.clone();
             let extract_tmp = exe_tmp.clone();
-            let probe_tmp = dir.join(format!("ffprobe.exe.{}.tmp", Uuid::new_v4()));
-            let probe_final = dir.join("ffprobe.exe");
             let probe_tmp_c = probe_tmp.clone();
-            let extract_res = tokio::task::spawn_blocking(move || -> Result<bool, String> {
+            let cancel_c = Arc::clone(&cancel);
+            let got_probe = tokio::task::spawn_blocking(move || -> Result<bool, String> {
                 let file = File::open(&zip_path).map_err(|e| e.to_string())?;
                 let mut archive = ZipArchive::new(file)
                     .map_err(|e| format!("Invalid FFmpeg archive: {}", e))?;
@@ -427,55 +626,53 @@ pub async fn install_tool_local(core: Arc<AppCore>, name: String) -> Result<Stri
                 {
                     let mut entry = archive.by_index(idx).map_err(|e| e.to_string())?;
                     let mut out = File::create(&extract_tmp).map_err(|e| e.to_string())?;
-                    crate::state::copy_bounded(&mut entry, &mut out, &mut remaining, "512 MB")?;
-                    out.flush().map_err(|e| e.to_string())?;
+                    crate::state::copy_bounded_cancel(
+                        &mut entry,
+                        &mut out,
+                        &mut remaining,
+                        "512 MB",
+                        Some(&cancel_c),
+                    )?;
+                    out.sync_all().map_err(|e| e.to_string())?;
                 }
                 let mut got_probe = false;
                 if let Some(pidx) = ffprobe_idx {
                     let mut entry = archive.by_index(pidx).map_err(|e| e.to_string())?;
                     let mut out = File::create(&probe_tmp_c).map_err(|e| e.to_string())?;
-                    crate::state::copy_bounded(&mut entry, &mut out, &mut remaining, "512 MB")?;
-                    out.flush().map_err(|e| e.to_string())?;
+                    crate::state::copy_bounded_cancel(
+                        &mut entry,
+                        &mut out,
+                        &mut remaining,
+                        "512 MB",
+                        Some(&cancel_c),
+                    )?;
+                    out.sync_all().map_err(|e| e.to_string())?;
                     got_probe = true;
                 }
                 Ok(got_probe)
             })
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| e.to_string())??;
 
-            let _ = fs::remove_file(&zip_tmp);
-            let got_probe = match extract_res {
-                Ok(v) => v,
-                Err(e) => {
-                    let _ = fs::remove_file(&exe_tmp);
-                    let _ = fs::remove_file(&probe_tmp);
-                    return Err(e);
-                }
-            };
-            if final_path.exists() {
-                let _ = fs::remove_file(&final_path);
+            if cancel.load(Ordering::Acquire) {
+                return Err("Cancelled".into());
             }
-            if let Err(e) = fs::rename(&exe_tmp, &final_path) {
-                let _ = fs::remove_file(&exe_tmp);
-                let _ = fs::remove_file(&probe_tmp);
-                return Err(e.to_string());
-            }
-            if got_probe {
-                if probe_final.exists() {
-                    let _ = fs::remove_file(&probe_final);
-                }
-                if fs::rename(&probe_tmp, &probe_final).is_err() {
-                    let _ = fs::remove_file(&probe_tmp);
-                }
+            crate::state::replace_file_atomic(&exe_tmp, &final_path)?;
+            exe_guard.disarm();
+            if got_probe && crate::state::replace_file_atomic(&probe_tmp, &probe_final).is_ok() {
+                probe_guard.disarm();
             }
             invalidate_engines_cache();
             Ok(format!("Installed FFmpeg in {}", dir.display()))
         }
         "Office" | "LibreOffice" => {
+            if cancel.load(Ordering::Acquire) {
+                return Err("Cancelled".into());
+            }
             let _ = core.events.send(CoreEvent::ToolInstallProgress {
                 name: "LibreOffice".into(),
-                progress: 0.0,
-                stage: "Finding latest LibreOffice...".into(),
+                progress: -1.0,
+                stage: "Finding latest release...".into(),
             });
             let stable_url = "https://download.documentfoundation.org/libreoffice/stable/";
             let stable_html = core
@@ -484,10 +681,25 @@ pub async fn install_tool_local(core: Arc<AppCore>, name: String) -> Result<Stri
                 .timeout(Duration::from_secs(20))
                 .send()
                 .await
-                .map_err(|e| format!("Failed to reach LibreOffice mirror: {}", e))?
+                .map_err(|e| {
+                    if cancel.load(Ordering::Acquire) {
+                        "Cancelled".to_string()
+                    } else {
+                        format!("Failed to reach LibreOffice mirror: {}", e)
+                    }
+                })?
                 .text()
                 .await
-                .map_err(|e| format!("Failed to read LibreOffice mirror: {}", e))?;
+                .map_err(|e| {
+                    if cancel.load(Ordering::Acquire) {
+                        "Cancelled".to_string()
+                    } else {
+                        format!("Failed to read LibreOffice mirror: {}", e)
+                    }
+                })?;
+            if cancel.load(Ordering::Acquire) {
+                return Err("Cancelled".into());
+            }
             let ver = parse_latest_libreoffice_version(&stable_html)
                 .ok_or_else(|| "Could not determine latest LibreOffice version".to_string())?;
 
@@ -498,10 +710,25 @@ pub async fn install_tool_local(core: Arc<AppCore>, name: String) -> Result<Stri
                 .timeout(Duration::from_secs(20))
                 .send()
                 .await
-                .map_err(|e| format!("Failed to list LibreOffice packages: {}", e))?
+                .map_err(|e| {
+                    if cancel.load(Ordering::Acquire) {
+                        "Cancelled".to_string()
+                    } else {
+                        format!("Failed to list LibreOffice packages: {}", e)
+                    }
+                })?
                 .text()
                 .await
-                .map_err(|e| format!("Failed to read LibreOffice packages: {}", e))?;
+                .map_err(|e| {
+                    if cancel.load(Ordering::Acquire) {
+                        "Cancelled".to_string()
+                    } else {
+                        format!("Failed to read LibreOffice packages: {}", e)
+                    }
+                })?;
+            if cancel.load(Ordering::Acquire) {
+                return Err("Cancelled".into());
+            }
             let msi_name = parse_libreoffice_msi_name(&win_html)
                 .ok_or_else(|| format!("Could not find x64 MSI for LibreOffice {}", ver))?;
             let msi_url = format!("{}{}", win_url, msi_name);
@@ -510,33 +737,30 @@ pub async fn install_tool_local(core: Arc<AppCore>, name: String) -> Result<Stri
             fs::create_dir_all(&lo_dir).map_err(|e| e.to_string())?;
             // Keep source MSI outside TARGETDIR so msiexec /a doesn't collide with itself.
             let msi_tmp = std::env::temp_dir().join(format!("hustfy-lo-{}.msi", Uuid::new_v4()));
+            let _msi_guard = TempFileGuard::new(msi_tmp.clone());
 
-            let dl_res = download_to_file_stream(
+            download_to_file_stream(
                 &core.http_client,
                 &msi_url,
                 &msi_tmp,
-                Some((
-                    &core.events,
-                    "LibreOffice",
-                    90.0,
-                    "Downloading LibreOffice...",
-                )),
+                Some((&core.events, "LibreOffice", 90.0, "Downloading...")),
+                &cancel,
             )
-            .await;
-            if let Err(e) = dl_res {
-                let _ = fs::remove_file(&msi_tmp);
-                return Err(e);
+            .await?;
+            if cancel.load(Ordering::Acquire) {
+                return Err("Cancelled".into());
             }
 
             let _ = core.events.send(CoreEvent::ToolInstallProgress {
                 name: "LibreOffice".into(),
                 progress: 92.0,
-                stage: "Extracting into Hustfy folder...".into(),
+                stage: "Extracting...".into(),
             });
 
             let msi_clean = canonical_win_path(&msi_tmp);
             let target_clean = canonical_win_path(&lo_dir);
             let lo_dir_clean = lo_dir.clone();
+            let cancel_c = Arc::clone(&cancel);
             let extract_res = tokio::task::spawn_blocking(move || -> Result<(), String> {
                 let mut cmd = std::process::Command::new("msiexec.exe");
                 #[cfg(windows)]
@@ -549,7 +773,7 @@ pub async fn install_tool_local(core: Arc<AppCore>, name: String) -> Result<Stri
                 }
                 #[cfg(not(windows))]
                 {
-                    let _ = (msi_clean, target_clean);
+                    let _ = (msi_clean, target_clean, cancel_c);
                     return Err("Local LibreOffice MSI extraction is Windows-only".into());
                 }
                 let local_job = crate::state::ScopedJob::new();
@@ -559,6 +783,12 @@ pub async fn install_tool_local(core: Arc<AppCore>, name: String) -> Result<Stri
                 crate::state::attach_child_jobs(&child, local_job.as_ref());
                 let deadline = Instant::now() + Duration::from_secs(600);
                 let status = loop {
+                    if cancel_c.load(Ordering::Acquire) {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        drop(local_job);
+                        return Err("Cancelled".into());
+                    }
                     match child.try_wait() {
                         Ok(Some(st)) => break st,
                         Ok(None) => {
@@ -570,14 +800,19 @@ pub async fn install_tool_local(core: Arc<AppCore>, name: String) -> Result<Stri
                             }
                             std::thread::sleep(Duration::from_millis(250));
                         }
-                        Err(e) => return Err(format!("msiexec wait error: {}", e)),
+                        Err(e) => {
+                            drop(local_job);
+                            return Err(format!("msiexec wait error: {}", e));
+                        }
                     }
                 };
                 drop(local_job);
                 if !status.success() {
+                    if status.code() == Some(1618) {
+                        return Err("Another Windows installer is busy (error 1618) — wait a moment and retry.".into());
+                    }
                     return Err(format!("msiexec failed with code {:?}", status.code()));
                 }
-                // Remove the administrative copy of the .msi written inside TARGETDIR.
                 if let Ok(entries) = fs::read_dir(&lo_dir_clean) {
                     for entry in entries.flatten() {
                         let p = entry.path();
@@ -591,7 +826,6 @@ pub async fn install_tool_local(core: Arc<AppCore>, name: String) -> Result<Stri
             .await
             .map_err(|e| e.to_string())?;
 
-            let _ = fs::remove_file(&msi_tmp);
             extract_res?;
 
             if find_binary_in_roots("soffice", &[tools_dir]).is_none() {
@@ -669,7 +903,7 @@ pub fn get_targets_for_ext(from_ext: &str) -> Vec<String> {
             "pdf", "xlsx", "xls", "ods", "csv", "tsv", "json", "yaml", "html", "md", "txt",
         ],
         "zip" | "tar" | "tar.gz" | "gz" => &["zip", "tar.gz", "tar"],
-        "pdf" => &["docx", "rtf", "doc", "txt", "md", "html", "json"],
+        "pdf" => &["docx", "rtf", "doc", "txt", "md", "html", "json", "png", "jpg", "webp"],
         "docx" => &["pdf", "doc", "rtf", "odt", "txt", "md", "html", "json"],
         "doc" => &["pdf", "docx", "rtf", "odt"],
         "rtf" => &["pdf", "docx", "doc", "odt", "txt", "md", "html", "json"],
@@ -724,12 +958,12 @@ fn engine_is_ready(engine: &str, statuses: &[EngineStatus]) -> bool {
         .unwrap_or(false)
 }
 
-fn job_engine_ready(engine: &str, from_ext: &str, statuses: &[EngineStatus]) -> bool {
+fn job_engine_ready(engine: &str, from_ext: &str, statuses: &[EngineStatus], office: &OfficeApps) -> bool {
     if engine == "Office" {
         if engine_is_ready("Office", statuses) {
             return true;
         }
-        return office_ready_for_ext(&detect_ms_office(), from_ext);
+        return office_ready_for_ext(office, from_ext);
     }
     engine_is_ready(engine, statuses)
 }
@@ -747,11 +981,90 @@ impl Drop for OutputReservation {
 }
 
 fn reserve_key(p: &Path) -> String {
-    let s = p.to_string_lossy().replace('\\', "/");
-    if cfg!(windows) {
-        s.to_ascii_lowercase()
+    let resolved = if p.exists() {
+        fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
+    } else if let (Some(parent), Some(name)) = (p.parent(), p.file_name()) {
+        fs::canonicalize(parent)
+            .map(|ap| ap.join(name))
+            .unwrap_or_else(|_| p.to_path_buf())
     } else {
-        s
+        p.to_path_buf()
+    };
+    let s = resolved.to_string_lossy().replace('\\', "/");
+    let stripped = if let Some(unc) = s.strip_prefix("//?/UNC/") {
+        format!("//{}", unc)
+    } else {
+        s.strip_prefix("//?/").unwrap_or(&s).to_string()
+    };
+    if cfg!(windows) {
+        stripped.to_ascii_lowercase()
+    } else {
+        stripped
+    }
+}
+
+fn sanitize_output_stem(raw: &str) -> String {
+    let mut cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') || (c as u32) < 0x20 {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    cleaned = cleaned.trim().trim_end_matches(['.', ' ']).to_string();
+    if cleaned.is_empty() || is_windows_reserved_name(&cleaned) {
+        format!("{}_out", if cleaned.is_empty() { "file" } else { &cleaned })
+    } else {
+        cleaned
+    }
+}
+
+fn reserve_output_path_with_stem(
+    dir: &Path,
+    stem: &str,
+    src: &Path,
+    to_ext: &str,
+) -> (PathBuf, OutputReservation) {
+    let safe_stem = sanitize_output_stem(stem);
+    let src_key = reserve_key(src);
+    let mut reserved = crate::state::lock_unpoison(
+        RESERVED_OUTPUTS.get_or_init(|| Mutex::new(HashSet::new())),
+    );
+    let mut candidate = dir.join(format!("{}.{}", safe_stem, to_ext));
+    let mut cand_key = reserve_key(&candidate);
+    let mut found = cand_key != src_key && !candidate.exists() && !reserved.contains(&cand_key);
+    if !found {
+        for i in 1..500 {
+            let next = dir.join(format!("{} ({}).{}", safe_stem, i, to_ext));
+            let nk = reserve_key(&next);
+            if nk != src_key && !next.exists() && !reserved.contains(&nk) {
+                candidate = next;
+                cand_key = nk;
+                found = true;
+                break;
+            }
+        }
+    }
+    if !found {
+        candidate = dir.join(format!("{}_{}.{}", safe_stem, Uuid::new_v4().simple(), to_ext));
+        cand_key = reserve_key(&candidate);
+    }
+    reserved.insert(cand_key.clone());
+    (candidate, OutputReservation(cand_key))
+}
+
+fn raw_source_stem(src: &Path, from_ext: &str) -> String {
+    let raw_name = src.file_name().and_then(|n| n.to_str()).unwrap_or("output");
+    if from_ext == "tar.gz" && raw_name.to_ascii_lowercase().ends_with(".tar.gz") {
+        raw_name[..raw_name.len() - 7].to_string()
+    } else {
+        src.file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("output")
+            .to_string()
     }
 }
 
@@ -764,34 +1077,11 @@ fn reserve_output_path(
     let dir = custom_dir
         .or_else(|| src.parent())
         .unwrap_or_else(|| Path::new("."));
-    let raw_name = src.file_name().and_then(|n| n.to_str()).unwrap_or("output");
-    let stem = if from_ext == "tar.gz" && raw_name.to_ascii_lowercase().ends_with(".tar.gz") {
-        &raw_name[..raw_name.len() - 7]
-    } else {
-        src.file_stem().and_then(|s| s.to_str()).unwrap_or("output")
-    };
-    let mut reserved = crate::state::lock_unpoison(RESERVED_OUTPUTS.get_or_init(|| Mutex::new(HashSet::new())));
-    let mut candidate = dir.join(format!("{}.{}", stem, to_ext));
-    let mut found = candidate != src && !candidate.exists() && !reserved.contains(&reserve_key(&candidate));
-    if !found {
-        for i in 1..500 {
-            let next = dir.join(format!("{} ({}).{}", stem, i, to_ext));
-            if next != src && !next.exists() && !reserved.contains(&reserve_key(&next)) {
-                candidate = next;
-                found = true;
-                break;
-            }
-        }
-    }
-    if !found {
-        candidate = dir.join(format!("{}_{}.{}", stem, Uuid::new_v4().simple(), to_ext));
-    }
-    let key = reserve_key(&candidate);
-    reserved.insert(key.clone());
-    (candidate, OutputReservation(key))
+    let stem = raw_source_stem(src, from_ext);
+    reserve_output_path_with_stem(dir, &stem, src, to_ext)
 }
 
-fn build_job(path: &Path, statuses: &[EngineStatus]) -> Option<ConverterJob> {
+fn build_job(path: &Path, statuses: &[EngineStatus], office: &OfficeApps) -> Option<ConverterJob> {
     if !path.is_file() {
         return None;
     }
@@ -800,7 +1090,7 @@ fn build_job(path: &Path, statuses: &[EngineStatus]) -> Option<ConverterJob> {
     let targets = get_targets_for_ext(&from_ext);
     let to_ext = targets.first()?.clone();
     let engine = resolve_engine(&from_ext, &to_ext);
-    let ready = job_engine_ready(engine, &from_ext, statuses);
+    let ready = job_engine_ready(engine, &from_ext, statuses, office);
     Some(ConverterJob {
         id: Uuid::new_v4().to_string(),
         name: path
@@ -828,24 +1118,49 @@ fn normalized_path_key(raw: &str) -> String {
     let p = Path::new(raw);
     let resolved = fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
     let s = resolved.to_string_lossy().replace('\\', "/");
-    let stripped = s.strip_prefix("//?/").unwrap_or(&s);
+    let stripped = if let Some(unc) = s.strip_prefix("//?/UNC/") {
+        format!("//{}", unc)
+    } else {
+        s.strip_prefix("//?/").unwrap_or(&s).to_string()
+    };
     if cfg!(windows) {
         stripped.to_ascii_lowercase()
     } else {
-        stripped.to_string()
+        stripped
     }
 }
 
+#[allow(dead_code)]
 fn same_file_path(a: &str, b: &str) -> bool {
     normalized_path_key(a) == normalized_path_key(b)
 }
 
-fn collect_supported_files(root: &Path, depth: u8, out: &mut Vec<PathBuf>, limit: usize) {
+#[derive(Debug, Clone, Default)]
+pub struct AddFilesReport {
+    pub added: Vec<ConverterJob>,
+    pub skipped_duplicates: usize,
+    pub skipped_unsupported: usize,
+    pub hit_cap: bool,
+}
+
+fn collect_supported_files_report(
+    root: &Path,
+    depth: u8,
+    out: &mut Vec<PathBuf>,
+    limit: usize,
+    skipped_unsupported: &mut usize,
+    hit_cap: &mut bool,
+) {
     if out.len() >= limit {
+        *hit_cap = true;
         return;
     }
     if root.is_file() {
-        out.push(root.to_path_buf());
+        if category_for_ext(&normalize_ext(root)) != "Other" {
+            out.push(root.to_path_buf());
+        } else {
+            *skipped_unsupported += 1;
+        }
         return;
     }
     if !root.is_dir() || depth > 4 {
@@ -858,6 +1173,7 @@ fn collect_supported_files(root: &Path, depth: u8, out: &mut Vec<PathBuf>, limit
     paths.sort();
     for p in paths {
         if out.len() >= limit {
+            *hit_cap = true;
             break;
         }
         let name = p
@@ -869,35 +1185,54 @@ fn collect_supported_files(root: &Path, depth: u8, out: &mut Vec<PathBuf>, limit
             if name.starts_with('.') || name == "node_modules" || name == "target" {
                 continue;
             }
-            collect_supported_files(&p, depth + 1, out, limit);
+            collect_supported_files_report(&p, depth + 1, out, limit, skipped_unsupported, hit_cap);
         } else if p.is_file() && category_for_ext(&normalize_ext(&p)) != "Other" {
             out.push(p);
         }
     }
 }
 
+#[cfg(test)]
+fn collect_supported_files(root: &Path, depth: u8, out: &mut Vec<PathBuf>, limit: usize) {
+    let mut skipped = 0usize;
+    let mut cap = false;
+    collect_supported_files_report(root, depth, out, limit, &mut skipped, &mut cap);
+}
+
 pub async fn list_converter_jobs(core: Arc<AppCore>) -> Result<Vec<ConverterJob>, String> {
-    let statuses = tokio::task::spawn_blocking(detect_engines_cached_sync)
+    let (statuses, office) = tokio::task::spawn_blocking(detect_engines_cached_pair)
         .await
         .map_err(|e| e.to_string())?;
     let mut guard = crate::state::lock_unpoison(&core.converter_jobs);
     for job in guard.iter_mut() {
-        job.engine_ready = job_engine_ready(&job.engine, &job.from_ext, &statuses);
+        job.engine_ready = job_engine_ready(&job.engine, &job.from_ext, &statuses, &office);
     }
     Ok(guard.clone())
 }
 
-pub async fn pick_converter_files(core: Arc<AppCore>) -> Result<Vec<ConverterJob>, String> {
+pub async fn pick_converter_files(core: Arc<AppCore>) -> Result<AddFilesReport, String> {
     let files = tokio::task::spawn_blocking(|| {
         rfd::FileDialog::new()
             .set_title("Choose files to convert locally")
+            .add_filter(
+                "Supported files",
+                &[
+                    "png", "jpg", "jpeg", "webp", "avif", "heic", "heif", "svg", "gif", "bmp",
+                    "ico", "tiff", "tif", "qoi", "tga", "mp4", "mkv", "webm", "mov", "avi", "flv",
+                    "wmv", "ts", "m4v", "mp3", "wav", "flac", "m4a", "ogg", "aac", "opus", "wma",
+                    "pdf", "docx", "doc", "rtf", "odt", "pptx", "ppt", "odp", "epub", "md",
+                    "markdown", "html", "htm", "xhtml", "txt", "xlsx", "xls", "ods", "json",
+                    "yaml", "yml", "toml", "csv", "tsv", "zip", "tar", "gz", "tgz",
+                ],
+            )
+            .add_filter("All files", &["*"])
             .pick_files()
     })
     .await
     .map_err(|e| e.to_string())?;
 
     let Some(paths) = files else {
-        return Ok(Vec::new());
+        return Ok(AddFilesReport::default());
     };
     let strings: Vec<String> = paths
         .into_iter()
@@ -909,27 +1244,96 @@ pub async fn pick_converter_files(core: Arc<AppCore>) -> Result<Vec<ConverterJob
 pub async fn add_converter_files(
     core: Arc<AppCore>,
     paths: Vec<String>,
-) -> Result<Vec<ConverterJob>, String> {
-    let statuses = tokio::task::spawn_blocking(detect_engines_cached_sync)
+) -> Result<AddFilesReport, String> {
+    const MAX_DROP_FILES: usize = 200;
+    let existing_paths: Vec<String> = crate::state::lock_unpoison(&core.converter_jobs)
+        .iter()
+        .map(|j| j.input_path.clone())
+        .collect();
+
+    let (statuses, office, existing_map, expanded, skipped_unsupported, hit_cap) =
+        tokio::task::spawn_blocking(move || {
+            let (statuses, office) = detect_engines_cached_pair();
+            let existing_map: HashMap<String, String> = existing_paths
+                .into_iter()
+                .map(|s| {
+                    let k = normalized_path_key(&s);
+                    (s, k)
+                })
+                .collect();
+            let mut expanded = Vec::new();
+            let mut skipped_unsupported = 0usize;
+            let mut hit_cap = false;
+            for raw in paths {
+                collect_supported_files_report(
+                    Path::new(&raw),
+                    0,
+                    &mut expanded,
+                    MAX_DROP_FILES,
+                    &mut skipped_unsupported,
+                    &mut hit_cap,
+                );
+            }
+            let keyed: Vec<(PathBuf, String)> = expanded
+                .into_iter()
+                .map(|p| {
+                    let k = normalized_path_key(&p.to_string_lossy());
+                    (p, k)
+                })
+                .collect();
+            (
+                statuses,
+                office,
+                existing_map,
+                keyed,
+                skipped_unsupported,
+                hit_cap,
+            )
+        })
         .await
         .map_err(|e| e.to_string())?;
-    let mut expanded = Vec::new();
-    for raw in paths {
-        collect_supported_files(Path::new(&raw), 0, &mut expanded, 200);
-    }
-    let mut added = Vec::new();
+
+    let mut report = AddFilesReport {
+        skipped_unsupported,
+        hit_cap,
+        ..Default::default()
+    };
+    let raw_key = |s: &str| {
+        let norm = s.replace('\\', "/");
+        if cfg!(windows) {
+            norm.to_ascii_lowercase()
+        } else {
+            norm
+        }
+    };
+    let mut seen_keys: HashSet<String> = HashSet::new();
+    let mut seen_raw: HashSet<String> = HashSet::new();
     let mut guard = crate::state::lock_unpoison(&core.converter_jobs);
-    for p in expanded {
-        let p_str = p.to_string_lossy().to_string();
-        if guard.iter().any(|j| same_file_path(&j.input_path, &p_str)) {
+    for j in guard.iter() {
+        seen_raw.insert(raw_key(&j.input_path));
+        // Reuse precomputed canonical keys for still-live jobs; canonicalize only concurrent inserts.
+        let ck = existing_map
+            .get(&j.input_path)
+            .cloned()
+            .unwrap_or_else(|| normalized_path_key(&j.input_path));
+        seen_keys.insert(ck);
+    }
+    for (p, key) in expanded {
+        let fallback_key = raw_key(&p.to_string_lossy());
+        if seen_keys.contains(&key) || seen_raw.contains(&fallback_key) {
+            report.skipped_duplicates += 1;
             continue;
         }
-        if let Some(job) = build_job(&p, &statuses) {
-            added.push(job.clone());
+        seen_keys.insert(key);
+        seen_raw.insert(fallback_key);
+        if let Some(job) = build_job(&p, &statuses, &office) {
+            report.added.push(job.clone());
             guard.insert(0, job);
+        } else {
+            report.skipped_unsupported += 1;
         }
     }
-    Ok(added)
+    Ok(report)
 }
 
 pub async fn set_converter_target(
@@ -937,7 +1341,7 @@ pub async fn set_converter_target(
     id: String,
     target: String,
 ) -> Result<ConverterJob, String> {
-    let statuses = tokio::task::spawn_blocking(detect_engines_cached_sync)
+    let (statuses, office) = tokio::task::spawn_blocking(detect_engines_cached_pair)
         .await
         .map_err(|e| e.to_string())?;
     let mut guard = crate::state::lock_unpoison(&core.converter_jobs);
@@ -953,13 +1357,42 @@ pub async fn set_converter_target(
     job.to_ext = target;
     let engine = resolve_engine(&job.from_ext, &job.to_ext);
     job.engine = engine.to_string();
-    job.engine_ready = job_engine_ready(engine, &job.from_ext, &statuses);
+    job.engine_ready = job_engine_ready(engine, &job.from_ext, &statuses, &office);
     job.status = "ready".into();
     job.output_path.clear();
     job.error = None;
     job.quality_note = None;
     job.progress = None;
     Ok(job.clone())
+}
+
+pub async fn set_all_converter_targets(
+    core: Arc<AppCore>,
+    target: String,
+) -> Result<Vec<ConverterJob>, String> {
+    let (statuses, office) = tokio::task::spawn_blocking(detect_engines_cached_pair)
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut guard = crate::state::lock_unpoison(&core.converter_jobs);
+    let mut updated = Vec::new();
+    for job in guard.iter_mut() {
+        if matches!(job.status.as_str(), "converting" | "queued" | "done") {
+            continue;
+        }
+        if job.targets.contains(&target) {
+            job.to_ext = target.clone();
+            let engine = resolve_engine(&job.from_ext, &job.to_ext);
+            job.engine = engine.to_string();
+            job.engine_ready = job_engine_ready(engine, &job.from_ext, &statuses, &office);
+            job.status = "ready".into();
+            job.output_path.clear();
+            job.error = None;
+            job.quality_note = None;
+            job.progress = None;
+            updated.push(job.clone());
+        }
+    }
+    Ok(updated)
 }
 
 pub const MAX_CONCURRENT_CONVERSIONS: usize = 2;
@@ -1014,16 +1447,15 @@ fn emit_job(app: &EventTx, job: &ConverterJob) {
     let _ = app.send(CoreEvent::ConverterUpdated(job.clone()));
 }
 
-fn pump_converter_queue(
-    app: EventTx,
-    jobs: Arc<Mutex<Vec<ConverterJob>>>,
-    cancels: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
-    output_dir: Option<PathBuf>,
-) {
-    let mut to_spawn: Vec<ConverterJob> = Vec::new();
+fn pump_converter_queue(core: &Arc<AppCore>) {
+    let mut to_spawn: Vec<(ConverterJob, Arc<AtomicBool>)> = Vec::new();
+    let output_dir = Some(PathBuf::from(
+        crate::state::lock_unpoison(&core.config).download_dir.clone(),
+    ));
     {
-        let mut guard = crate::state::lock_unpoison(&jobs);
-        let mut active = guard.iter().filter(|j| j.status == "converting").count();
+        let mut guard = crate::state::lock_unpoison(&core.converter_jobs);
+        let mut cancels = crate::state::lock_unpoison(&core.conv_cancels);
+        let mut active = CONV_ACTIVE_WORKERS.load(Ordering::Acquire);
         if active >= MAX_CONCURRENT_CONVERSIONS {
             return;
         }
@@ -1033,55 +1465,54 @@ fn pump_converter_queue(
                 break;
             }
             if job.status == "queued" {
+                let flag = Arc::new(AtomicBool::new(false));
+                cancels.insert(job.id.clone(), Arc::clone(&flag));
                 job.status = "converting".into();
                 job.error = None;
                 job.quality_note = None;
                 job.progress = None;
-                to_spawn.push(job.clone());
+                CONV_ACTIVE_WORKERS.fetch_add(1, Ordering::AcqRel);
+                to_spawn.push((job.clone(), flag));
                 active += 1;
             }
         }
     }
-    for snapshot in to_spawn {
-        spawn_job_inner(
-            app.clone(),
-            Arc::clone(&jobs),
-            Arc::clone(&cancels),
-            output_dir.clone(),
-            snapshot,
-        );
+    for (snapshot, cancel_flag) in to_spawn {
+        spawn_job_inner(Arc::clone(core), output_dir.clone(), snapshot, cancel_flag);
     }
 }
 
 fn spawn_job_inner(
-    app: EventTx,
-    jobs: Arc<Mutex<Vec<ConverterJob>>>,
-    cancels: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
+    core: Arc<AppCore>,
     output_dir: Option<PathBuf>,
     snapshot: ConverterJob,
+    cancel_flag: Arc<AtomicBool>,
 ) {
-    let cancel_flag = Arc::new(AtomicBool::new(false));
-    crate::state::lock_unpoison(&cancels)
-        .insert(snapshot.id.clone(), Arc::clone(&cancel_flag));
-    emit_job(&app, &snapshot);
+    emit_job(&core.events, &snapshot);
 
     tokio::task::spawn_blocking(move || {
+        let _worker_guard = WorkerGuard;
         let mut last_emit = Instant::now() - Duration::from_secs(1);
         let mut last_pct: f32 = -1.0;
-        let prog_app = app.clone();
-        let prog_jobs = Arc::clone(&jobs);
+        let mut max_pct: f32 = 0.0;
+        let prog_app = core.events.clone();
+        let prog_jobs = Arc::clone(&core.converter_jobs);
         let prog_id = snapshot.id.clone();
         let mut on_progress = |pct: f32| {
-            let clamped = pct.clamp(0.0, 99.9);
-            if (clamped - last_pct).abs() < 1.0 && last_emit.elapsed() < Duration::from_millis(150) {
+            let clamped = pct.clamp(0.0, 99.0);
+            // Keep progress monotonic across remux -> re-encode fallbacks.
+            if clamped > max_pct {
+                max_pct = clamped;
+            }
+            if (max_pct - last_pct).abs() < 1.0 && last_emit.elapsed() < Duration::from_millis(150) {
                 return;
             }
-            last_pct = clamped;
+            last_pct = max_pct;
             last_emit = Instant::now();
             let maybe = {
                 let mut guard = crate::state::lock_unpoison(&prog_jobs);
                 guard.iter_mut().find(|j| j.id == prog_id).map(|job| {
-                    job.progress = Some(clamped);
+                    job.progress = Some(max_pct);
                     job.clone()
                 })
             };
@@ -1110,11 +1541,26 @@ fn spawn_job_inner(
                 Err(format!("Converter internal error: {}", msg))
             }
         };
-        crate::state::lock_unpoison(&cancels).remove(&snapshot.id);
+        let was_cancelled = cancel_flag.load(Ordering::Acquire);
+        crate::state::lock_unpoison(&core.conv_cancels).remove(&snapshot.id);
+        let final_result = match result {
+            Ok((out, extra_outs, note)) => {
+                if was_cancelled {
+                    let _ = fs::remove_file(&out);
+                    for p in extra_outs {
+                        let _ = fs::remove_file(&p);
+                    }
+                    Err("Cancelled".into())
+                } else {
+                    Ok((out, note))
+                }
+            }
+            Err(e) => Err(e),
+        };
         let updated = {
-            let mut guard = crate::state::lock_unpoison(&jobs);
+            let mut guard = crate::state::lock_unpoison(&core.converter_jobs);
             if let Some(job) = guard.iter_mut().find(|j| j.id == snapshot.id) {
-                match result {
+                match final_result {
                     Ok((out, note)) => {
                         job.status = "done".into();
                         job.output_path = out.to_string_lossy().to_string();
@@ -1141,14 +1587,15 @@ fn spawn_job_inner(
             }
         };
         if let Some(j) = updated {
-            emit_job(&app, &j);
+            emit_job(&core.events, &j);
         }
-        pump_converter_queue(app, jobs, cancels, output_dir);
+        drop(_worker_guard);
+        pump_converter_queue(&core);
     });
 }
 
 pub async fn start_convert_job(core: Arc<AppCore>, id: String) -> Result<(), String> {
-    let statuses = tokio::task::spawn_blocking(detect_engines_cached_sync)
+    let (statuses, office) = tokio::task::spawn_blocking(detect_engines_cached_pair)
         .await
         .map_err(|e| e.to_string())?;
     let queued_job = {
@@ -1156,7 +1603,7 @@ pub async fn start_convert_job(core: Arc<AppCore>, id: String) -> Result<(), Str
         let Some(job) = guard.iter_mut().find(|j| j.id == id) else {
             return Err("Job not found".to_string());
         };
-        if !job_engine_ready(&job.engine, &job.from_ext, &statuses) {
+        if !job_engine_ready(&job.engine, &job.from_ext, &statuses, &office) {
             return Err(if job.engine == "Office" {
                 "Microsoft Office or LibreOffice is required to preserve document layout.".into()
             } else {
@@ -1180,27 +1627,21 @@ pub async fn start_convert_job(core: Arc<AppCore>, id: String) -> Result<(), Str
         job.clone()
     };
     emit_job(&core.events, &queued_job);
-    let output_dir = Some(PathBuf::from(
-        crate::state::lock_unpoison(&core.config).download_dir.clone(),
-    ));
-    pump_converter_queue(
-        core.events.clone(),
-        Arc::clone(&core.converter_jobs),
-        Arc::clone(&core.conv_cancels),
-        output_dir,
-    );
+    pump_converter_queue(&core);
     Ok(())
 }
 
 pub async fn convert_all_jobs(core: Arc<AppCore>) -> Result<usize, String> {
-    let statuses = tokio::task::spawn_blocking(detect_engines_cached_sync)
+    let (statuses, office) = tokio::task::spawn_blocking(detect_engines_cached_pair)
         .await
         .map_err(|e| e.to_string())?;
     let queued: Vec<ConverterJob> = {
         let mut guard = crate::state::lock_unpoison(&core.converter_jobs);
         let mut list = Vec::new();
         for job in guard.iter_mut() {
-            if job.status == "ready" && job_engine_ready(&job.engine, &job.from_ext, &statuses) {
+            if job.status == "ready"
+                && job_engine_ready(&job.engine, &job.from_ext, &statuses, &office)
+            {
                 job.engine_ready = true;
                 job.status = "queued".into();
                 job.error = None;
@@ -1216,15 +1657,7 @@ pub async fn convert_all_jobs(core: Arc<AppCore>) -> Result<usize, String> {
     }
     let count = queued.len();
     if count > 0 {
-        let output_dir = Some(PathBuf::from(
-            crate::state::lock_unpoison(&core.config).download_dir.clone(),
-        ));
-        pump_converter_queue(
-            core.events.clone(),
-            Arc::clone(&core.converter_jobs),
-            Arc::clone(&core.conv_cancels),
-            output_dir,
-        );
+        pump_converter_queue(&core);
     }
     Ok(count)
 }
@@ -1234,7 +1667,7 @@ fn execute_conversion(
     output_dir: Option<&Path>,
     cancel: &Arc<AtomicBool>,
     on_progress: &mut dyn FnMut(f32),
-) -> Result<(PathBuf, String), String> {
+) -> Result<(PathBuf, Vec<PathBuf>, String), String> {
     if cancel.load(Ordering::Acquire) {
         return Err("Cancelled".into());
     }
@@ -1242,80 +1675,141 @@ fn execute_conversion(
     if !src.is_file() {
         return Err("Source file no longer exists".into());
     }
-    if let Some(dir) = output_dir {
-        fs::create_dir_all(dir)
-            .map_err(|e| format!("Failed to create output folder: {}", e))?;
+    let out_dir_buf = output_dir
+        .map(PathBuf::from)
+        .or_else(|| src.parent().map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from("."));
+    fs::create_dir_all(&out_dir_buf)
+        .map_err(|e| format!("Failed to create output folder: {}", e))?;
+
+    // Multi-page PDF -> images writes 1 file (single-page) or <stem>_p1.<ext>... (multi-page).
+    if job.from_ext == "pdf" && matches!(job.to_ext.as_str(), "png" | "jpg" | "webp") {
+        let stem = raw_source_stem(&src, &job.from_ext);
+        let mut written: Vec<PathBuf> = Vec::new();
+        let mut reservations: Vec<OutputReservation> = Vec::new();
+        let pages_res = crate::image_tools::pdf_gif::pdf_render_pages_with_callback(
+            &src,
+            150,
+            &job.to_ext,
+            Some(cancel.as_ref()),
+            |page_num, total, encoded| {
+                let page_stem = if total <= 1 {
+                    stem.clone()
+                } else {
+                    format!("{}_p{}", stem, page_num)
+                };
+                let (out_path, resv) =
+                    reserve_output_path_with_stem(&out_dir_buf, &page_stem, &src, &job.to_ext);
+                crate::state::write_file_atomic(&out_path, &encoded)?;
+                written.push(out_path);
+                reservations.push(resv);
+                on_progress((page_num as f32 / total.max(1) as f32) * 98.0);
+                Ok(())
+            },
+        );
+        return match pages_res {
+            Ok(count) => {
+                let first = written.remove(0);
+                let note = if count == 1 {
+                    "PDFium 150 DPI · 1 page".into()
+                } else {
+                    format!("PDFium 150 DPI · {} pages", count)
+                };
+                Ok((first, written, note))
+            }
+            Err(e) => {
+                for p in written {
+                    let _ = fs::remove_file(p);
+                }
+                Err(e)
+            }
+        };
     }
-    let (dst, _reservation) = reserve_output_path(&src, output_dir, &job.from_ext, &job.to_ext);
-    let dst_existed = dst.exists();
+
+    // Multi-sheet spreadsheet -> CSV/TSV exports each sheet to <stem>_<sheet>.<ext>.
+    if job.category == "Spreadsheet" && matches!(job.to_ext.as_str(), "csv" | "tsv") {
+        let (first, extras, note) =
+            convert_spreadsheet_delimited_multi(&src, &out_dir_buf, &job.from_ext, &job.to_ext, cancel)?;
+        return Ok((first, extras, note));
+    }
+
+    let (dst, _reservation) = reserve_output_path(&src, Some(&out_dir_buf), &job.from_ext, &job.to_ext);
+    let tmp = sibling_tmp_path(&dst);
+    let mut tmp_guard = TempFileGuard::new(tmp.clone());
 
     let note_res: Result<String, String> = (|| match job.engine.as_str() {
         "Rust Native" => match job.category.as_str() {
             "Image" => {
                 if job.to_ext == "svg" {
-                    let tmp_svg_dir = std::env::temp_dir().join(format!("hustfy-svg-{}", Uuid::new_v4()));
+                    if cancel.load(Ordering::Acquire) {
+                        return Err("Cancelled".into());
+                    }
+                    let tmp_svg_dir =
+                        std::env::temp_dir().join(format!("hustfy-svg-{}", Uuid::new_v4()));
                     fs::create_dir_all(&tmp_svg_dir).map_err(|e| e.to_string())?;
-                    let built = crate::image_tools::utilities::raster_to_svg(&src, &tmp_svg_dir, true, 6);
-                    let move_res = built.and_then(|built_path| {
-                        fs::rename(&built_path, &dst)
-                            .or_else(|_| {
-                                fs::copy(&built_path, &dst).map(|_| {
-                                    let _ = fs::remove_file(&built_path);
-                                })
-                            })
-                            .map_err(|e| format!("Failed to save SVG output: {}", e))
-                    });
-                    let _ = fs::remove_dir_all(&tmp_svg_dir);
-                    move_res?;
+                    let _svg_guard = TempDirGuard(tmp_svg_dir.clone());
+                    let built =
+                        crate::image_tools::utilities::raster_to_svg(&src, &tmp_svg_dir, true, 6)?;
+                    if cancel.load(Ordering::Acquire) {
+                        return Err("Cancelled".into());
+                    }
+                    fs::copy(&built, &tmp)
+                        .map_err(|e| format!("Failed to stage SVG output: {}", e))?;
                     Ok("Vector SVG".into())
                 } else {
-                    convert_image_native_cancel(&src, &dst, &job.to_ext, Some(cancel))
+                    convert_image_native_cancel(&src, &tmp, &job.to_ext, Some(cancel))
                 }
             }
-            "Data" => {
-                convert_data_native(&src, &dst, &job.from_ext, &job.to_ext)?;
-                Ok("Lossless data".into())
-            }
+            "Data" => convert_data_native_note(&src, &tmp, &job.from_ext, &job.to_ext, cancel),
             "Spreadsheet" => {
-                convert_spreadsheet_native(&src, &dst, &job.to_ext)?;
+                if cancel.load(Ordering::Acquire) {
+                    return Err("Cancelled".into());
+                }
+                convert_spreadsheet_native(&src, &tmp, &job.to_ext)?;
                 Ok("Spreadsheet export".into())
             }
-            "Archive" => {
-                convert_archive_native(&src, &dst, &job.from_ext, &job.to_ext)?;
-                Ok("Lossless archive".into())
-            }
+            "Archive" => convert_archive_native_cancel(&src, &tmp, &job.from_ext, &job.to_ext, Some(cancel)),
             _ => {
-                convert_document_native(&src, &dst, &job.from_ext, &job.to_ext)?;
+                if cancel.load(Ordering::Acquire) {
+                    return Err("Cancelled".into());
+                }
+                convert_document_native(&src, &tmp, &job.from_ext, &job.to_ext)?;
                 Ok("Text/UTF-8".into())
             }
         },
         "Office" => {
-            // Poll OFFICE_COM_LOCK cooperatively so queued jobs cancel immediately.
-            let lock = OFFICE_COM_LOCK.get_or_init(|| Mutex::new(()));
-            let _com_guard = loop {
-                if cancel.load(Ordering::Acquire) {
-                    return Err("Cancelled".into());
-                }
-                match lock.try_lock() {
-                    Ok(g) => break g,
-                    Err(std::sync::TryLockError::Poisoned(p)) => break p.into_inner(),
-                    Err(std::sync::TryLockError::WouldBlock) => {
-                        std::thread::sleep(Duration::from_millis(50));
-                    }
-                }
-            };
-            if cancel.load(Ordering::Acquire) {
-                return Err("Cancelled".into());
-            }
-            let office = detect_ms_office();
+            let office = detect_engines_cached_pair().1;
             let mut last_err = String::new();
             let mut converted_note = None;
 
+            if detect_encrypted_office(&src, &job.from_ext) {
+                return Err(
+                    "File is password-protected — remove the password before converting.".into(),
+                );
+            }
+
             if office_ready_for_ext(&office, &job.from_ext) {
+                // Serialize only MS Office COM (shared DCOM servers), not LibreOffice.
+                let lock = OFFICE_COM_LOCK.get_or_init(|| Mutex::new(()));
+                let _com_guard = loop {
+                    if cancel.load(Ordering::Acquire) {
+                        return Err("Cancelled".into());
+                    }
+                    match lock.try_lock() {
+                        Ok(g) => break g,
+                        Err(std::sync::TryLockError::Poisoned(p)) => break p.into_inner(),
+                        Err(std::sync::TryLockError::WouldBlock) => {
+                            std::thread::sleep(Duration::from_millis(50));
+                        }
+                    }
+                };
+                if cancel.load(Ordering::Acquire) {
+                    return Err("Cancelled".into());
+                }
                 match convert_ms_office_cancel(
                     &office,
                     &src,
-                    &dst,
+                    &tmp,
                     &job.from_ext,
                     &job.to_ext,
                     Some(cancel),
@@ -1330,7 +1824,7 @@ fn execute_conversion(
                     match convert_libreoffice(
                         &lo_bin,
                         &src,
-                        &dst,
+                        &tmp,
                         &job.from_ext,
                         &job.to_ext,
                         Some(cancel),
@@ -1365,45 +1859,37 @@ fn execute_conversion(
                 && matches!(job.from_ext.as_str(), "heic" | "heif" | "avif")
                 && matches!(job.to_ext.as_str(), "pdf" | "svg" | "ico")
             {
-                let tmp_png = std::env::temp_dir().join(format!("hustfy-heic-{}.png", Uuid::new_v4()));
+                let tmp_png =
+                    std::env::temp_dir().join(format!("hustfy-heic-{}.png", Uuid::new_v4()));
+                let _png_guard = TempFileGuard::new(tmp_png.clone());
                 let note = convert_ffmpeg(&bin, &src, &tmp_png, "png", cancel, on_progress)?;
-                let res = if job.to_ext == "svg" {
-                    let tmp_svg_dir = std::env::temp_dir().join(format!("hustfy-svg-{}", Uuid::new_v4()));
-                    let _ = fs::create_dir_all(&tmp_svg_dir);
-                    let r = crate::image_tools::utilities::raster_to_svg(&tmp_png, &tmp_svg_dir, true, 6)
-                        .and_then(|built| {
-                            fs::rename(&built, &dst)
-                                .or_else(|_| {
-                                    fs::copy(&built, &dst).map(|_| {
-                                        let _ = fs::remove_file(&built);
-                                    })
-                                })
-                                .map_err(|e| e.to_string())?;
-                            Ok::<_, String>("HEIC → SVG".into())
-                        });
-                    let _ = fs::remove_dir_all(&tmp_svg_dir);
-                    r
+                if job.to_ext == "svg" {
+                    let tmp_svg_dir =
+                        std::env::temp_dir().join(format!("hustfy-svg-{}", Uuid::new_v4()));
+                    fs::create_dir_all(&tmp_svg_dir).map_err(|e| e.to_string())?;
+                    let _svg_guard = TempDirGuard(tmp_svg_dir.clone());
+                    let built =
+                        crate::image_tools::utilities::raster_to_svg(&tmp_png, &tmp_svg_dir, true, 6)?;
+                    fs::copy(&built, &tmp).map_err(|e| e.to_string())?;
+                    Ok("HEIC → SVG".into())
                 } else {
-                    convert_image_native_cancel(&tmp_png, &dst, &job.to_ext, Some(cancel))
+                    convert_image_native_cancel(&tmp_png, &tmp, &job.to_ext, Some(cancel))
                         .map(|n| format!("{} → {}", note, n))
-                };
-                let _ = fs::remove_file(&tmp_png);
-                res
+                }
             } else {
-                convert_ffmpeg(&bin, &src, &dst, &job.to_ext, cancel, on_progress)
+                convert_ffmpeg(&bin, &src, &tmp, &job.to_ext, cancel, on_progress)
             }
         }
         other => Err(format!("Unknown engine: {}", other)),
     })();
-    match note_res {
-        Ok(note) => Ok((dst, note)),
-        Err(e) => {
-            if !dst_existed {
-                let _ = fs::remove_file(&dst);
-            }
-            Err(e)
-        }
+
+    let note = note_res?;
+    if cancel.load(Ordering::Acquire) {
+        return Err("Cancelled".into());
     }
+    crate::state::replace_file_atomic(&tmp, &dst)?;
+    tmp_guard.disarm();
+    Ok((dst, Vec::new(), note))
 }
 
 /* ---------- Pure-Rust Image Converter ---------- */
@@ -1432,6 +1918,9 @@ fn convert_image_native_cancel(
     target_ext: &str,
     cancel: Option<&Arc<AtomicBool>>,
 ) -> Result<String, String> {
+    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        return Err("Cancelled".into());
+    }
     if target_ext == "pdf" {
         crate::image_tools::pdf_gif::write_images_to_pdf_path(
             std::slice::from_ref(&src.to_path_buf()),
@@ -1463,14 +1952,19 @@ fn convert_image_native_cancel(
         img.apply_orientation(orientation);
         img
     };
+    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        return Err("Cancelled".into());
+    }
     let note = match target_ext {
         "jpg" | "jpeg" => {
             let rgb = flatten_to_rgb(&img);
             let (w, h) = rgb.dimensions();
             let file = File::create(dst).map_err(|e| e.to_string())?;
-            let mut enc = JpegEncoder::new_with_quality(BufWriter::new(file), 95);
+            let mut bw = BufWriter::new(file);
+            let mut enc = JpegEncoder::new_with_quality(&mut bw, 95);
             enc.encode(rgb.as_raw(), w, h, ExtendedColorType::Rgb8)
                 .map_err(|e| e.to_string())?;
+            bw.flush().map_err(|e| e.to_string())?;
             "JPEG Q95"
         }
         "bmp" => {
@@ -1497,6 +1991,7 @@ fn convert_image_native_cancel(
             "Lossless"
         }
         "webp" => {
+            let mut anim_fallback_note: Option<&'static str> = None;
             if ext == "gif" {
                 let is_anim = File::open(src)
                     .ok()
@@ -1518,24 +2013,32 @@ fn convert_image_native_cancel(
                             "FFmpeg animated WebP",
                             cancel,
                         );
-                        if let Err(e) = out_res {
-                            if e == "Cancelled" {
+                        match out_res {
+                            Err(e) if e == "Cancelled" => {
                                 let _ = fs::remove_file(dst);
                                 return Err(e);
                             }
-                        } else if out_res.is_ok_and(|o| o.status.success()) && file_non_empty(dst) {
-                            return Ok("Animated lossless WebP".into());
+                            Ok(o) if o.status.success() && file_non_empty(dst) => {
+                                return Ok("Animated lossless WebP".into());
+                            }
+                            _ => {
+                                anim_fallback_note = Some("Static frame 1 (FFmpeg failed)");
+                            }
                         }
+                    } else {
+                        anim_fallback_note = Some("Static frame 1 (FFmpeg missing)");
                     }
                 }
             }
             let rgba = img.to_rgba8();
             let (w, h) = rgba.dimensions();
             let file = File::create(dst).map_err(|e| e.to_string())?;
-            let enc = WebPEncoder::new_lossless(BufWriter::new(file));
+            let mut bw = BufWriter::new(file);
+            let enc = WebPEncoder::new_lossless(&mut bw);
             enc.encode(rgba.as_raw(), w, h, ExtendedColorType::Rgba8)
                 .map_err(|e| e.to_string())?;
-            "Lossless WebP"
+            bw.flush().map_err(|e| e.to_string())?;
+            anim_fallback_note.unwrap_or("Lossless WebP")
         }
         "gif" => {
             DynamicImage::ImageRgba8(img.to_rgba8())
@@ -1592,37 +2095,58 @@ fn xml_escape(s: &str) -> String {
 
 fn decode_entities(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
-    let mut chars = s.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '&' {
-            let mut ent = String::new();
+    let mut i = 0;
+    while i < s.len() {
+        let ch = s[i..].chars().next().unwrap();
+        if ch == '&' {
+            let after = i + 1;
+            let mut j = after;
+            let mut ent_len = 0usize;
             let mut closed = false;
-            for next in chars.by_ref() {
-                if next == ';' {
+            while j < s.len() && ent_len <= 10 {
+                let nc = s[j..].chars().next().unwrap();
+                if nc == ';' {
                     closed = true;
                     break;
                 }
-                if ent.len() > 10 {
+                if nc == '&' || nc.is_whitespace() {
                     break;
                 }
-                ent.push(next);
+                j += nc.len_utf8();
+                ent_len += 1;
             }
-            if !closed {
+            if !closed || ent_len == 0 {
                 out.push('&');
-                out.push_str(&ent);
+                i = after;
                 continue;
             }
-            match ent.as_str() {
+            let ent = &s[after..j];
+            let next_i = j + 1;
+            match ent {
                 "amp" => out.push('&'),
                 "lt" => out.push('<'),
                 "gt" => out.push('>'),
                 "quot" => out.push('"'),
                 "apos" | "#39" => out.push('\''),
                 "nbsp" => out.push(' '),
+                "mdash" => out.push('\u{2014}'),
+                "ndash" => out.push('\u{2013}'),
+                "hellip" => out.push('\u{2026}'),
+                "copy" => out.push('\u{00A9}'),
+                "reg" => out.push('\u{00AE}'),
+                "trade" => out.push('\u{2122}'),
+                "ldquo" => out.push('\u{201C}'),
+                "rdquo" => out.push('\u{201D}'),
+                "lsquo" => out.push('\u{2018}'),
+                "rsquo" => out.push('\u{2019}'),
+                "bull" => out.push('\u{2022}'),
+                "times" => out.push('\u{00D7}'),
+                "deg" => out.push('\u{00B0}'),
                 e if e.starts_with("#x") || e.starts_with("#X") => {
                     if let Ok(code) = u32::from_str_radix(&e[2..], 16) {
-                        if let Some(ch) = char::from_u32(code) {
-                            out.push(ch);
+                        if let Some(decoded) = char::from_u32(code) {
+                            out.push(decoded);
+                            i = next_i;
                             continue;
                         }
                     }
@@ -1632,8 +2156,9 @@ fn decode_entities(s: &str) -> String {
                 }
                 e if e.starts_with('#') => {
                     if let Ok(code) = e[1..].parse::<u32>() {
-                        if let Some(ch) = char::from_u32(code) {
-                            out.push(ch);
+                        if let Some(decoded) = char::from_u32(code) {
+                            out.push(decoded);
+                            i = next_i;
                             continue;
                         }
                     }
@@ -1647,8 +2172,10 @@ fn decode_entities(s: &str) -> String {
                     out.push(';');
                 }
             }
+            i = next_i;
         } else {
-            out.push(c);
+            out.push(ch);
+            i += ch.len_utf8();
         }
     }
     out
@@ -1752,49 +2279,223 @@ fn find_bytes_ci(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         .position(|w| w.eq_ignore_ascii_case(needle))
 }
 
-fn strip_html_tags(html: &str) -> String {
-    let mut out = String::new();
-    let mut i = 0;
+fn find_tag_end(html: &str, start: usize) -> Option<usize> {
     let bytes = html.as_bytes();
+    let mut i = start;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match quote {
+            Some(q) if b == q => quote = None,
+            Some(_) => {}
+            None if b == b'"' || b == b'\'' => quote = Some(b),
+            None if b == b'>' => return Some(i),
+            None => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn find_close_tag_end(bytes: &[u8], close_prefix: &[u8]) -> Option<usize> {
+    let mut offset = 0;
+    while offset < bytes.len() {
+        let rel = find_bytes_ci(&bytes[offset..], close_prefix)?;
+        let pos = offset + rel;
+        let mut cur = pos + close_prefix.len();
+        while cur < bytes.len() && bytes[cur].is_ascii_whitespace() {
+            cur += 1;
+        }
+        if bytes.get(cur) == Some(&b'>') {
+            return Some(cur + 1);
+        }
+        offset = pos + close_prefix.len();
+    }
+    None
+}
+
+fn strip_html_tags(html: &str) -> String {
+    let mut out: Vec<(bool, String)> = vec![(false, String::new())];
+    let mut i = 0;
+    let mut in_pre = false;
+    let bytes = html.as_bytes();
+    let push_newline = |out: &mut Vec<(bool, String)>, pre: bool| {
+        if let Some(last) = out.last_mut() {
+            if !last.1.is_empty() {
+                out.push((pre, String::new()));
+            } else {
+                last.0 = pre;
+            }
+        }
+    };
     while i < bytes.len() {
         if bytes[i] == b'<' {
             let rest = &bytes[i..];
-            if starts_with_ci(rest, b"<script") {
-                if let Some(end) = find_bytes_ci(rest, b"</script>") {
-                    i += end + 9;
+            let is_tag_end = |pos: usize| {
+                matches!(rest.get(pos), Some(b'>' | b' ' | b'\t' | b'\r' | b'\n' | b'/'))
+            };
+            if starts_with_ci(rest, b"<script") && is_tag_end(7) {
+                if let Some(end) = find_close_tag_end(rest, b"</script") {
+                    i += end;
                     continue;
                 }
-            } else if starts_with_ci(rest, b"<style") {
-                if let Some(end) = find_bytes_ci(rest, b"</style>") {
-                    i += end + 8;
+            } else if starts_with_ci(rest, b"<style") && is_tag_end(6) {
+                if let Some(end) = find_close_tag_end(rest, b"</style") {
+                    i += end;
                     continue;
                 }
-            } else if starts_with_ci(rest, b"<br")
-                || starts_with_ci(rest, b"</p")
-                || starts_with_ci(rest, b"</div")
-                || starts_with_ci(rest, b"</h")
-                || starts_with_ci(rest, b"</li")
-                || starts_with_ci(rest, b"</tr")
-            {
-                out.push('\n');
+            } else if starts_with_ci(rest, b"<head") && is_tag_end(5) {
+                if let Some(end) = find_close_tag_end(rest, b"</head") {
+                    i += end;
+                    continue;
+                }
             }
-            if let Some(gt) = html[i..].find('>') {
-                i += gt + 1;
+            if !matches!(bytes.get(i + 1), Some(b) if b.is_ascii_alphabetic() || matches!(*b, b'/' | b'!' | b'?')) {
+                if let Some(last) = out.last_mut() {
+                    last.1.push('<');
+                }
+                i += 1;
                 continue;
             }
-            break;
+            if let Some(gt) = find_tag_end(html, i + 1) {
+                // Only mutate <pre> / push block newlines once the tag is confirmed closed with '>'.
+                if starts_with_ci(rest, b"<pre") && is_tag_end(4) {
+                    in_pre = true;
+                    push_newline(&mut out, true);
+                } else if starts_with_ci(rest, b"</pre") && is_tag_end(5) {
+                    in_pre = false;
+                    push_newline(&mut out, false);
+                } else if (starts_with_ci(rest, b"<br") && is_tag_end(3))
+                    || (starts_with_ci(rest, b"</p") && is_tag_end(3))
+                    || (starts_with_ci(rest, b"</div") && is_tag_end(5))
+                    || (starts_with_ci(rest, b"</li") && is_tag_end(4))
+                    || (starts_with_ci(rest, b"</tr") && is_tag_end(4))
+                    || (starts_with_ci(rest, b"</h")
+                        && matches!(rest.get(3), Some(b'1'..=b'6'))
+                        && is_tag_end(4))
+                {
+                    push_newline(&mut out, in_pre);
+                }
+                i = gt + 1;
+                continue;
+            }
+            // Literal unclosed '<' (e.g. "a < b") must not drop the rest of the document.
+            if let Some(last) = out.last_mut() {
+                last.1.push('<');
+            }
+            i += 1;
+            continue;
         }
         let ch = html[i..].chars().next().unwrap();
-        out.push(ch);
+        if ch == '\r' {
+            i += 1;
+            continue;
+        }
+        if ch == '\n' {
+            push_newline(&mut out, in_pre);
+        } else if let Some(last) = out.last_mut() {
+            last.0 = last.0 || in_pre;
+            last.1.push(ch);
+        }
         i += ch.len_utf8();
     }
-    let decoded = decode_entities(&out);
-    decoded
-        .lines()
-        .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
-        .filter(|l| !l.is_empty())
+    out.into_iter()
+        .filter_map(|(is_pre, raw_line)| {
+            let decoded = decode_entities(&raw_line);
+            if is_pre {
+                let r = decoded.trim_end();
+                (!r.is_empty()).then(|| r.to_string())
+            } else {
+                let norm = decoded.split_whitespace().collect::<Vec<_>>().join(" ");
+                (!norm.is_empty()).then_some(norm)
+            }
+        })
         .collect::<Vec<_>>()
         .join("\n\n")
+}
+
+fn cp1258_to_char(b: u8) -> char {
+    match b {
+        0xC3 => '\u{0102}', // Ă
+        0xCC => '\u{0300}', // combining grave
+        0xD2 => '\u{0309}', // combining hook above
+        0xD5 => '\u{01A0}', // Ơ
+        0xDD => '\u{01AF}', // Ư
+        0xDE => '\u{0303}', // combining tilde
+        0xE3 => '\u{0103}', // ă
+        0xEC => '\u{0301}', // combining acute
+        0xF2 => '\u{0323}', // combining dot below
+        0xF5 => '\u{01A1}', // ơ
+        0xFD => '\u{01B0}', // ư
+        0xD0 => '\u{0110}', // Đ
+        0xF0 => '\u{0111}', // đ
+        0xFE => '\u{20AB}', // ₫
+        other => cp1252_to_char(other),
+    }
+}
+
+fn decode_codepage_byte(b: u8, codepage: u32) -> char {
+    if codepage == 1258 {
+        cp1258_to_char(b)
+    } else {
+        cp1252_to_char(b)
+    }
+}
+
+fn read_text_auto_utf(src: &Path) -> Result<String, String> {
+    let bytes = fs::read(src).map_err(|e| format!("Failed to read file: {}", e))?;
+    if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        return Ok(String::from_utf8_lossy(&bytes[3..]).into_owned());
+    }
+    if bytes.starts_with(&[0xFF, 0xFE]) {
+        let units: Vec<u16> = bytes[2..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
+            .collect();
+        return Ok(String::from_utf16_lossy(&units));
+    }
+    if bytes.starts_with(&[0xFE, 0xFF]) {
+        let units: Vec<u16> = bytes[2..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_be_bytes(*c))
+            .collect();
+        return Ok(String::from_utf16_lossy(&units));
+    }
+    match String::from_utf8(bytes) {
+        Ok(s) => Ok(s),
+        Err(e) => {
+            let raw = e.into_bytes();
+            // Reject ambiguous Italian CP1252 sequences (uò/iò/uì/eì) and only select CP1258
+            // when unambiguous Vietnamese base+combining pairs appear.
+            let is_non_ascii_vn_base = |b: u8| {
+                matches!(
+                    b,
+                    0xC2 | 0xE2 | 0xC3 | 0xE3 | 0xCA | 0xEA | 0xD4 | 0xF4 | 0xD5 | 0xF5 | 0xDD | 0xFD
+                )
+            };
+            let is_ascii_vowel = |b: u8| {
+                matches!(
+                    b,
+                    b'a' | b'e' | b'i' | b'o' | b'u' | b'y' | b'A' | b'E' | b'I' | b'O' | b'U' | b'Y'
+                )
+            };
+            let is_cp1258_comb = |b: u8| matches!(b, 0xCC | 0xEC | 0xD2 | 0xF2 | 0xDE);
+            let looks_cp1258 = raw.windows(2).any(|w| {
+                let (b0, b1) = (w[0], w[1]);
+                (is_non_ascii_vn_base(b0) && is_cp1258_comb(b1))
+                    || (is_ascii_vowel(b0) && b1 == 0xDE)
+                    || (b0.is_ascii_lowercase() && is_ascii_vowel(b0) && matches!(b1, 0xCC | 0xD2))
+                    || (matches!(b0, b'a' | b'e' | b'o' | b'y' | b'A' | b'E' | b'O' | b'Y')
+                        && matches!(b1, 0xEC | 0xF2))
+            });
+            let cp = if looks_cp1258 { 1258 } else { 1252 };
+            Ok(raw.into_iter().map(|b| decode_codepage_byte(b, cp)).collect())
+        }
+    }
 }
 
 fn cp1252_to_char(b: u8) -> char {
@@ -1851,6 +2552,7 @@ fn extract_rtf_bytes(bytes: &[u8]) -> String {
     let mut depth: i32 = 0;
     let mut skip_depth: Option<i32> = None;
     let mut uc_stack: Vec<usize> = vec![1];
+    let mut ansicpg: u32 = 1252;
     let mut pending_hi_surrogate: Option<u16> = None;
 
     let flush_surrogate = |pending: &mut Option<u16>, out: &mut String| {
@@ -1892,13 +2594,31 @@ fn extract_rtf_bytes(bytes: &[u8]) -> String {
                         }
                         i += 1;
                     }
+                    b'~' => {
+                        flush_surrogate(&mut pending_hi_surrogate, &mut out);
+                        if skip_depth.is_none() {
+                            out.push(' ');
+                        }
+                        i += 1;
+                    }
+                    b'\n' | b'\r' => {
+                        flush_surrogate(&mut pending_hi_surrogate, &mut out);
+                        if skip_depth.is_none() {
+                            out.push('\n');
+                        }
+                        if bytes[i] == b'\r' && bytes.get(i + 1) == Some(&b'\n') {
+                            i += 2;
+                        } else {
+                            i += 1;
+                        }
+                    }
                     b'\'' => {
                         flush_surrogate(&mut pending_hi_surrogate, &mut out);
                         if i + 2 < bytes.len() {
                             if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
                                 if let Ok(v) = u8::from_str_radix(hex, 16) {
                                     if skip_depth.is_none() {
-                                        out.push(cp1252_to_char(v));
+                                        out.push(decode_codepage_byte(v, ansicpg));
                                     }
                                 }
                             }
@@ -1931,7 +2651,11 @@ fn extract_rtf_bytes(bytes: &[u8]) -> String {
                         if i < bytes.len() && bytes[i] == b' ' {
                             i += 1;
                         }
-                        if word == "uc" {
+                        if word == "ansicpg" {
+                            if let Ok(cp) = num_str.parse::<u32>() {
+                                ansicpg = cp;
+                            }
+                        } else if word == "uc" {
                             if let Ok(n) = num_str.parse::<usize>() {
                                 if let Some(top) = uc_stack.last_mut() {
                                     *top = n.min(8);
@@ -1947,11 +2671,11 @@ fn extract_rtf_bytes(bytes: &[u8]) -> String {
                             skip_depth = Some(depth);
                         } else if skip_depth.is_none() {
                             match word {
-                                "par" | "line" => {
+                                "par" | "line" | "row" => {
                                     flush_surrogate(&mut pending_hi_surrogate, &mut out);
                                     out.push('\n');
                                 }
-                                "tab" => {
+                                "tab" | "cell" => {
                                     flush_surrogate(&mut pending_hi_surrogate, &mut out);
                                     out.push('\t');
                                 }
@@ -1990,7 +2714,7 @@ fn extract_rtf_bytes(bytes: &[u8]) -> String {
             b => {
                 flush_surrogate(&mut pending_hi_surrogate, &mut out);
                 if skip_depth.is_none() {
-                    out.push(cp1252_to_char(b));
+                    out.push(decode_codepage_byte(b, ansicpg));
                 }
                 i += 1;
             }
@@ -2005,6 +2729,10 @@ fn extract_rtf_bytes(bytes: &[u8]) -> String {
 }
 
 fn read_document_text(src: &Path, from_ext: &str) -> Result<String, String> {
+    const MAX_DOC_BYTES: u64 = 256 * 1024 * 1024;
+    if fs::metadata(src).map(|m| m.len()).unwrap_or(0) > MAX_DOC_BYTES {
+        return Err("File exceeds the 256 MB memory safety limit.".into());
+    }
     match from_ext {
         "pdf" => {
             let extracted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -2142,7 +2870,7 @@ fn read_document_text(src: &Path, from_ext: &str) -> Result<String, String> {
             Ok(out.trim().to_string())
         }
         "html" => {
-            let raw = fs::read_to_string(src).map_err(|e| e.to_string())?;
+            let raw = read_text_auto_utf(src)?;
             Ok(strip_html_tags(strip_bom(&raw)))
         }
         "rtf" => {
@@ -2150,10 +2878,16 @@ fn read_document_text(src: &Path, from_ext: &str) -> Result<String, String> {
             Ok(extract_rtf_bytes(&bytes))
         }
         "txt" => {
-            let raw = fs::read_to_string(src).map_err(|e| e.to_string())?;
+            let raw = read_text_auto_utf(src)?;
             Ok(strip_bom(&raw).trim().to_string())
         }
         _other => {
+            let mut f = File::open(src).map_err(|e| e.to_string())?;
+            let mut probe = [0u8; 8192];
+            let n = f.read(&mut probe).map_err(|e| e.to_string())?;
+            if probe[..n].contains(&0) {
+                return Err("Binary file cannot be converted to plain text or PDF.".into());
+            }
             let bytes = fs::read(src).map_err(|e| e.to_string())?;
             if bytes.contains(&0) {
                 return Err("Binary file cannot be converted to plain text or PDF.".into());
@@ -2168,11 +2902,18 @@ fn read_document_text(src: &Path, from_ext: &str) -> Result<String, String> {
 fn xml_attr<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
     for quote in ['"', '\''] {
         let pat = format!("{}={}", name, quote);
-        if let Some(pos) = tag.find(&pat) {
-            let rest = &tag[pos + pat.len()..];
-            if let Some(end) = rest.find(quote) {
-                return Some(&rest[..end]);
+        let mut offset = 0;
+        while let Some(rel) = tag[offset..].find(&pat) {
+            let pos = offset + rel;
+            let valid_boundary = pos == 0
+                || tag.as_bytes()[pos - 1].is_ascii_whitespace();
+            if valid_boundary {
+                let rest = &tag[pos + pat.len()..];
+                if let Some(end) = rest.find(quote) {
+                    return Some(&rest[..end]);
+                }
             }
+            offset = pos + pat.len();
         }
     }
     None
@@ -2227,7 +2968,7 @@ fn resolve_epub_spine(archive: &mut ZipArchive<File>) -> Vec<String> {
         .and_then(|mut f| {
             crate::state::copy_bounded(&mut f, &mut container_buf, &mut meta_budget, "8 MB").ok()?;
             let xml = String::from_utf8_lossy(&container_buf);
-            xml_attr(&xml, "full-path").map(|s| s.to_string())
+            xml_attr(&xml, "full-path").map(decode_entities)
         });
     if let Some(opf) = opf_path {
         let opf_dir = opf
@@ -2246,22 +2987,53 @@ fn resolve_epub_spine(archive: &mut ZipArchive<File>) -> Vec<String> {
             let opf_xml = String::from_utf8_lossy(&opf_buf);
             let mut manifest: HashMap<String, String> = HashMap::new();
             for chunk in opf_xml.split("<item").skip(1) {
-                if chunk.starts_with("ref") {
+                if !chunk
+                    .as_bytes()
+                    .first()
+                    .is_some_and(|b| b.is_ascii_whitespace() || *b == b'/' || *b == b'>')
+                {
                     continue;
                 }
                 let Some(end) = chunk.find('>') else { continue };
                 let tag = &chunk[..end];
                 if let (Some(id), Some(href)) = (xml_attr(tag, "id"), xml_attr(tag, "href")) {
-                    manifest.insert(id.to_string(), normalize_epub_href(opf_dir, href));
+                    manifest.insert(
+                        decode_entities(id),
+                        normalize_epub_href(opf_dir, &decode_entities(href)),
+                    );
+                }
+            }
+            let mut existing_exact: HashMap<String, String> = HashMap::new();
+            let mut existing_ci: HashMap<String, String> = HashMap::new();
+            for i in 0..archive.len() {
+                if let Ok(e) = archive.by_index(i) {
+                    let raw = e.name().to_string();
+                    let norm = raw.replace('\\', "/");
+                    existing_ci
+                        .entry(norm.to_ascii_lowercase())
+                        .or_insert_with(|| raw.clone());
+                    existing_exact.insert(norm, raw);
                 }
             }
             let mut ordered = Vec::new();
             for chunk in opf_xml.split("<itemref").skip(1) {
+                if !chunk
+                    .as_bytes()
+                    .first()
+                    .is_some_and(|b| b.is_ascii_whitespace() || *b == b'/' || *b == b'>')
+                {
+                    continue;
+                }
                 let Some(end) = chunk.find('>') else { continue };
                 let tag = &chunk[..end];
                 if let Some(idref) = xml_attr(tag, "idref") {
-                    if let Some(path) = manifest.get(idref) {
-                        ordered.push(path.clone());
+                    if let Some(path) = manifest.get(&decode_entities(idref)) {
+                        let matched = existing_exact
+                            .get(path)
+                            .or_else(|| existing_ci.get(&path.to_ascii_lowercase()));
+                        if let Some(raw_name) = matched {
+                            ordered.push(raw_name.clone());
+                        }
                     }
                 }
             }
@@ -2305,9 +3077,26 @@ fn load_system_ttf() -> Result<Vec<u8>, String> {
     Err("No TrueType font found on system for UTF-8 PDF rendering".into())
 }
 
-fn wrap_text_lines(text: &str, max_chars: usize) -> Vec<String> {
+fn char_width_em(c: char) -> f32 {
+    let u = c as u32;
+    if u > 0x2E80 {
+        1.0
+    } else if c == ' ' {
+        0.26
+    } else if matches!(c, 'i' | 'l' | 'I' | '!' | '.' | ',' | ':' | ';' | '\'' | '|') {
+        0.28
+    } else if matches!(c, 'm' | 'w' | 'M' | 'W' | '@' | '%') {
+        0.82
+    } else if c.is_ascii_uppercase() || c.is_uppercase() {
+        0.64
+    } else {
+        0.52
+    }
+}
+
+fn wrap_text_lines_em(text: &str, max_em: f32) -> Vec<String> {
     let mut lines = Vec::new();
-    let max_c = max_chars.max(10);
+    let limit = max_em.max(8.0);
     for raw_line in text.lines() {
         let expanded = raw_line.replace('\t', "    ");
         let trimmed = expanded.trim_end();
@@ -2315,47 +3104,69 @@ fn wrap_text_lines(text: &str, max_chars: usize) -> Vec<String> {
             lines.push(String::new());
             continue;
         }
-        let indent_len = trimmed.len() - trimmed.trim_start().len();
-        let indent = &trimmed[..indent_len];
-        let indent_chars = indent.chars().count();
-        let mut cur = indent.to_string();
-        for word in trimmed.split_whitespace() {
-            let wlen = word.chars().count();
-            let clen = cur.chars().count();
-            if clen == indent_chars {
-                if wlen <= max_c {
-                    cur.push_str(word);
-                } else {
-                    let chars: Vec<char> = word.chars().collect();
-                    for chunk in chars.chunks(max_c) {
-                        lines.push(chunk.iter().collect());
+        let mut cur = String::new();
+        let mut cur_w = 0.0f32;
+        let mut word = String::new();
+        let mut word_w = 0.0f32;
+        let flush_word = |lines: &mut Vec<String>, cur: &mut String, cur_w: &mut f32, word: &mut String, word_w: &mut f32| {
+            if word.is_empty() {
+                return;
+            }
+            if *cur_w > 0.0 && *cur_w + *word_w > limit {
+                lines.push(std::mem::take(cur));
+                *cur_w = 0.0;
+            }
+            if *word_w > limit {
+                for ch in word.chars() {
+                    let cw = char_width_em(ch);
+                    if *cur_w > 0.0 && *cur_w + cw > limit {
+                        lines.push(std::mem::take(cur));
+                        *cur_w = 0.0;
                     }
-                    cur = indent.to_string();
+                    cur.push(ch);
+                    *cur_w += cw;
                 }
-            } else if clen + 1 + wlen <= max_c {
-                cur.push(' ');
-                cur.push_str(word);
+                word.clear();
+                *word_w = 0.0;
             } else {
-                lines.push(cur);
-                if wlen <= max_c {
-                    cur = format!("{}{}", indent, word);
+                cur.push_str(word);
+                *cur_w += *word_w;
+                word.clear();
+                *word_w = 0.0;
+            }
+        };
+
+        for ch in trimmed.chars() {
+            if ch == ' ' {
+                flush_word(&mut lines, &mut cur, &mut cur_w, &mut word, &mut word_w);
+                let sw = char_width_em(' ');
+                if cur_w + sw > limit {
+                    lines.push(cur.trim_end().to_string());
+                    cur.clear();
+                    cur_w = 0.0;
                 } else {
-                    let chars: Vec<char> = word.chars().collect();
-                    for chunk in chars.chunks(max_c) {
-                        lines.push(chunk.iter().collect());
-                    }
-                    cur = indent.to_string();
+                    cur.push(' ');
+                    cur_w += sw;
                 }
+            } else {
+                word.push(ch);
+                word_w += char_width_em(ch);
             }
         }
-        if cur.chars().count() > indent_chars {
-            lines.push(cur);
+        flush_word(&mut lines, &mut cur, &mut cur_w, &mut word, &mut word_w);
+        if !cur.is_empty() {
+            lines.push(cur.trim_end().to_string());
         }
     }
     if lines.is_empty() {
         lines.push(String::new());
     }
     lines
+}
+
+#[cfg(test)]
+fn wrap_text_lines(text: &str, max_chars: usize) -> Vec<String> {
+    wrap_text_lines_em(text, max_chars as f32 * 0.52)
 }
 
 fn write_text_as_pdf(text: &str, dst: &Path) -> Result<(), String> {
@@ -2368,12 +3179,10 @@ fn write_text_as_pdf(text: &str, dst: &Path) -> Result<(), String> {
     let margin = 48.0f32;
     let font_size = 10.5f32;
     let line_h = 15.0f32;
-    let has_wide = text.chars().any(|c| c as u32 > 0x2E80);
-    let avg_w = if has_wide { font_size * 0.60 } else { font_size * 0.52 };
-    let max_chars = ((page_w - margin * 2.0) / avg_w) as usize;
+    let max_em = (page_w - margin * 2.0) / font_size;
     let lines_per_page = ((page_h - margin * 2.0) / line_h).floor() as usize;
 
-    let wrapped = wrap_text_lines(text, max_chars.max(40));
+    let wrapped = wrap_text_lines_em(text, max_em);
     let mut doc = Document::new();
     let ink = Fill {
         paint: rgb::Color::new(15, 15, 18).into(),
@@ -2427,11 +3236,21 @@ fn write_text_as_docx(text: &str, dst: &Path) -> Result<(), String> {
 
     let mut body = String::new();
     for line in text.lines() {
-        let escaped = xml_escape(line);
-        body.push_str(&format!(
-            "<w:p><w:r><w:t xml:space=\"preserve\">{}</w:t></w:r></w:p>",
-            escaped
-        ));
+        body.push_str("<w:p><w:r>");
+        let mut first = true;
+        for seg in line.split('\t') {
+            if !first {
+                body.push_str("<w:tab/>");
+            }
+            first = false;
+            if !seg.is_empty() {
+                body.push_str(&format!(
+                    "<w:t xml:space=\"preserve\">{}</w:t>",
+                    xml_escape(seg)
+                ));
+            }
+        }
+        body.push_str("</w:r></w:p>");
     }
     if body.is_empty() {
         body.push_str("<w:p/>");
@@ -2564,7 +3383,7 @@ fn rows_to_md_table(headers: &[String], rows: &[Vec<String>]) -> String {
     if headers.is_empty() {
         return String::new();
     }
-    let clean = |v: &str| v.replace('|', "\\|").replace('\n', " ");
+    let clean = |v: &str| v.replace('|', "\\|").replace(['\r', '\n'], " ");
     let mut out = format!(
         "| {} |\n| {} |\n",
         headers.iter().map(|h| clean(h)).collect::<Vec<_>>().join(" | "),
@@ -2579,7 +3398,12 @@ fn rows_to_md_table(headers: &[String], rows: &[Vec<String>]) -> String {
     out
 }
 
-fn rows_to_delimited(headers: &[String], rows: &[Vec<String>], delim: u8) -> Result<String, String> {
+fn rows_to_delimited(
+    headers: &[String],
+    rows: &[Vec<String>],
+    delim: u8,
+    utf8_bom: bool,
+) -> Result<String, String> {
     let mut wtr = csv::WriterBuilder::new()
         .delimiter(delim)
         .from_writer(Vec::new());
@@ -2589,7 +3413,13 @@ fn rows_to_delimited(headers: &[String], rows: &[Vec<String>], delim: u8) -> Res
     for row in rows {
         wtr.write_record(row).map_err(|e| e.to_string())?;
     }
-    String::from_utf8(wtr.into_inner().map_err(|e| e.to_string())?).map_err(|e| e.to_string())
+    let raw = String::from_utf8(wtr.into_inner().map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
+    if utf8_bom {
+        Ok(format!("\u{feff}{}", raw))
+    } else {
+        Ok(raw)
+    }
 }
 
 fn dedup_headers<I: IntoIterator<Item = String>>(iter: I) -> Vec<String> {
@@ -2649,23 +3479,30 @@ fn value_to_table(val: &Value) -> Result<(Vec<String>, Vec<Vec<String>>), String
     Ok((headers, rows))
 }
 
-fn strip_json_nulls(val: &Value) -> Value {
+fn strip_json_nulls(val: &Value, dropped: &mut bool) -> Value {
     match val {
         Value::Object(map) => {
             let mut out = Map::new();
             for (k, v) in map {
-                if !v.is_null() {
-                    out.insert(k.clone(), strip_json_nulls(v));
+                if v.is_null() {
+                    *dropped = true;
+                } else {
+                    out.insert(k.clone(), strip_json_nulls(v, dropped));
                 }
             }
             Value::Object(out)
         }
-        Value::Array(arr) => Value::Array(
-            arr.iter()
-                .filter(|v| !v.is_null())
-                .map(strip_json_nulls)
-                .collect(),
-        ),
+        Value::Array(arr) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for v in arr {
+                if v.is_null() {
+                    *dropped = true;
+                } else {
+                    out.push(strip_json_nulls(v, dropped));
+                }
+            }
+            Value::Array(out)
+        }
         other => other.clone(),
     }
 }
@@ -2677,18 +3514,21 @@ fn write_table_or_value(
     title: &str,
     dst: &Path,
     to_ext: &str,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     match to_ext {
         "json" => {
             let s = serde_json::to_string_pretty(val).map_err(|e| e.to_string())?;
-            fs::write(dst, s).map_err(|e| e.to_string())
+            fs::write(dst, s).map_err(|e| e.to_string())?;
+            Ok(false)
         }
         "yaml" | "yml" => {
             let s = serde_yaml::to_string(val).map_err(|e| e.to_string())?;
-            fs::write(dst, s).map_err(|e| e.to_string())
+            fs::write(dst, s).map_err(|e| e.to_string())?;
+            Ok(false)
         }
         "toml" => {
-            let cleaned = strip_json_nulls(val);
+            let mut dropped = false;
+            let cleaned = strip_json_nulls(val, &mut dropped);
             let root = if cleaned.is_object() {
                 cleaned
             } else {
@@ -2698,26 +3538,37 @@ fn write_table_or_value(
             };
             let tv: toml::Value = serde_json::from_value(root).map_err(|e| e.to_string())?;
             let s = toml::to_string_pretty(&tv).map_err(|e| e.to_string())?;
-            fs::write(dst, s).map_err(|e| e.to_string())
+            fs::write(dst, s).map_err(|e| e.to_string())?;
+            Ok(dropped)
         }
         "csv" => {
-            let s = rows_to_delimited(headers, rows, b',')?;
-            fs::write(dst, s).map_err(|e| e.to_string())
+            let s = rows_to_delimited(headers, rows, b',', true)?;
+            fs::write(dst, s).map_err(|e| e.to_string())?;
+            Ok(false)
         }
         "tsv" => {
-            let s = rows_to_delimited(headers, rows, b'\t')?;
-            fs::write(dst, s).map_err(|e| e.to_string())
+            let s = rows_to_delimited(headers, rows, b'\t', false)?;
+            fs::write(dst, s).map_err(|e| e.to_string())?;
+            Ok(false)
         }
-        "html" => write_html_page(title, &rows_to_html_table(headers, rows), dst),
-        "md" => fs::write(dst, rows_to_md_table(headers, rows)).map_err(|e| e.to_string()),
+        "html" => {
+            write_html_page(title, &rows_to_html_table(headers, rows), dst)?;
+            Ok(false)
+        }
+        "md" => {
+            fs::write(dst, rows_to_md_table(headers, rows)).map_err(|e| e.to_string())?;
+            Ok(false)
+        }
         "txt" => {
-            let mut txt = headers.join("\t");
+            let esc = |s: &str| s.replace('\t', " ").replace('\r', "").replace('\n', " ");
+            let mut txt = headers.iter().map(|h| esc(h)).collect::<Vec<_>>().join("\t");
             txt.push('\n');
             for r in rows {
-                txt.push_str(&r.join("\t"));
+                txt.push_str(&r.iter().map(|c| esc(c)).collect::<Vec<_>>().join("\t"));
                 txt.push('\n');
             }
-            fs::write(dst, txt).map_err(|e| e.to_string())
+            fs::write(dst, txt).map_err(|e| e.to_string())?;
+            Ok(false)
         }
         "pdf" => {
             let mut txt = headers.join(" | ");
@@ -2728,7 +3579,8 @@ fn write_table_or_value(
                 txt.push_str(&r.join(" | "));
                 txt.push('\n');
             }
-            write_text_as_pdf(&txt, dst)
+            write_text_as_pdf(&txt, dst)?;
+            Ok(false)
         }
         other => Err(format!("Unsupported tabular target: {}", other)),
     }
@@ -2740,7 +3592,25 @@ pub fn convert_data_native(
     from_ext: &str,
     to_ext: &str,
 ) -> Result<(), String> {
-    let raw_full = fs::read_to_string(src).map_err(|e| format!("Failed to read file: {}", e))?;
+    let cancel = Arc::new(AtomicBool::new(false));
+    convert_data_native_note(src, dst, from_ext, to_ext, &cancel).map(|_| ())
+}
+
+fn convert_data_native_note(
+    src: &Path,
+    dst: &Path,
+    from_ext: &str,
+    to_ext: &str,
+    cancel: &Arc<AtomicBool>,
+) -> Result<String, String> {
+    const MAX_DATA_BYTES: u64 = 256 * 1024 * 1024;
+    if cancel.load(Ordering::Acquire) {
+        return Err("Cancelled".into());
+    }
+    if fs::metadata(src).map(|m| m.len()).unwrap_or(0) > MAX_DATA_BYTES {
+        return Err("Data file exceeds the 256 MB memory safety limit.".into());
+    }
+    let raw_full = read_text_auto_utf(src)?;
     let raw = strip_bom(&raw_full);
     let title = src.file_stem().and_then(|s| s.to_str()).unwrap_or("Data");
 
@@ -2758,6 +3628,7 @@ pub fn convert_data_native(
             let delim = if from_ext == "tsv" { b'\t' } else { b',' };
             let mut rdr = csv::ReaderBuilder::new()
                 .delimiter(delim)
+                .flexible(true)
                 .from_reader(raw.as_bytes());
             let headers = dedup_headers(
                 rdr.headers()
@@ -2768,6 +3639,9 @@ pub fn convert_data_native(
             let mut raw_rows = Vec::new();
             let mut obj_rows = Vec::new();
             for rec in rdr.records() {
+                if cancel.load(Ordering::Acquire) {
+                    return Err("Cancelled".into());
+                }
                 let rec = rec.map_err(|e| format!("Invalid CSV/TSV row: {}", e))?;
                 let mut obj = Map::new();
                 let mut row_vec = Vec::with_capacity(headers.len());
@@ -2793,17 +3667,29 @@ pub fn convert_data_native(
     } else {
         (Vec::new(), Vec::new())
     };
-    write_table_or_value(&headers, &rows, &val, title, dst, to_ext)
+    let dropped_nulls = write_table_or_value(&headers, &rows, &val, title, dst, to_ext)?;
+    Ok(if dropped_nulls {
+        "Null values omitted for TOML".into()
+    } else if to_ext == "csv" {
+        "UTF-8 BOM (Excel-ready)".into()
+    } else {
+        "Lossless data".into()
+    })
 }
 
-pub fn convert_spreadsheet_native(src: &Path, dst: &Path, to_ext: &str) -> Result<(), String> {
+type SheetTable = (String, Vec<String>, Vec<Vec<String>>, Value);
+
+fn load_workbook_sheets(src: &Path) -> Result<Vec<SheetTable>, String> {
+    const MAX_SHEET_BYTES: u64 = 256 * 1024 * 1024;
+    if fs::metadata(src).map(|m| m.len()).unwrap_or(0) > MAX_SHEET_BYTES {
+        return Err("Spreadsheet exceeds the 256 MB memory safety limit.".into());
+    }
     let mut wb = open_workbook_auto(src)
         .map_err(|e| format!("Failed to open spreadsheet: {}", e))?;
     let sheet_names = wb.sheet_names();
     if sheet_names.is_empty() {
         return Err("Spreadsheet contains no worksheets".into());
     }
-    type SheetTable = (String, Vec<String>, Vec<Vec<String>>, Value);
     let mut sheets: Vec<SheetTable> = Vec::new();
     for sname in &sheet_names {
         let Ok(range) = wb.worksheet_range(sname) else {
@@ -2835,10 +3721,72 @@ pub fn convert_spreadsheet_native(src: &Path, dst: &Path, to_ext: &str) -> Resul
     if sheets.is_empty() {
         return Err("Worksheet is empty".into());
     }
+    Ok(sheets)
+}
+
+fn convert_spreadsheet_delimited_multi(
+    src: &Path,
+    out_dir: &Path,
+    from_ext: &str,
+    to_ext: &str,
+    cancel: &Arc<AtomicBool>,
+) -> Result<(PathBuf, Vec<PathBuf>, String), String> {
+    if cancel.load(Ordering::Acquire) {
+        return Err("Cancelled".into());
+    }
+    let sheets = load_workbook_sheets(src)?;
+    let stem = raw_source_stem(src, from_ext);
+    let delim = if to_ext == "tsv" { b'\t' } else { b',' };
+    let utf8_bom = to_ext == "csv";
+    let mut written: Vec<PathBuf> = Vec::new();
+    let mut reservations: Vec<OutputReservation> = Vec::new();
+    let total = sheets.len();
+
+    for (sname, headers, rows, _) in sheets {
+        if cancel.load(Ordering::Acquire) {
+            for p in written {
+                let _ = fs::remove_file(p);
+            }
+            return Err("Cancelled".into());
+        }
+        let out_stem = if total == 1 {
+            stem.clone()
+        } else {
+            format!("{}_{}", stem, sanitize_output_stem(&sname))
+        };
+        let (out_path, resv) = reserve_output_path_with_stem(out_dir, &out_stem, src, to_ext);
+        let content = rows_to_delimited(&headers, &rows, delim, utf8_bom)?;
+        if let Err(e) = crate::state::write_file_atomic(&out_path, content.as_bytes()) {
+            for p in written {
+                let _ = fs::remove_file(p);
+            }
+            return Err(e);
+        }
+        written.push(out_path);
+        reservations.push(resv);
+    }
+
+    let first = written.remove(0);
+    let note = if total == 1 {
+        if utf8_bom {
+            "UTF-8 BOM (Excel-ready)".into()
+        } else {
+            "Spreadsheet export".into()
+        }
+    } else if utf8_bom {
+        format!("Exported {} sheets (UTF-8 BOM)", total)
+    } else {
+        format!("Exported {} sheets", total)
+    };
+    Ok((first, written, note))
+}
+
+pub fn convert_spreadsheet_native(src: &Path, dst: &Path, to_ext: &str) -> Result<(), String> {
+    let mut sheets = load_workbook_sheets(src)?;
     let title = src.file_stem().and_then(|s| s.to_str()).unwrap_or("Sheet");
     if sheets.len() == 1 {
         let (_, headers, rows, val) = sheets.remove(0);
-        return write_table_or_value(&headers, &rows, &val, title, dst, to_ext);
+        return write_table_or_value(&headers, &rows, &val, title, dst, to_ext).map(|_| ());
     }
     match to_ext {
         "json" => {
@@ -2890,17 +3838,63 @@ pub fn convert_spreadsheet_native(src: &Path, dst: &Path, to_ext: &str) -> Resul
         }
         _ => {
             let (_, headers, rows, val) = sheets.remove(0);
-            write_table_or_value(&headers, &rows, &val, title, dst, to_ext)
+            write_table_or_value(&headers, &rows, &val, title, dst, to_ext).map(|_| ())
         }
     }
 }
 
-/* ---------- Pure-Rust Archive Converter (with Zip-Slip Protection) ---------- */
+/* ---------- Pure-Rust Archive Converter (with Zip-Slip + Win Reserved Protection) ---------- */
+fn is_windows_reserved_name(name: &str) -> bool {
+    let trimmed = name.trim_end_matches(['.', ' ']);
+    let stem = trimmed.split('.').next().unwrap_or(trimmed).to_ascii_uppercase();
+    matches!(
+        stem.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+fn is_safe_win_component(name: &str) -> bool {
+    if name.is_empty() || name.contains(':') || name.ends_with('.') || name.ends_with(' ') {
+        return false;
+    }
+    !is_windows_reserved_name(name)
+}
+
 pub fn safe_join(base: &Path, entry_path: &Path) -> Result<PathBuf, String> {
     let mut clean = PathBuf::new();
     for comp in entry_path.components() {
         match comp {
-            Component::Normal(c) => clean.push(c),
+            Component::Normal(c) => {
+                let s = c.to_string_lossy();
+                if !is_safe_win_component(&s) {
+                    return Err(format!(
+                        "Unsafe archive entry rejected: {}",
+                        entry_path.display()
+                    ));
+                }
+                clean.push(c);
+            }
             Component::CurDir => {}
             Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
                 return Err(format!(
@@ -2918,8 +3912,14 @@ fn add_dir_to_zip(
     root: &Path,
     current: &Path,
     options: SimpleFileOptions,
+    remaining: &mut u64,
+    cancel: Option<&Arc<AtomicBool>>,
 ) -> Result<(), String> {
-    for entry in fs::read_dir(current).map_err(|e| e.to_string())?.flatten() {
+    for entry_res in fs::read_dir(current).map_err(|e| e.to_string())? {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err("Cancelled".into());
+        }
+        let entry = entry_res.map_err(|e| e.to_string())?;
         let p = entry.path();
         let rel = p
             .strip_prefix(root)
@@ -2929,11 +3929,17 @@ fn add_dir_to_zip(
         if p.is_dir() {
             zip.add_directory(format!("{}/", rel), options)
                 .map_err(|e| e.to_string())?;
-            add_dir_to_zip(zip, root, &p, options)?;
+            add_dir_to_zip(zip, root, &p, options, remaining, cancel)?;
         } else if p.is_file() {
-            zip.start_file(rel, options).map_err(|e| e.to_string())?;
+            let file_len = fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+            let opts = if file_len >= 0xF000_0000 {
+                options.large_file(true)
+            } else {
+                options
+            };
+            zip.start_file(rel, opts).map_err(|e| e.to_string())?;
             let mut f = File::open(&p).map_err(|e| e.to_string())?;
-            io::copy(&mut f, zip).map_err(|e| e.to_string())?;
+            crate::state::copy_bounded_cancel(&mut f, zip, remaining, "4 GB", cancel)?;
         }
     }
     Ok(())
@@ -2945,98 +3951,158 @@ pub fn convert_archive_native(
     from_ext: &str,
     to_ext: &str,
 ) -> Result<(), String> {
-    let stage = std::env::temp_dir().join(format!("hustfy-arch-{}", Uuid::new_v4()));
-    fs::create_dir_all(&stage).map_err(|e| e.to_string())?;
+    convert_archive_native_cancel(src, dst, from_ext, to_ext, None).map(|_| ())
+}
 
-    let result = (|| -> Result<(), String> {
-        const MAX_ARCHIVE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
-        const MAX_ARCHIVE_ENTRIES: usize = 10_000;
-        let mut remaining = MAX_ARCHIVE_BYTES;
-        match from_ext {
-            "zip" => {
-                let file = File::open(src).map_err(|e| e.to_string())?;
-                let mut archive = ZipArchive::new(file).map_err(|e| e.to_string())?;
-                if archive.len() > MAX_ARCHIVE_ENTRIES {
-                    return Err("Archive exceeds the 10,000 entry safety limit".into());
+fn convert_archive_native_cancel(
+    src: &Path,
+    dst: &Path,
+    from_ext: &str,
+    to_ext: &str,
+    cancel: Option<&Arc<AtomicBool>>,
+) -> Result<String, String> {
+    let stage_parent = dst.parent().filter(|p| p.is_dir()).unwrap_or_else(|| Path::new("."));
+    let cand_stage = stage_parent.join(format!(".hustfy-arch-{}", Uuid::new_v4().simple()));
+    let stage = if fs::create_dir_all(&cand_stage).is_ok() {
+        cand_stage
+    } else {
+        let fallback = std::env::temp_dir().join(format!("hustfy-arch-{}", Uuid::new_v4()));
+        fs::create_dir_all(&fallback).map_err(|e| e.to_string())?;
+        fallback
+    };
+    let _stage_guard = TempDirGuard(stage.clone());
+
+    const MAX_ARCHIVE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+    const MAX_ARCHIVE_ENTRIES: usize = 10_000;
+    let mut remaining = MAX_ARCHIVE_BYTES;
+    let mut skipped_links = 0usize;
+
+    match from_ext {
+        "zip" => {
+            let file = File::open(src).map_err(|e| e.to_string())?;
+            let mut archive = ZipArchive::new(file).map_err(|e| e.to_string())?;
+            if archive.len() > MAX_ARCHIVE_ENTRIES {
+                return Err("Archive exceeds the 10,000 entry safety limit".into());
+            }
+            for i in 0..archive.len() {
+                if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                    return Err("Cancelled".into());
                 }
-                for i in 0..archive.len() {
-                    let mut entry = archive.by_index(i).map_err(|e| e.to_string())?;
-                    let enclosed = entry
-                        .enclosed_name()
-                        .ok_or_else(|| "Unsafe zip entry path rejected".to_string())?;
-                    let out_p = safe_join(&stage, &enclosed)?;
-                    if entry.is_dir() {
-                        fs::create_dir_all(&out_p).map_err(|e| e.to_string())?;
-                    } else {
-                        if let Some(parent) = out_p.parent() {
-                            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-                        }
-                        let mut out_f = File::create(&out_p).map_err(|e| e.to_string())?;
-                        crate::state::copy_bounded(&mut entry, &mut out_f, &mut remaining, "4 GB")?;
+                let mut entry = archive.by_index(i).map_err(|e| e.to_string())?;
+                if entry.is_symlink() {
+                    skipped_links += 1;
+                    continue;
+                }
+                let enclosed = entry
+                    .enclosed_name()
+                    .ok_or_else(|| "Unsafe zip entry path rejected".to_string())?;
+                let out_p = safe_join(&stage, &enclosed)?;
+                if entry.is_dir() {
+                    fs::create_dir_all(&out_p).map_err(|e| e.to_string())?;
+                } else {
+                    if let Some(parent) = out_p.parent() {
+                        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
                     }
+                    let mut out_f = File::create(&out_p).map_err(|e| e.to_string())?;
+                    crate::state::copy_bounded_cancel(
+                        &mut entry,
+                        &mut out_f,
+                        &mut remaining,
+                        "4 GB",
+                        cancel,
+                    )?;
                 }
             }
-            "tar" => {
-                let file = File::open(src).map_err(|e| e.to_string())?;
-                let mut archive = tar::Archive::new(file);
-                unpack_tar_safely(&mut archive, &stage, &mut remaining, MAX_ARCHIVE_ENTRIES)?;
-            }
-            "tar.gz" | "tgz" => {
-                let file = File::open(src).map_err(|e| e.to_string())?;
-                let dec = MultiGzDecoder::new(file);
-                let mut archive = tar::Archive::new(dec);
-                unpack_tar_safely(&mut archive, &stage, &mut remaining, MAX_ARCHIVE_ENTRIES)?;
-            }
-            "gz" => {
-                let file = File::open(src).map_err(|e| e.to_string())?;
-                let mut dec = MultiGzDecoder::new(file);
-                let out_name = src
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("file.bin");
-                let mut out_f = File::create(stage.join(out_name)).map_err(|e| e.to_string())?;
-                crate::state::copy_bounded(&mut dec, &mut out_f, &mut remaining, "4 GB")?;
-            }
-            other => return Err(format!("Unsupported source archive: {}", other)),
         }
-
-        match to_ext {
-            "zip" => {
-                let file = File::create(dst).map_err(|e| e.to_string())?;
-                let mut zip = ZipWriter::new(file);
-                let opts =
-                    SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
-                add_dir_to_zip(&mut zip, &stage, &stage, opts)?;
-                zip.finish().map_err(|e| e.to_string())?;
-            }
-            "tar.gz" => {
-                let file = File::create(dst).map_err(|e| e.to_string())?;
-                let enc = GzEncoder::new(file, Compression::default());
-                let mut builder = tar::Builder::new(enc);
-                builder
-                    .append_dir_all(".", &stage)
-                    .map_err(|e| e.to_string())?;
-                let enc = builder.into_inner().map_err(|e| e.to_string())?;
-                enc.finish().map_err(|e| e.to_string())?;
-            }
-            "tar" => {
-                let file = File::create(dst).map_err(|e| e.to_string())?;
-                let mut builder = tar::Builder::new(file);
-                builder
-                    .append_dir_all(".", &stage)
-                    .map_err(|e| e.to_string())?;
-                builder.finish().map_err(|e| e.to_string())?;
-            }
-            other => return Err(format!("Unsupported target archive: {}", other)),
+        "tar" => {
+            let file = File::open(src).map_err(|e| e.to_string())?;
+            let mut archive = tar::Archive::new(file);
+            skipped_links = unpack_tar_safely(
+                &mut archive,
+                &stage,
+                &mut remaining,
+                MAX_ARCHIVE_ENTRIES,
+                cancel,
+            )?;
         }
-        Ok(())
-    })();
-
-    let _ = fs::remove_dir_all(&stage);
-    if result.is_err() {
-        let _ = fs::remove_file(dst);
+        "tar.gz" | "tgz" => {
+            let file = File::open(src).map_err(|e| e.to_string())?;
+            let dec = MultiGzDecoder::new(file);
+            let mut archive = tar::Archive::new(dec);
+            skipped_links = unpack_tar_safely(
+                &mut archive,
+                &stage,
+                &mut remaining,
+                MAX_ARCHIVE_ENTRIES,
+                cancel,
+            )?;
+        }
+        "gz" => {
+            let file = File::open(src).map_err(|e| e.to_string())?;
+            let mut dec = MultiGzDecoder::new(file);
+            let raw_name = src
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("file.bin");
+            let out_name = if is_safe_win_component(raw_name) {
+                raw_name.to_string()
+            } else {
+                sanitize_output_stem(raw_name)
+            };
+            let mut out_f = File::create(stage.join(out_name)).map_err(|e| e.to_string())?;
+            crate::state::copy_bounded_cancel(
+                &mut dec,
+                &mut out_f,
+                &mut remaining,
+                "4 GB",
+                cancel,
+            )?;
+        }
+        other => return Err(format!("Unsupported source archive: {}", other)),
     }
-    result
+
+    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        return Err("Cancelled".into());
+    }
+    let total_extracted = MAX_ARCHIVE_BYTES.saturating_sub(remaining);
+
+    match to_ext {
+        "zip" => {
+            let file = File::create(dst).map_err(|e| e.to_string())?;
+            let mut zip = ZipWriter::new(file);
+            let opts = SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated)
+                .large_file(total_extracted >= 0xF000_0000);
+            let mut zip_remaining = MAX_ARCHIVE_BYTES;
+            add_dir_to_zip(&mut zip, &stage, &stage, opts, &mut zip_remaining, cancel)?;
+            zip.finish().map_err(|e| e.to_string())?;
+        }
+        "tar.gz" => {
+            let file = File::create(dst).map_err(|e| e.to_string())?;
+            let enc = GzEncoder::new(file, Compression::default());
+            let mut builder = tar::Builder::new(enc);
+            builder
+                .append_dir_all(".", &stage)
+                .map_err(|e| e.to_string())?;
+            let enc = builder.into_inner().map_err(|e| e.to_string())?;
+            enc.finish().map_err(|e| e.to_string())?;
+        }
+        "tar" => {
+            let file = File::create(dst).map_err(|e| e.to_string())?;
+            let mut builder = tar::Builder::new(file);
+            builder
+                .append_dir_all(".", &stage)
+                .map_err(|e| e.to_string())?;
+            builder.finish().map_err(|e| e.to_string())?;
+        }
+        other => return Err(format!("Unsupported target archive: {}", other)),
+    }
+
+    Ok(if skipped_links > 0 {
+        format!("Skipped {} symlink/link entries", skipped_links)
+    } else {
+        "Lossless archive".into()
+    })
 }
 
 fn unpack_tar_safely<R: io::Read>(
@@ -3044,33 +4110,109 @@ fn unpack_tar_safely<R: io::Read>(
     stage: &Path,
     remaining: &mut u64,
     max_entries: usize,
-) -> Result<(), String> {
+    cancel: Option<&Arc<AtomicBool>>,
+) -> Result<usize, String> {
     let mut count = 0usize;
+    let mut skipped_links = 0usize;
     for entry in archive.entries().map_err(|e| e.to_string())? {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err("Cancelled".into());
+        }
         count += 1;
         if count > max_entries {
             return Err("Archive exceeds the 10,000 entry safety limit".into());
         }
         let mut entry = entry.map_err(|e| e.to_string())?;
+        let etype = entry.header().entry_type();
+        if etype.is_symlink() || etype.is_hard_link() {
+            skipped_links += 1;
+            continue;
+        }
         let rel = entry.path().map_err(|e| e.to_string())?.into_owned();
         let out_p = safe_join(stage, &rel)?;
-        if entry.header().entry_type().is_dir() {
+        if etype.is_dir() {
             fs::create_dir_all(&out_p).map_err(|e| e.to_string())?;
-        } else if entry.header().entry_type().is_file() {
+        } else if etype.is_file() {
             if let Some(parent) = out_p.parent() {
                 fs::create_dir_all(parent).map_err(|e| e.to_string())?;
             }
             let mut out_f = File::create(&out_p).map_err(|e| e.to_string())?;
-            crate::state::copy_bounded(&mut entry, &mut out_f, remaining, "4 GB")?;
+            crate::state::copy_bounded_cancel(&mut entry, &mut out_f, remaining, "4 GB", cancel)?;
         }
     }
-    Ok(())
+    Ok(skipped_links)
 }
 
 /* ---------- External Subprocess Converters ---------- */
 fn strip_verbatim_prefix(p: &Path) -> String {
     let s = p.to_string_lossy().to_string();
-    s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
+    if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{}", unc)
+    } else {
+        s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
+    }
+}
+
+fn file_contains_any_utf16_marker(src: &Path, markers: &[&[u8]]) -> bool {
+    let Ok(mut f) = File::open(src) else {
+        return false;
+    };
+    let max_overlap = markers.iter().map(|m| m.len()).max().unwrap_or(0);
+    let mut buf = vec![0u8; 256 * 1024];
+    let mut carry = 0usize;
+    loop {
+        let n = match f.read(&mut buf[carry..]) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => n,
+        };
+        let end = carry + n;
+        let slice = &buf[..end];
+        if markers
+            .iter()
+            .any(|m| slice.windows(m.len()).any(|w| w == *m))
+        {
+            return true;
+        }
+        if end < max_overlap {
+            break;
+        }
+        carry = max_overlap.saturating_sub(1);
+        buf.copy_within(end - carry..end, 0);
+    }
+    false
+}
+
+fn detect_encrypted_office(src: &Path, from_ext: &str) -> bool {
+    const ENC_PACKAGE: &[u8] = b"E\0n\0c\0r\0y\0p\0t\0e\0d\0P\0a\0c\0k\0a\0g\0e\0";
+    const ENC_INFO: &[u8] = b"E\0n\0c\0r\0y\0p\0t\0i\0o\0n\0I\0n\0f\0o\0";
+    const ENC_SUMMARY: &[u8] = b"E\0n\0c\0r\0y\0p\0t\0e\0d\0S\0u\0m\0m\0a\0r\0y\0";
+
+    let mut header = [0u8; 8];
+    let Ok(mut f) = File::open(src) else {
+        return false;
+    };
+    let n = f.read(&mut header).unwrap_or(0);
+    let is_ole = n == 8 && header == [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
+    // Password-protected OOXML (.docx/.xlsx/.pptx) is wrapped in an OLE EncryptedPackage.
+    if matches!(from_ext, "docx" | "xlsx" | "pptx") {
+        if is_ole {
+            return file_contains_any_utf16_marker(src, &[ENC_PACKAGE, ENC_INFO]);
+        }
+        if let Ok(zf) = File::open(src) {
+            if let Ok(mut arch) = ZipArchive::new(zf) {
+                for i in 0..arch.len().min(64) {
+                    if let Ok(e) = arch.by_index(i) {
+                        if e.name().eq_ignore_ascii_case("EncryptedPackage") {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    } else if from_ext == "ppt" && is_ole {
+        return file_contains_any_utf16_marker(src, &[ENC_SUMMARY]);
+    }
+    false
 }
 
 fn canonical_win_path(p: &Path) -> String {
@@ -3165,15 +4307,24 @@ fn kill_new_office_pids(proc_name: &str, before: Option<&HashSet<u32>>) {
     let Some(after) = snapshot_process_pids(proc_name) else {
         return;
     };
-    for pid in after {
-        if !before.contains(&pid) {
-            let mut cmd = std::process::Command::new("taskkill.exe");
-            #[cfg(windows)]
-            cmd.creation_flags(CREATE_NO_WINDOW);
-            cmd.args(["/F", "/PID", &pid.to_string()]);
-            let _ = crate::state::run_command_with_timeout(&mut cmd, Duration::from_secs(5), "Kill orphan Office");
-        }
+    let new_pids: Vec<String> = after
+        .into_iter()
+        .filter(|pid| !before.contains(pid))
+        .map(|pid| pid.to_string())
+        .collect();
+    if new_pids.is_empty() {
+        return;
     }
+    // Only reap headless COM instances (MainWindowHandle == 0) so we never close a window the user opened.
+    let ps = format!(
+        "foreach ($p in @({})) {{ try {{ $pr = Get-Process -Id $p -ErrorAction Stop; if ($pr.MainWindowHandle -eq 0) {{ Stop-Process -Id $p -Force -ErrorAction SilentlyContinue }} }} catch {{}} }}",
+        new_pids.join(",")
+    );
+    let mut cmd = std::process::Command::new("powershell.exe");
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd.args(["-NoProfile", "-NonInteractive", "-Command", &ps]);
+    let _ = crate::state::run_command_with_timeout(&mut cmd, Duration::from_secs(5), "Kill orphan Office");
 }
 
 fn run_ps_com_script(
@@ -3185,12 +4336,15 @@ fn run_ps_com_script(
     proc_name: &str,
     cancel: Option<&Arc<AtomicBool>>,
 ) -> Result<(), String> {
-    // COM servers launch under DcomLaunch, not powershell.exe — snapshot PIDs to reap orphans on cancel/timeout.
     let before_pids = snapshot_process_pids(proc_name);
+    let wrapped = format!(
+        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8\n{}",
+        script
+    );
     let mut cmd = std::process::Command::new("powershell.exe");
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
-    cmd.args(["-NoProfile", "-NonInteractive", "-STA", "-Command", script])
+    cmd.args(["-NoProfile", "-NonInteractive", "-STA", "-Command", &wrapped])
         .env("HUSTFY_SRC", src_str)
         .env("HUSTFY_DST", dst_str)
         .env("HUSTFY_FMT", fmt_code.to_string());
@@ -3209,11 +4363,20 @@ fn run_ps_com_script(
         }
     };
     if !out.status.success() {
+        kill_new_office_pids(proc_name, before_pids.as_ref());
         let stderr = String::from_utf8_lossy(&out.stderr);
         let msg = stderr
             .lines()
             .rev()
-            .find(|l| !l.trim().is_empty())
+            .map(str::trim)
+            .find(|l| {
+                !l.is_empty()
+                    && !l.starts_with('+')
+                    && !l.starts_with("At line:")
+                    && !l.starts_with("CategoryInfo")
+                    && !l.starts_with("FullyQualifiedErrorId")
+            })
+            .or_else(|| stderr.lines().rev().find(|l| !l.trim().is_empty()))
             .unwrap_or("COM automation failed");
         return Err(format!("{}: {}", label, msg.trim()));
     }
@@ -3327,7 +4490,7 @@ try {
     }
     if ($null -ne $ppt) {
         try {
-            if (-not $pptWasRunning -and $ppt.Presentations.Count -eq 0) {
+            if (-not $pptWasRunning) {
                 $ppt.Quit()
             }
         } catch {}
@@ -3362,7 +4525,7 @@ try {
     $xl.Visible = $false
     $xl.DisplayAlerts = $false
     $xl.AutomationSecurity = 3
-    $wb = $xl.Workbooks.Open($src, 0, $true, [Type]::Missing, '__hustfy_no_pw__')
+    $wb = $xl.Workbooks.Open($src, 0, $true, [Type]::Missing, '__hustfy_no_pw__', '', $true, [Type]::Missing, [Type]::Missing, [Type]::Missing, $false, [Type]::Missing, $false)
     if ($fmt -eq 0) {
         $wb.ExportAsFixedFormat(0, $dst)
     } else {
@@ -3448,39 +4611,286 @@ pub fn parse_ffmpeg_out_time_us(line: &str) -> Option<u64> {
     None
 }
 
-fn probe_media_duration_secs(bin: &Path, src: &Path) -> Option<f64> {
-    let mut cmd = std::process::Command::new(bin);
-    #[cfg(windows)]
-    cmd.creation_flags(CREATE_NO_WINDOW);
-    cmd.args(["-hide_banner", "-i"])
-        .arg(src)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped());
-    let mut child = cmd.spawn().ok()?;
-    let stderr = child.stderr.take()?;
-    let reader = std::thread::spawn(move || {
-        let mut s = String::new();
-        let mut r = BufReader::new(stderr);
-        let _ = r.read_to_string(&mut s);
-        s
-    });
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(50));
+#[derive(Debug, Default)]
+struct MediaProbe {
+    duration_secs: Option<f64>,
+    video_codecs: Vec<String>,
+    video_pix_fmts: Vec<String>,
+    audio_codecs: Vec<String>,
+    audio_sample_fmts: Vec<String>,
+    audio_bits: Vec<u32>,
+}
+
+impl MediaProbe {
+    fn is_hi_res_audio(&self) -> bool {
+        self.audio_sample_fmts.iter().any(|f| {
+            matches!(
+                f.as_str(),
+                "s24" | "s24p" | "s32" | "s32p" | "flt" | "dbl" | "s64" | "s64p"
+            )
+        }) || self.audio_bits.iter().any(|&b| b >= 24)
+    }
+
+    fn has_hevc(&self) -> bool {
+        self.video_codecs.iter().any(|c| c == "hevc")
+    }
+
+    fn has_alpha_pix_fmt(&self) -> bool {
+        self.video_pix_fmts.iter().any(|p| {
+            matches!(
+                p.as_str(),
+                "rgba"
+                    | "rgba64"
+                    | "rgba64le"
+                    | "rgba64be"
+                    | "bgra"
+                    | "bgra64"
+                    | "argb"
+                    | "abgr"
+                    | "yuva420p"
+                    | "yuva422p"
+                    | "yuva444p"
+                    | "yuva420p10le"
+                    | "yuva422p10le"
+                    | "yuva444p10le"
+                    | "ya8"
+                    | "ya16"
+                    | "ya16le"
+                    | "ya16be"
+                    | "gbrap"
+                    | "gbrap10le"
+                    | "gbrap12le"
+                    | "gbrap16le"
+                    | "pal8"
+            )
+        })
+    }
+
+    fn remux_compatible(&self, target_ext: &str) -> bool {
+        match target_ext {
+            "mp4" | "m4v" => {
+                let v_ok = self.video_codecs.iter().all(|c| {
+                    matches!(c.as_str(), "h264" | "hevc" | "mpeg4" | "h263" | "av1" | "mjpeg")
+                });
+                let a_ok = self.audio_codecs.iter().all(|c| {
+                    matches!(c.as_str(), "aac" | "mp3" | "alac" | "ac3" | "eac3")
+                });
+                v_ok && a_ok
             }
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                break;
+            "mov" => {
+                let v_ok = self.video_codecs.iter().all(|c| {
+                    matches!(c.as_str(), "h264" | "hevc" | "mpeg4" | "prores" | "mjpeg")
+                });
+                let a_ok = self.audio_codecs.iter().all(|c| {
+                    matches!(
+                        c.as_str(),
+                        "aac" | "mp3" | "alac" | "ac3" | "eac3" | "pcm_s16le" | "pcm_s24le" | "pcm_s16be" | "pcm_s24be"
+                    )
+                });
+                v_ok && a_ok
+            }
+            "avi" => {
+                let v_ok = self.video_codecs.iter().all(|c| {
+                    matches!(c.as_str(), "mpeg4" | "msmpeg4v3" | "mjpeg" | "h264" | "rawvideo")
+                });
+                let a_ok = self.audio_codecs.iter().all(|c| {
+                    matches!(c.as_str(), "mp3" | "ac3" | "pcm_s16le" | "pcm_u8")
+                });
+                v_ok && a_ok
+            }
+            "webm" => {
+                let v_ok = self
+                    .video_codecs
+                    .iter()
+                    .all(|c| matches!(c.as_str(), "vp8" | "vp9" | "av1"));
+                let a_ok = self
+                    .audio_codecs
+                    .iter()
+                    .all(|c| matches!(c.as_str(), "opus" | "vorbis"));
+                v_ok && a_ok
+            }
+            "m4a" => {
+                !self.audio_codecs.is_empty()
+                    && self.audio_codecs.iter().all(|c| matches!(c.as_str(), "aac" | "alac"))
+            }
+            "aac" => {
+                !self.audio_codecs.is_empty() && self.audio_codecs.iter().all(|c| c == "aac")
+            }
+            "mkv" => true,
+            _ => false,
+        }
+    }
+}
+
+fn parse_ffprobe_json(json_bytes: &[u8]) -> Option<MediaProbe> {
+    let val: Value = serde_json::from_slice(json_bytes).ok()?;
+    let mut probe = MediaProbe::default();
+    if let Some(dur_str) = val
+        .get("format")
+        .and_then(|f| f.get("duration"))
+        .and_then(|d| d.as_str())
+    {
+        if let Ok(d) = dur_str.parse::<f64>() {
+            if d.is_finite() && d > 0.0 {
+                probe.duration_secs = Some(d);
             }
         }
     }
-    let text = reader.join().ok()?;
-    parse_ffmpeg_duration_secs(&text)
+    if let Some(streams) = val.get("streams").and_then(|s| s.as_array()) {
+        for st in streams {
+            let stype = st.get("codec_type").and_then(|v| v.as_str()).unwrap_or("");
+            let codec = st
+                .get("codec_name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            match stype {
+                "video" => {
+                    let attached = st
+                        .get("disposition")
+                        .and_then(|d| d.get("attached_pic"))
+                        .and_then(|a| a.as_i64())
+                        .unwrap_or(0)
+                        == 1;
+                    if !attached {
+                        if !codec.is_empty() {
+                            probe.video_codecs.push(codec);
+                        }
+                        if let Some(pf) = st.get("pix_fmt").and_then(|v| v.as_str()) {
+                            probe.video_pix_fmts.push(pf.to_ascii_lowercase());
+                        }
+                    }
+                }
+                "audio" => {
+                    if !codec.is_empty() {
+                        probe.audio_codecs.push(codec);
+                    }
+                    if let Some(sf) = st.get("sample_fmt").and_then(|v| v.as_str()) {
+                        probe.audio_sample_fmts.push(sf.to_ascii_lowercase());
+                    }
+                    let bits_raw = st
+                        .get("bits_per_raw_sample")
+                        .and_then(|v| {
+                            v.as_u64()
+                                .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
+                        })
+                        .unwrap_or(0);
+                    let bits_sample = st.get("bits_per_sample").and_then(|v| v.as_u64()).unwrap_or(0);
+                    let bits = bits_raw.max(bits_sample);
+                    if bits > 0 {
+                        probe.audio_bits.push(bits as u32);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    Some(probe)
+}
+
+fn parse_ffmpeg_stderr_probe(stderr: &str) -> MediaProbe {
+    let mut probe = MediaProbe {
+        duration_secs: parse_ffmpeg_duration_secs(stderr),
+        ..Default::default()
+    };
+    for line in stderr.lines() {
+        let lower = line.trim().to_ascii_lowercase();
+        if !lower.starts_with("stream #") {
+            continue;
+        }
+        if let Some(idx) = lower.find("video:") {
+            let after = lower[idx + 6..].trim();
+            if let Some(codec) = after.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').next() {
+                if !codec.is_empty() && !lower.contains("attached pic") {
+                    probe.video_codecs.push(codec.to_string());
+                }
+            }
+            for tok in after.split(|c: char| !c.is_ascii_alphanumeric()) {
+                if matches!(
+                    tok,
+                    "rgba" | "rgba64" | "rgba64le" | "rgba64be" | "bgra" | "bgra64" | "argb"
+                        | "abgr" | "yuva420p" | "yuva422p" | "yuva444p" | "yuva420p10le"
+                        | "yuva422p10le" | "yuva444p10le" | "ya8" | "ya16" | "ya16le" | "ya16be"
+                        | "gbrap" | "gbrap10le" | "gbrap12le" | "gbrap16le" | "pal8"
+                ) {
+                    probe.video_pix_fmts.push(tok.to_string());
+                }
+            }
+        } else if let Some(idx) = lower.find("audio:") {
+            let after = lower[idx + 6..].trim();
+            if let Some(codec) = after.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').next() {
+                if !codec.is_empty() {
+                    probe.audio_codecs.push(codec.to_string());
+                }
+            }
+            for tok in after.split(|c: char| !c.is_ascii_alphanumeric()) {
+                // Exact token match — never match "fltp" as hi-res.
+                if matches!(tok, "s24" | "s24p" | "s32" | "s32p" | "flt" | "dbl" | "s64" | "s64p") {
+                    probe.audio_sample_fmts.push(tok.to_string());
+                }
+            }
+            if after.contains("24-bit") || after.contains("32-bit") {
+                probe.audio_bits.push(24);
+            }
+        }
+    }
+    probe
+}
+
+fn probe_media(
+    ffmpeg_bin: &Path,
+    src: &Path,
+    cancel: &Arc<AtomicBool>,
+) -> Result<(MediaProbe, bool), String> {
+    if cancel.load(Ordering::Acquire) {
+        return Err("Cancelled".into());
+    }
+    if let Some(ffprobe) = find_binary("ffprobe") {
+        let mut cmd = std::process::Command::new(&ffprobe);
+        #[cfg(windows)]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        cmd.args([
+            "-v",
+            "error",
+            "-print_format",
+            "json",
+            "-show_format",
+            "-show_streams",
+        ])
+        .arg(src);
+        match crate::state::run_command_with_timeout_cancel(
+            &mut cmd,
+            Duration::from_secs(10),
+            "ffprobe",
+            Some(cancel),
+        ) {
+            Ok(out) if out.status.success() => {
+                if let Some(parsed) = parse_ffprobe_json(&out.stdout) {
+                    return Ok((parsed, true));
+                }
+            }
+            Err(e) if e == "Cancelled" => return Err(e),
+            _ => {}
+        }
+    }
+    // Fallback to ffmpeg stderr probe only when ffprobe is unavailable or unreadable.
+    let mut cmd = std::process::Command::new(ffmpeg_bin);
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd.args(["-hide_banner", "-i"]).arg(src);
+    match crate::state::run_command_with_timeout_cancel(
+        &mut cmd,
+        Duration::from_secs(10),
+        "FFmpeg probe",
+        Some(cancel),
+    ) {
+        Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            Ok((parse_ffmpeg_stderr_probe(&stderr), false))
+        }
+        Err(e) if e == "Cancelled" => Err(e),
+        Err(_) => Ok((MediaProbe::default(), false)),
+    }
 }
 
 fn run_ffmpeg_with_progress(
@@ -3507,23 +4917,24 @@ fn run_ffmpeg_with_progress(
         .map_err(|e| format!("Failed to start FFmpeg: {}", e))?;
     crate::state::attach_child_jobs(&child, local_job.as_ref());
 
-    let err_handle = child.stderr.take().map(|mut s| {
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = s.read_to_end(&mut buf);
-            buf
-        })
-    });
+    let err_handle = child
+        .stderr
+        .take()
+        .map(|s| std::thread::spawn(move || crate::state::read_stderr_tail(s, 65_536)));
 
     let progress_tenths = Arc::new(AtomicU32::new(u32::MAX));
     let pt_clone = Arc::clone(&progress_tenths);
+    let last_activity_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let start = Instant::now();
+    let act_clone = Arc::clone(&last_activity_ms);
     let out_handle = child.stdout.take().map(|s| {
         std::thread::spawn(move || {
             let reader = BufReader::new(s);
             for line in reader.lines().map_while(Result::ok) {
+                act_clone.store(start.elapsed().as_millis() as u64, Ordering::Release);
                 if let (Some(dur), Some(us)) = (duration_secs, parse_ffmpeg_out_time_us(&line)) {
                     if dur > 0.0 {
-                        let pct = ((us as f64 / 1_000_000.0) / dur * 100.0).clamp(0.0, 99.9);
+                        let pct = ((us as f64 / 1_000_000.0) / dur * 100.0).clamp(0.0, 99.0);
                         pt_clone.store((pct * 10.0) as u32, Ordering::Release);
                     }
                 }
@@ -3531,20 +4942,54 @@ fn run_ffmpeg_with_progress(
         })
     });
 
+    const WALL_TIMEOUT: Duration = Duration::from_secs(1800);
+    const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
     let mut last_seen = u32::MAX;
+    let mut last_file_len = 0u64;
+    let mut last_file_mtime: Option<std::time::SystemTime> = None;
+    let mut last_file_grow = Instant::now();
     let status = loop {
         if cancel.load(Ordering::Acquire) {
             let _ = child.kill();
             let _ = child.wait();
-            if let Some(h) = out_handle {
-                let _ = h.join();
-            }
-            if let Some(h) = err_handle {
-                let _ = h.join();
-            }
+            drop(local_job);
+            drop(out_handle);
+            drop(err_handle);
             let _ = fs::remove_file(dst);
             return Err("Cancelled".into());
         }
+        let elapsed = start.elapsed();
+        if elapsed >= WALL_TIMEOUT {
+            let _ = child.kill();
+            let _ = child.wait();
+            drop(local_job);
+            drop(out_handle);
+            drop(err_handle);
+            let _ = fs::remove_file(dst);
+            return Err("FFmpeg timed out after 30 minutes".into());
+        }
+        if let Ok(meta) = fs::metadata(dst) {
+            let cur_len = meta.len();
+            let cur_mtime = meta.modified().ok();
+            // Track mtime alongside len so in-place -movflags +faststart rewrites keep resetting idle timer.
+            if cur_len > last_file_len || cur_mtime != last_file_mtime {
+                last_file_len = cur_len;
+                last_file_mtime = cur_mtime;
+                last_file_grow = Instant::now();
+            }
+        }
+        let last_act = last_activity_ms.load(Ordering::Acquire);
+        let pipe_idle = elapsed.as_millis() as u64 > last_act.saturating_add(IDLE_TIMEOUT.as_millis() as u64);
+        if pipe_idle && last_file_grow.elapsed() >= IDLE_TIMEOUT {
+            let _ = child.kill();
+            let _ = child.wait();
+            drop(local_job);
+            drop(out_handle);
+            drop(err_handle);
+            let _ = fs::remove_file(dst);
+            return Err("FFmpeg stalled with no progress for 2 minutes".into());
+        }
+
         let cur = progress_tenths.load(Ordering::Acquire);
         if cur != u32::MAX && cur != last_seen {
             last_seen = cur;
@@ -3556,12 +5001,16 @@ fn run_ffmpeg_with_progress(
             Err(e) => {
                 let _ = child.kill();
                 let _ = child.wait();
+                drop(local_job);
+                drop(out_handle);
+                drop(err_handle);
                 let _ = fs::remove_file(dst);
                 return Err(format!("FFmpeg wait error: {}", e));
             }
         }
     };
 
+    drop(local_job);
     if let Some(h) = out_handle {
         let _ = h.join();
     }
@@ -3583,26 +5032,6 @@ fn run_ffmpeg_with_progress(
     Ok(())
 }
 
-fn probe_audio_sample_fmt_hi_res(bin: &Path, src: &Path) -> bool {
-    let mut cmd = std::process::Command::new(bin);
-    #[cfg(windows)]
-    cmd.creation_flags(CREATE_NO_WINDOW);
-    cmd.args(["-hide_banner", "-i"]).arg(src);
-    let out = crate::state::run_command_with_timeout(&mut cmd, Duration::from_secs(5), "FFmpeg probe");
-    if let Ok(o) = out {
-        let stderr = String::from_utf8_lossy(&o.stderr).to_ascii_lowercase();
-        if let Some(idx) = stderr.find("audio:") {
-            let line = stderr[idx..].lines().next().unwrap_or("");
-            return line.contains("s24")
-                || line.contains("s32")
-                || line.contains("flt")
-                || line.contains("24-bit")
-                || line.contains("32-bit");
-        }
-    }
-    false
-}
-
 fn is_still_image_ext(src: &Path) -> bool {
     src.extension()
         .and_then(|s| s.to_str())
@@ -3617,21 +5046,16 @@ pub fn convert_ffmpeg(
     cancel: &Arc<AtomicBool>,
     on_progress: &mut dyn FnMut(f32),
 ) -> Result<String, String> {
-    let duration_secs = probe_media_duration_secs(bin, src);
-    let src_ext = normalize_ext(src);
+    let (probe, probed_ok) = probe_media(bin, src, cancel)?;
+    let duration_secs = probe.duration_secs;
     match target_ext {
         "mp4" | "mov" | "mkv" | "m4v" | "ts" | "webm" | "avi" => {
-            // Avoid copying VP8/VP9/AV1/Opus/Vorbis from WebM or MKV into MP4/MOV/M4V.
-            let skip_remux = if matches!(target_ext, "mp4" | "mov" | "m4v") {
-                if src_ext == "webm" {
-                    true
-                } else if src_ext == "mkv" {
-                    mkv_has_incompatible_mp4_codecs(bin, src)
-                } else {
-                    false
-                }
+            let skip_remux = if probed_ok {
+                !probe.remux_compatible(target_ext)
             } else {
-                false
+                // Without ffprobe, be conservative for webm/avi -> mp4/mov/m4v.
+                matches!(target_ext, "mp4" | "mov" | "m4v")
+                    && matches!(normalize_ext(src).as_str(), "webm" | "avi" | "flv" | "wmv")
             };
             if !skip_remux {
                 let mut remux = std::process::Command::new(bin);
@@ -3643,6 +5067,9 @@ pub fn convert_ffmpeg(
                 }
                 remux.args(["-map_metadata", "0", "-c", "copy"]);
                 if matches!(target_ext, "mp4" | "mov" | "m4v") {
+                    if probe.has_hevc() {
+                        remux.args(["-tag:v", "hvc1"]);
+                    }
                     remux.args(["-movflags", "+faststart"]);
                 }
                 remux.arg(dst);
@@ -3684,15 +5111,16 @@ pub fn convert_ffmpeg(
                     ]);
                     "HQ re-encode (CRF 18)"
                 }
-                "mkv" | "avi" => {
+                "mkv" => {
                     let mut copy_audio = std::process::Command::new(bin);
                     copy_audio.arg("-y").arg("-i").arg(src);
-                    if target_ext == "mkv" {
-                        copy_audio.args(["-map", "0:V?", "-map", "0:a?", "-map", "0:s?"]);
-                    } else {
-                        copy_audio.args(["-map", "0:V?", "-map", "0:a?"]);
-                    }
                     copy_audio.args([
+                        "-map",
+                        "0:V?",
+                        "-map",
+                        "0:a?",
+                        "-map",
+                        "0:s?",
                         "-map_metadata",
                         "0",
                         "-vf",
@@ -3740,6 +5168,26 @@ pub fn convert_ffmpeg(
                     ]);
                     "HQ re-encode (CRF 18)"
                 }
+                "avi" => {
+                    // AVI only plays reliably with MP3/AC3/PCM audio, never AAC/Opus.
+                    cmd.args([
+                        "-vf",
+                        "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+                        "-c:v",
+                        "libx264",
+                        "-crf",
+                        "18",
+                        "-preset",
+                        "medium",
+                        "-pix_fmt",
+                        "yuv420p",
+                        "-c:a",
+                        "libmp3lame",
+                        "-q:a",
+                        "2",
+                    ]);
+                    "HQ re-encode (MP3 audio)"
+                }
                 "webm" => {
                     cmd.args([
                         "-c:v",
@@ -3748,6 +5196,12 @@ pub fn convert_ffmpeg(
                         "20",
                         "-b:v",
                         "0",
+                        "-deadline",
+                        "good",
+                        "-cpu-used",
+                        "2",
+                        "-pix_fmt",
+                        "yuv420p",
                         "-row-mt",
                         "1",
                         "-af",
@@ -3766,7 +5220,7 @@ pub fn convert_ffmpeg(
             Ok(note.into())
         }
         "wav" => {
-            let pcm = if probe_audio_sample_fmt_hi_res(bin, src) {
+            let pcm = if probe.is_hi_res_audio() {
                 "pcm_s24le"
             } else {
                 "pcm_s16le"
@@ -3795,20 +5249,23 @@ pub fn convert_ffmpeg(
             Ok("Lossless FLAC".into())
         }
         "m4a" | "aac" => {
-            let mut copy = std::process::Command::new(bin);
-            copy.arg("-y")
-                .arg("-i")
-                .arg(src)
-                .args(["-vn", "-c:a", "copy"]);
-            if target_ext == "m4a" {
-                copy.args(["-movflags", "+faststart"]);
-            }
-            copy.arg(dst);
-            match run_ffmpeg_with_progress(copy, dst, duration_secs, cancel, on_progress) {
-                Ok(()) => return Ok("Stream copy (lossless)".into()),
-                Err(e) if e == "Cancelled" => return Err(e),
-                Err(_) => {
-                    let _ = fs::remove_file(dst);
+            let can_copy = !probed_ok || probe.remux_compatible(target_ext);
+            if can_copy {
+                let mut copy = std::process::Command::new(bin);
+                copy.arg("-y")
+                    .arg("-i")
+                    .arg(src)
+                    .args(["-vn", "-c:a", "copy"]);
+                if target_ext == "m4a" {
+                    copy.args(["-movflags", "+faststart"]);
+                }
+                copy.arg(dst);
+                match run_ffmpeg_with_progress(copy, dst, duration_secs, cancel, on_progress) {
+                    Ok(()) => return Ok("Stream copy (lossless)".into()),
+                    Err(e) if e == "Cancelled" => return Err(e),
+                    Err(_) => {
+                        let _ = fs::remove_file(dst);
+                    }
                 }
             }
             let mut cmd = std::process::Command::new(bin);
@@ -3873,11 +5330,11 @@ pub fn convert_ffmpeg(
             Ok("HQ Palette GIF".into())
         }
         "avif" => {
-            let has_alpha = probe_image_has_alpha(bin, src);
+            let has_alpha = probe.has_alpha_pix_fmt();
             let mut cmd = std::process::Command::new(bin);
             cmd.arg("-y").arg("-i").arg(src);
             if has_alpha {
-                // libaom-av1 drops yuva420p; encode color + alpha as dual AV1 streams.
+                // libaom-av1 drops yuva420p; encode color + alpha as dual AV1 streams, capped at 1 frame each.
                 cmd.args([
                     "-filter_complex",
                     "[0:v]format=rgba,split[rgb][a];[rgb]format=yuv420p[c];[a]alphaextract,format=gray,setparams=colorspace=unknown:range=full[alpha]",
@@ -3885,7 +5342,9 @@ pub fn convert_ffmpeg(
                     "[c]",
                     "-map",
                     "[alpha]",
-                    "-frames:v",
+                    "-frames:v:0",
+                    "1",
+                    "-frames:v:1",
                     "1",
                     "-c:v",
                     "libaom-av1",
@@ -3918,11 +5377,15 @@ pub fn convert_ffmpeg(
         }
         "jpg" | "jpeg" => {
             let mut cmd = std::process::Command::new(bin);
-            cmd.arg("-y")
-                .arg("-i")
-                .arg(src)
-                .args(["-frames:v", "1", "-q:v", "2"])
-                .arg(dst);
+            cmd.arg("-y").arg("-i").arg(src);
+            if probe.has_alpha_pix_fmt() {
+                // Composite transparency onto white matte to match Rust Native image export.
+                cmd.args([
+                    "-filter_complex",
+                    "[0:v]format=rgba,split[fg][bg];[bg]drawbox=color=white@1:t=fill[w];[w][fg]overlay=format=auto",
+                ]);
+            }
+            cmd.args(["-frames:v", "1", "-update", "1", "-q:v", "2"]).arg(dst);
             run_ffmpeg_with_progress(cmd, dst, duration_secs, cancel, on_progress)?;
             Ok("HQ JPEG".into())
         }
@@ -3931,7 +5394,7 @@ pub fn convert_ffmpeg(
             cmd.arg("-y")
                 .arg("-i")
                 .arg(src)
-                .args(["-frames:v", "1"])
+                .args(["-frames:v", "1", "-update", "1"])
                 .arg(dst);
             run_ffmpeg_with_progress(cmd, dst, duration_secs, cancel, on_progress)?;
             Ok("Lossless PNG".into())
@@ -3946,12 +5409,25 @@ pub fn convert_ffmpeg(
             run_ffmpeg_with_progress(cmd, dst, duration_secs, cancel, on_progress)?;
             Ok("Lossless WebP".into())
         }
-        "bmp" | "tiff" | "tif" => {
+        "bmp" => {
+            let mut cmd = std::process::Command::new(bin);
+            cmd.arg("-y").arg("-i").arg(src);
+            if probe.has_alpha_pix_fmt() {
+                cmd.args([
+                    "-filter_complex",
+                    "[0:v]format=rgba,split[fg][bg];[bg]drawbox=color=white@1:t=fill[w];[w][fg]overlay=format=auto",
+                ]);
+            }
+            cmd.args(["-frames:v", "1", "-update", "1"]).arg(dst);
+            run_ffmpeg_with_progress(cmd, dst, duration_secs, cancel, on_progress)?;
+            Ok("Lossless".into())
+        }
+        "tiff" | "tif" => {
             let mut cmd = std::process::Command::new(bin);
             cmd.arg("-y")
                 .arg("-i")
                 .arg(src)
-                .args(["-frames:v", "1"])
+                .args(["-frames:v", "1", "-update", "1"])
                 .arg(dst);
             run_ffmpeg_with_progress(cmd, dst, duration_secs, cancel, on_progress)?;
             Ok("Lossless".into())
@@ -3982,74 +5458,26 @@ fn percent_encode_file_uri_path(path: &Path) -> String {
     format!("file:///{}", out.trim_start_matches('/'))
 }
 
-fn mkv_has_incompatible_mp4_codecs(ffmpeg_bin: &Path, src: &Path) -> bool {
-    let mut cmd = std::process::Command::new(ffmpeg_bin);
-    #[cfg(windows)]
-    cmd.creation_flags(CREATE_NO_WINDOW);
-    cmd.args(["-hide_banner", "-i"]).arg(src);
-    let Ok(out) = crate::state::run_command_with_timeout(&mut cmd, Duration::from_secs(10), "Probe MKV") else {
-        return false;
-    };
-    let info = String::from_utf8_lossy(&out.stderr).to_ascii_lowercase();
-    info.contains("video: vp9")
-        || info.contains("video: vp8")
-        || info.contains("video: av1")
-        || info.contains("audio: opus")
-        || info.contains("audio: vorbis")
-}
-
+#[cfg(test)]
 fn probe_image_has_alpha(ffmpeg_bin: &Path, src: &Path) -> bool {
-    let mut cmd = std::process::Command::new(ffmpeg_bin);
-    #[cfg(windows)]
-    cmd.creation_flags(CREATE_NO_WINDOW);
-    cmd.args(["-hide_banner", "-i"]).arg(src);
-    if let Ok(out) = crate::state::run_command_with_timeout(&mut cmd, Duration::from_secs(10), "Probe alpha") {
-        let info = String::from_utf8_lossy(&out.stderr).to_ascii_lowercase();
-        for line in info.lines() {
-            let trimmed = line.trim();
-            if !(trimmed.starts_with("stream #") && trimmed.contains("video:")) {
-                continue;
-            }
-            for tok in trimmed.split(|c: char| !c.is_ascii_alphanumeric()) {
-                if matches!(
-                    tok,
-                    "rgba"
-                        | "rgba64"
-                        | "rgba64le"
-                        | "rgba64be"
-                        | "bgra"
-                        | "bgra64"
-                        | "argb"
-                        | "abgr"
-                        | "yuva420p"
-                        | "yuva422p"
-                        | "yuva444p"
-                        | "yuva420p10le"
-                        | "yuva422p10le"
-                        | "yuva444p10le"
-                        | "ya8"
-                        | "ya16"
-                        | "ya16le"
-                        | "ya16be"
-                        | "gbrap"
-                        | "gbrap10le"
-                        | "gbrap12le"
-                        | "gbrap16le"
-                        | "pal8"
-                ) {
-                    return true;
-                }
-            }
-        }
-    }
-    false
+    let cancel = Arc::new(AtomicBool::new(false));
+    probe_media(ffmpeg_bin, src, &cancel)
+        .map(|(p, _)| p.has_alpha_pix_fmt())
+        .unwrap_or(false)
 }
 
 struct TempDirGuard(PathBuf);
 
 impl Drop for TempDirGuard {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        for attempt in 0..3 {
+            if fs::remove_dir_all(&self.0).is_ok() || !self.0.exists() {
+                break;
+            }
+            if attempt < 2 {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
     }
 }
 
@@ -4072,7 +5500,8 @@ fn convert_libreoffice(
     let profile_url = percent_encode_file_uri_path(&tmp_profile);
     let mut cmd = std::process::Command::new(bin);
     cmd.arg(format!("-env:UserInstallation={}", profile_url))
-        .arg("--headless");
+        .arg("--headless")
+        .arg("--norestore");
     if from_ext == "pdf" {
         cmd.arg("--infilter=writer_pdf_import");
     }
@@ -4083,9 +5512,19 @@ fn convert_libreoffice(
         .arg(src);
     run_cmd_checked(cmd, "LibreOffice", cancel)?;
 
+    let want_ext = target_ext.to_ascii_lowercase();
     let produced = fs::read_dir(&tmp_out)
         .ok()
-        .and_then(|mut it| it.find_map(|e| e.ok().map(|x| x.path())))
+        .and_then(|it| {
+            it.filter_map(Result::ok)
+                .map(|e| e.path())
+                .find(|p| {
+                    p.is_file()
+                        && p.extension()
+                            .and_then(|e| e.to_str())
+                            .is_some_and(|e| e.eq_ignore_ascii_case(&want_ext))
+                })
+        })
         .ok_or_else(|| "LibreOffice produced no output file".to_string())?;
     if !file_non_empty(&produced) {
         return Err("LibreOffice produced an empty output file".into());
@@ -4759,5 +6198,262 @@ mod tests {
                 assert!(d.output_path.is_empty());
             }
         }
+    }
+
+    #[test]
+    fn v147_ffprobe_codecs_wav_hires_and_container_allowlists() {
+        let mp3_json = br#"{
+            "format": {"duration": "12.5"},
+            "streams": [
+                {"codec_type": "audio", "codec_name": "mp3", "sample_fmt": "fltp", "bits_per_sample": 0},
+                {"codec_type": "video", "codec_name": "mjpeg", "pix_fmt": "yuvj420p", "disposition": {"attached_pic": 1}}
+            ]
+        }"#;
+        let mp3 = parse_ffprobe_json(mp3_json).unwrap();
+        assert_eq!(mp3.duration_secs, Some(12.5));
+        assert!(!mp3.is_hi_res_audio(), "fltp must NOT trigger 24-bit WAV");
+        assert!(mp3.video_codecs.is_empty(), "attached_pic must be ignored");
+        assert!(!mp3.remux_compatible("m4a"), "MP3 must NOT stream-copy into M4A");
+        assert!(!mp3.remux_compatible("aac"));
+
+        let flac24_json = br#"{
+            "format": {"duration": "3.0"},
+            "streams": [{"codec_type": "audio", "codec_name": "flac", "sample_fmt": "s32", "bits_per_raw_sample": "24"}]
+        }"#;
+        let f24 = parse_ffprobe_json(flac24_json).unwrap();
+        assert!(f24.is_hi_res_audio());
+        assert!(!f24.remux_compatible("mp4"));
+
+        let hevc_mkv_json = br#"{
+            "format": {"duration": "5.0"},
+            "streams": [
+                {"codec_type": "video", "codec_name": "hevc", "pix_fmt": "yuv420p"},
+                {"codec_type": "audio", "codec_name": "aac", "sample_fmt": "fltp"}
+            ]
+        }"#;
+        let hevc = parse_ffprobe_json(hevc_mkv_json).unwrap();
+        assert!(hevc.has_hevc());
+        assert!(hevc.remux_compatible("mp4"));
+        assert!(hevc.remux_compatible("mov"));
+        assert!(!hevc.remux_compatible("avi"));
+
+        // Stderr fallback must ignore filename containing "audio:" and must not match "fltp".
+        let fake_stderr = "Input #0, mp3, from 'my audio: s24.mp3':\n  Stream #0:0: Audio: mp3, 44100 Hz, stereo, fltp, 128 kb/s\n";
+        let fb = parse_ffmpeg_stderr_probe(fake_stderr);
+        assert!(!fb.is_hi_res_audio(), "fb={:?}", fb);
+        assert_eq!(fb.audio_codecs, vec!["mp3"]);
+    }
+
+    #[test]
+    fn v147_safe_join_html_entities_rtf_cp1258_xml_attr_nulls_and_docx_tab() {
+        let dir = tempdir().unwrap();
+        let stage = dir.path().join("stage");
+        for bad in ["CON", "nul.txt", "COM1", "LPT9.log", "foo.txt:ads", "trail.", "trail "] {
+            assert!(safe_join(&stage, Path::new(bad)).is_err(), "expected reject for {}", bad);
+        }
+        assert!(safe_join(&stage, Path::new("sub/ok.txt")).is_ok());
+
+        // HTML entities + stray & + whitespace close tags + quoted '>'
+        assert_eq!(decode_entities("a&b&lt;c &mdash; &copy; &ldquo;hi&rdquo;"), "a&b<c \u{2014} \u{00A9} \u{201C}hi\u{201D}");
+        let html = r#"<html><head><title>SkipMe</title></head><body><script>var x=1;</script ><a title="1 > 0">Visible</a><p>Line2</p></body></html>"#;
+        let stripped = strip_html_tags(html);
+        assert!(stripped.contains("Visible") && stripped.contains("Line2"), "stripped={:?}", stripped);
+        assert!(!stripped.contains("SkipMe") && !stripped.contains("var x=1"), "stripped={:?}", stripped);
+
+        // RTF CP1258 Vietnamese + table cell/row + \~
+        let rtf = br#"{\rtf1\ansi\ansicpg1258 \'d0\'e3\~ok\cell B\row}"#;
+        let rtf_txt = extract_rtf_bytes(rtf);
+        assert_eq!(rtf_txt, "\u{0110}\u{0103} ok\tB", "rtf_txt={:?}", rtf_txt);
+
+        // XML attribute boundary checks
+        assert_eq!(xml_attr(r#"data-id="wrong" id="right" xlink:href="bad" href="good""#, "id"), Some("right"));
+        assert_eq!(xml_attr(r#"xlink:href="bad" href="good""#, "href"), Some("good"));
+
+        // Uppercase HREF= LibreOffice mirror parser
+        assert_eq!(
+            parse_latest_libreoffice_version(r#"<A HREF="26.9.1/">26.9.1/</A>"#).as_deref(),
+            Some("26.9.1")
+        );
+        assert_eq!(
+            parse_libreoffice_msi_name(r#"<A HREF="LibreOffice_26.9.1_Win_x86-64.msi">x</A>"#).as_deref(),
+            Some("LibreOffice_26.9.1_Win_x86-64.msi")
+        );
+
+        // strip_json_nulls disclosure flag
+        let mut dropped = false;
+        let cleaned = strip_json_nulls(&json!({"a": 1, "b": null, "c": [1, null, 2]}), &mut dropped);
+        assert!(dropped);
+        assert_eq!(cleaned, json!({"a": 1, "c": [1, 2]}));
+
+        // DOCX tab emission
+        let docx_p = dir.path().join("tabs.docx");
+        write_text_as_docx("Col1\tCol2", &docx_p).unwrap();
+        let mut z = ZipArchive::new(File::open(&docx_p).unwrap()).unwrap();
+        let mut doc_xml = String::new();
+        z.by_name("word/document.xml").unwrap().read_to_string(&mut doc_xml).unwrap();
+        assert!(doc_xml.contains("<w:tab/>"), "doc_xml={}", doc_xml);
+
+        // Encrypted OOXML pre-check catches OLE EncryptedPackage immediately
+        let enc_docx = dir.path().join("locked.docx");
+        let mut enc_bytes = b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1padding".to_vec();
+        enc_bytes.extend_from_slice(b"E\0n\0c\0r\0y\0p\0t\0e\0d\0P\0a\0c\0k\0a\0g\0e\0");
+        fs::write(&enc_docx, enc_bytes).unwrap();
+        assert!(detect_encrypted_office(&enc_docx, "docx"));
+
+        // UTF-8 BOM on CSV only
+        let csv_s = rows_to_delimited(&["Tên".into()], &[vec!["Đạt".into()]], b',', true).unwrap();
+        assert!(csv_s.starts_with('\u{feff}'));
+        let tsv_s = rows_to_delimited(&["Tên".into()], &[vec!["Đạt".into()]], b'\t', false).unwrap();
+        assert!(!tsv_s.starts_with('\u{feff}'));
+
+        // UNC path preservation
+        assert_eq!(normalized_path_key(r"\\?\UNC\server\share\a.txt"), "//server/share/a.txt");
+    }
+
+    #[test]
+    fn v147_live_multisheet_xlsx_to_csv_bom_and_ffmpeg_wav_white_matte_pdf() {
+        let dir = tempdir().unwrap();
+
+        // 1) Multi-sheet XLSX -> separate UTF-8 BOM CSV files
+        let xlsx = dir.path().join("book.xlsx");
+        {
+            let f = File::create(&xlsx).unwrap();
+            let mut z = ZipWriter::new(f);
+            let opts = SimpleFileOptions::default();
+            let files = [
+                ("[Content_Types].xml", r#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/><Override PartName="/xl/worksheets/sheet2.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>"#),
+                ("_rels/.rels", r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#),
+                ("xl/workbook.xml", r#"<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Sales" sheetId="1" r:id="rId1"/><sheet name="Cost" sheetId="2" r:id="rId2"/></sheets></workbook>"#),
+                ("xl/_rels/workbook.xml.rels", r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/></Relationships>"#),
+                ("xl/worksheets/sheet1.xml", r#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Tên</t></is></c></row><row r="2"><c r="A2" t="inlineStr"><is><t>Hustfy</t></is></c></row></sheetData></worksheet>"#),
+                ("xl/worksheets/sheet2.xml", r#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Chi</t></is></c></row><row r="2"><c r="A2" t="inlineStr"><is><t>100</t></is></c></row></sheetData></worksheet>"#),
+            ];
+            for (name, body) in files {
+                z.start_file(name, opts).unwrap();
+                z.write_all(body.as_bytes()).unwrap();
+            }
+            z.finish().unwrap();
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (first, extras, note) = convert_spreadsheet_delimited_multi(&xlsx, dir.path(), "xlsx", "csv", &cancel).unwrap();
+        assert_eq!(extras.len(), 1);
+        assert!(note.contains("2 sheets") && note.contains("UTF-8 BOM"), "note={}", note);
+        assert!(fs::read(&first).unwrap().starts_with(&[0xEF, 0xBB, 0xBF]));
+        assert!(fs::read(&extras[0]).unwrap().starts_with(&[0xEF, 0xBB, 0xBF]));
+
+        // 2) Live FFmpeg MP3 -> WAV must stay 16-bit ("Lossless PCM", NOT fake 24-bit), and alpha PNG -> JPG must have white matte.
+        if let Some(ff) = find_binary("ffmpeg") {
+            let mp3 = dir.path().join("tone.mp3");
+            let mut gen_mp3 = std::process::Command::new(&ff);
+            #[cfg(windows)]
+            gen_mp3.creation_flags(CREATE_NO_WINDOW);
+            gen_mp3.args(["-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=0.5", "-c:a", "libmp3lame", "-q:a", "4"]).arg(&mp3);
+            run_cmd_checked(gen_mp3, "FFmpeg gen mp3", None).unwrap();
+            let wav = dir.path().join("tone.wav");
+            let mut noop = |_p: f32| {};
+            let wav_note = convert_ffmpeg(&ff, &mp3, &wav, "wav", &cancel, &mut noop).unwrap();
+            assert_eq!(wav_note, "Lossless PCM", "MP3 must not inflate to fake 24-bit WAV");
+
+            let alpha_png = dir.path().join("transp.png");
+            let mut im = ImageBuffer::from_pixel(32, 32, Rgba([0u8, 0, 0, 0]));
+            im.put_pixel(16, 16, Rgba([20u8, 40, 200, 255]));
+            im.save(&alpha_png).unwrap();
+            let jpg_out = dir.path().join("transp.jpg");
+            convert_ffmpeg(&ff, &alpha_png, &jpg_out, "jpg", &cancel, &mut noop).unwrap();
+            let corner = image::open(&jpg_out).unwrap().to_rgb8().get_pixel(0, 0).0;
+            assert!(corner[0] > 240 && corner[1] > 240 && corner[2] > 240, "expected white matte, got {:?}", corner);
+        }
+
+        // 3) PDF -> PNG via bundled PDFium (2 pages)
+        if crate::image_tools::pdf_gif::find_pdfium_dll().is_some() {
+            let pdf = dir.path().join("two_pages.pdf");
+            let p1 = dir.path().join("p1.png");
+            ImageBuffer::from_pixel(64, 64, Rgba([255u8, 0, 0, 255])).save(&p1).unwrap();
+            crate::image_tools::pdf_gif::write_images_to_pdf_path(
+                &[p1.clone(), p1],
+                &pdf,
+                crate::image_tools::pdf_gif::PdfPageMode::A4,
+                12.0,
+            ).unwrap();
+            let job = ConverterJob {
+                id: "pdf-img-1".into(),
+                name: "two_pages.pdf".into(),
+                input_path: pdf.to_string_lossy().to_string(),
+                size_bytes: fs::metadata(&pdf).unwrap().len(),
+                from_ext: "pdf".into(),
+                to_ext: "png".into(),
+                category: "Document".into(),
+                targets: get_targets_for_ext("pdf"),
+                engine: "Rust Native".into(),
+                engine_ready: true,
+                status: "converting".into(),
+                output_path: String::new(),
+                error: None,
+                quality_note: None,
+                progress: None,
+            };
+            let mut noop = |_p: f32| {};
+            let (first_png, extra_pngs, note) = execute_conversion(&job, Some(dir.path()), &cancel, &mut noop).unwrap();
+            assert_eq!(extra_pngs.len(), 1);
+            assert!(first_png.file_name().unwrap().to_string_lossy().contains("_p1.png"));
+            assert!(extra_pngs[0].file_name().unwrap().to_string_lossy().contains("_p2.png"));
+            assert_eq!(note, "PDFium 150 DPI · 2 pages");
+        }
+    }
+
+    #[test]
+    fn v147_round1_regressions() {
+        let dir = tempdir().unwrap();
+
+        // 1) CP1252 words containing ò / ì must NOT flip to CP1258.
+        let latin_p = dir.path().join("italian.txt");
+        fs::write(&latin_p, b"per\xf2 cos\xec").unwrap();
+        let latin_txt = read_text_auto_utf(&latin_p).unwrap();
+        assert_eq!(latin_txt, "però così", "got {:?}", latin_txt);
+
+        // 2) Real CP1258 vowel + combining diacritic still detects CP1258, while Italian "può"/"seguì" stay CP1252.
+        let it_p = dir.path().join("italian2.txt");
+        fs::write(&it_p, b"Non pu\xf2 andare, segu\xec mangi\xf2").unwrap();
+        assert_eq!(read_text_auto_utf(&it_p).unwrap(), "Non può andare, seguì mangiò");
+        let vn_p = dir.path().join("vn1258.txt");
+        fs::write(&vn_p, b"a\xec bo\xf2").unwrap();
+        let vn_txt = read_text_auto_utf(&vn_p).unwrap();
+        assert!(vn_txt.contains('\u{0301}') && vn_txt.contains('\u{0323}'), "got {:?}", vn_txt);
+
+        // 3) strip_html_tags keeps text after literal '< ' / unclosed '<', preserves <pre> lines,
+        // and does not let unclosed "<pre foo" poison later lines.
+        let html = "<p>a < b and still here</p><pre>fn x() {\n  1\n}</pre><p>tail <unclosed";
+        let stripped = strip_html_tags(html);
+        assert!(stripped.contains("a < b and still here"), "stripped={:?}", stripped);
+        assert!(stripped.contains("  1"), "stripped={:?}", stripped);
+        assert!(stripped.contains("tail <unclosed"), "stripped={:?}", stripped);
+        let unclosed_pre = strip_html_tags("<pre foo\n  normal   line");
+        assert!(unclosed_pre.contains("normal line"), "unclosed_pre={:?}", unclosed_pre);
+
+        // 4) detect_encrypted_office: misnamed plain OLE != encrypted; .ppt marker > 256 KB caught.
+        let plain_ole = dir.path().join("misnamed.docx");
+        let mut plain_bytes = vec![0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
+        plain_bytes.extend_from_slice(&vec![0u8; 1024]);
+        fs::write(&plain_ole, plain_bytes).unwrap();
+        assert!(!detect_encrypted_office(&plain_ole, "docx"));
+
+        let big_ppt = dir.path().join("big_enc.ppt");
+        let mut ppt_bytes = vec![0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
+        ppt_bytes.extend_from_slice(&vec![0u8; 300 * 1024]);
+        ppt_bytes.extend_from_slice(b"E\0n\0c\0r\0y\0p\0t\0e\0d\0S\0u\0m\0m\0a\0r\0y\0");
+        fs::write(&big_ppt, ppt_bytes).unwrap();
+        assert!(detect_encrypted_office(&big_ppt, "ppt"));
+
+        // 5) clamp_pdf_render_dims rejects infinite / NaN dimensions safely.
+        assert_eq!(crate::image_tools::pdf_gif::clamp_pdf_render_dims(f64::INFINITY, 100.0, 2.0), (2, 200));
+        assert_eq!(crate::image_tools::pdf_gif::clamp_pdf_render_dims(f64::NAN, f64::NAN, 2.0), (2, 2));
+
+        // 6) Pre-registered tool install token cancels immediately before async poll.
+        let tok = begin_tool_install_token();
+        assert!(is_tool_install_active());
+        cancel_tool_install();
+        assert!(tok.load(Ordering::Acquire));
+        drop(InstallCancelGuard(tok));
+        assert!(!is_tool_install_active());
     }
 }
