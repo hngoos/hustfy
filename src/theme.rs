@@ -187,7 +187,10 @@ pub fn nav_btn_style(p: Palette, active: bool) -> impl Fn(&Theme, button::Status
 pub fn primary_btn_style(p: Palette) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_, status| {
         let (bg, fg) = match status {
-            button::Status::Disabled => (p.badge_bg, p.muted),
+            button::Status::Disabled => (
+                Color { a: 0.45, ..p.badge_bg },
+                Color { a: 0.45, ..p.muted },
+            ),
             button::Status::Pressed => (p.muted, p.primary_fg),
             button::Status::Hovered => (p.primary_hover, p.primary_fg),
             button::Status::Active => (p.primary_bg, p.primary_fg),
@@ -208,6 +211,7 @@ pub fn primary_btn_style(p: Palette) -> impl Fn(&Theme, button::Status) -> butto
 pub fn secondary_btn_style(p: Palette) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_, status| {
         let bg = match status {
+            button::Status::Disabled => Color { a: 0.45, ..p.card },
             button::Status::Pressed => p.badge_bg,
             button::Status::Hovered => p.hover,
             _ => p.card,
@@ -215,14 +219,14 @@ pub fn secondary_btn_style(p: Palette) -> impl Fn(&Theme, button::Status) -> but
         button::Style {
             background: Some(Background::Color(bg)),
             text_color: match status {
-                button::Status::Disabled => p.muted,
+                button::Status::Disabled => Color { a: 0.45, ..p.muted },
                 _ => p.text,
             },
             border: Border {
-                color: if matches!(status, button::Status::Hovered | button::Status::Pressed) {
-                    p.border_strong
-                } else {
-                    p.border
+                color: match status {
+                    button::Status::Disabled => Color { a: 0.45, ..p.border },
+                    button::Status::Hovered | button::Status::Pressed => p.border_strong,
+                    _ => p.border,
                 },
                 width: 1.0,
                 radius: 7.0.into(),
@@ -239,6 +243,7 @@ pub fn ghost_btn_style(p: Palette) -> impl Fn(&Theme, button::Status) -> button:
             _ => None,
         },
         text_color: match status {
+            button::Status::Disabled => Color { a: 0.40, ..p.muted },
             button::Status::Hovered | button::Status::Pressed => p.text,
             _ => p.muted,
         },

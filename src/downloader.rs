@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::{BufWriter, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -26,6 +26,206 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const MIN_MULTIPART_BYTES: u64 = 1_048_576; // 1 MB
 
 static CANCEL_GEN: AtomicU64 = AtomicU64::new(1);
+static DL_ACTIVE_WORKERS: AtomicUsize = AtomicUsize::new(0);
+static SHUTDOWN_AUTO_RESUME_IDS: OnceLock<Mutex<HashMap<PathBuf, Vec<String>>>> = OnceLock::new();
+static PENDING_AUTO_RESUME_IDS: OnceLock<Mutex<HashMap<PathBuf, Vec<String>>>> = OnceLock::new();
+
+struct ActiveDlGuard;
+
+impl ActiveDlGuard {
+    fn enter() -> Self {
+        DL_ACTIVE_WORKERS.fetch_add(1, Ordering::AcqRel);
+        Self
+    }
+}
+
+impl Drop for ActiveDlGuard {
+    fn drop(&mut self) {
+        DL_ACTIVE_WORKERS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+pub fn active_worker_count() -> usize {
+    DL_ACTIVE_WORKERS.load(Ordering::Acquire)
+}
+
+fn merge_shutdown_auto_resume_ids(app_data_dir: &Path, ids: Vec<String>) {
+    if ids.is_empty() {
+        return;
+    }
+    let mut map = crate::state::lock_unpoison(
+        SHUTDOWN_AUTO_RESUME_IDS.get_or_init(|| Mutex::new(HashMap::new())),
+    );
+    let entry = map.entry(app_data_dir.to_path_buf()).or_default();
+    for id in ids {
+        if !entry.iter().any(|existing| existing == &id) {
+            entry.push(id);
+        }
+    }
+}
+
+fn set_shutdown_auto_resume_ids(app_data_dir: &Path, ids: Vec<String>) {
+    let mut map = crate::state::lock_unpoison(
+        SHUTDOWN_AUTO_RESUME_IDS.get_or_init(|| Mutex::new(HashMap::new())),
+    );
+    if ids.is_empty() {
+        map.remove(app_data_dir);
+    } else {
+        map.insert(app_data_dir.to_path_buf(), ids);
+    }
+}
+
+fn remove_shutdown_auto_resume_id(app_data_dir: &Path, id: &str) {
+    if let Some(m) = SHUTDOWN_AUTO_RESUME_IDS.get() {
+        let mut map = crate::state::lock_unpoison(m);
+        if let Some(list) = map.get_mut(app_data_dir) {
+            list.retain(|x| x != id);
+            if list.is_empty() {
+                map.remove(app_data_dir);
+            }
+        }
+    }
+}
+
+fn get_shutdown_auto_resume_ids(app_data_dir: &Path) -> Vec<String> {
+    SHUTDOWN_AUTO_RESUME_IDS
+        .get()
+        .and_then(|m| crate::state::lock_unpoison(m).get(app_data_dir).cloned())
+        .unwrap_or_default()
+}
+
+pub fn take_pending_auto_resume_ids(app_data_dir: &Path) -> Vec<String> {
+    PENDING_AUTO_RESUME_IDS
+        .get()
+        .and_then(|m| crate::state::lock_unpoison(m).remove(app_data_dir))
+        .unwrap_or_default()
+}
+
+struct WorkerWaitGuard {
+    active: Arc<AtomicUsize>,
+    waiting: Arc<AtomicUsize>,
+    is_waiting: bool,
+}
+
+impl WorkerWaitGuard {
+    fn adopted(active: Arc<AtomicUsize>, waiting: Arc<AtomicUsize>) -> Self {
+        Self {
+            active,
+            waiting,
+            is_waiting: false,
+        }
+    }
+
+    fn set_waiting(&mut self, wait: bool) {
+        if self.is_waiting == wait {
+            return;
+        }
+        self.is_waiting = wait;
+        if wait {
+            self.waiting.fetch_add(1, Ordering::AcqRel);
+        } else {
+            self.waiting.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
+impl Drop for WorkerWaitGuard {
+    fn drop(&mut self) {
+        if self.is_waiting {
+            self.waiting.fetch_sub(1, Ordering::AcqRel);
+        }
+        self.active.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+const MAX_NETWORK_WAIT_SECS: u64 = 600;
+
+fn strip_url_suffix(lower: &str) -> &str {
+    match lower.rfind(" for url (") {
+        Some(idx) => &lower[..idx],
+        None => lower,
+    }
+}
+
+fn error_chain_lower(err: &(dyn std::error::Error + 'static)) -> String {
+    let first = err.to_string().to_ascii_lowercase();
+    let mut out = strip_url_suffix(&first).to_string();
+    let mut cur = err.source();
+    while let Some(src) = cur {
+        let seg = src.to_string().to_ascii_lowercase();
+        out.push_str(" | ");
+        out.push_str(strip_url_suffix(&seg));
+        cur = src.source();
+    }
+    out
+}
+
+fn is_permanent_tls_or_url_message(lower: &str) -> bool {
+    lower.contains("certificate")
+        || lower.contains("unknown issuer")
+        || lower.contains("unknownca")
+        || lower.contains("invalid peer")
+        || lower.contains("not valid for name")
+        || lower.contains("self signed")
+        || lower.contains("invalid url")
+        || lower.contains("builder error")
+        || lower.contains("bad header")
+        || lower.contains("invalid header")
+        || lower.contains("unsupported scheme")
+        || lower.contains("invalid dns name")
+}
+
+fn is_transient_network_message(msg: &str) -> bool {
+    let raw = msg.to_ascii_lowercase();
+    let l = strip_url_suffix(&raw);
+    if is_permanent_tls_or_url_message(l) {
+        return false;
+    }
+    l.contains("connection stalled")
+        || l.contains("timed out")
+        || l.contains("timeout")
+        || l.contains("connection reset")
+        || l.contains("connection aborted")
+        || l.contains("broken pipe")
+        || l.contains("network is unreachable")
+        || l.contains("host unreachable")
+        || l.contains("failed to lookup address")
+        || l.contains("dns")
+        || l.contains("error reading a body")
+        || l.contains("request or response body error")
+        || l.contains("end of file before message length")
+        || l.contains("incomplete message")
+        || l.contains("incompletebody")
+        || l.contains("connection closed before message completed")
+        || l.contains("unexpected end of file")
+        || l.contains("unexpected eof")
+        || l.contains("unexpectedeof")
+        || l.contains("closed prematurely")
+        || l.contains("incomplete range response")
+        || l.contains("connection refused")
+        || l.contains("no such host")
+        || l.contains("10051")
+        || l.contains("10053")
+        || l.contains("10054")
+        || l.contains("10060")
+        || l.contains("10065")
+        || l.contains("11001")
+        || l.contains("11002")
+}
+
+fn is_transient_network_error(err: &reqwest::Error) -> bool {
+    let chain = error_chain_lower(err);
+    if is_permanent_tls_or_url_message(&chain) {
+        return false;
+    }
+    err.is_connect() || err.is_timeout() || err.is_body() || is_transient_network_message(&chain)
+}
+
+fn network_backoff(wait_attempt: u32) -> Duration {
+    let exp = wait_attempt.saturating_sub(1).min(4);
+    Duration::from_secs((1u64 << exp).min(15))
+}
+
 static DL_WORKER_LOCKS: OnceLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
     OnceLock::new();
 
@@ -141,6 +341,8 @@ struct PersistedDownloads {
     items: Vec<DownloadItem>,
     #[serde(default)]
     runtimes: HashMap<String, DownloadRuntime>,
+    #[serde(default)]
+    auto_resume_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -196,13 +398,33 @@ impl AtomicSlot {
 pub fn load_persisted_downloads(
     app_data_dir: &Path,
 ) -> (Vec<DownloadItem>, HashMap<String, DownloadRuntime>) {
+    set_shutdown_auto_resume_ids(app_data_dir, Vec::new());
     let path = app_data_dir.join("downloads.json");
     let Ok(raw) = fs::read_to_string(&path) else {
+        if let Some(m) = PENDING_AUTO_RESUME_IDS.get() {
+            crate::state::lock_unpoison(m).remove(app_data_dir);
+        }
         return (Vec::new(), HashMap::new());
     };
     let Ok(mut persisted) = serde_json::from_str::<PersistedDownloads>(&raw) else {
+        if let Some(m) = PENDING_AUTO_RESUME_IDS.get() {
+            crate::state::lock_unpoison(m).remove(app_data_dir);
+        }
         return (Vec::new(), HashMap::new());
     };
+    let shutdown_set: std::collections::HashSet<String> =
+        persisted.auto_resume_ids.iter().cloned().collect();
+    let mut resume_ids = Vec::new();
+    let mut resume_seen = std::collections::HashSet::new();
+    // Reverse scan preserves FIFO order since new items are inserted at index 0.
+    for item in persisted.items.iter().rev() {
+        let interrupted = item.status == "active" || item.status == "queued";
+        let from_shutdown = shutdown_set.contains(&item.id)
+            && !matches!(item.status.as_str(), "done" | "error");
+        if (interrupted || from_shutdown) && resume_seen.insert(item.id.clone()) {
+            resume_ids.push(item.id.clone());
+        }
+    }
     for item in &mut persisted.items {
         if item.status == "active" || item.status == "queued" {
             item.status = "paused".into();
@@ -228,13 +450,34 @@ pub fn load_persisted_downloads(
         valid_ids.contains(id) && (rt.part_path.exists() || !rt.gallery_done.is_empty())
     });
     for item in &mut persisted.items {
-        if item.status == "paused"
-            && item.engine.starts_with("Rust HTTP")
-            && !persisted.runtimes.contains_key(&item.id)
-            && item.downloaded_bytes > 0
-        {
-            item.downloaded_bytes = 0;
-            item.progress = 0.0;
+        if item.status == "paused" && item.engine.starts_with("Rust HTTP") {
+            match persisted.runtimes.get(&item.id) {
+                None if item.downloaded_bytes > 0 => {
+                    item.downloaded_bytes = 0;
+                    item.progress = 0.0;
+                }
+                Some(rt) if rt.chunks.is_none() && rt.part_path.is_file() => {
+                    if let Ok(len) = fs::metadata(&rt.part_path).map(|m| m.len()) {
+                        item.downloaded_bytes = len;
+                        item.progress = if item.total_bytes > 0 {
+                            (len as f64 / item.total_bytes as f64 * 100.0).clamp(0.0, 100.0)
+                        } else {
+                            0.0
+                        };
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    {
+        let mut map = crate::state::lock_unpoison(
+            PENDING_AUTO_RESUME_IDS.get_or_init(|| Mutex::new(HashMap::new())),
+        );
+        if resume_ids.is_empty() {
+            map.remove(app_data_dir);
+        } else {
+            map.insert(app_data_dir.to_path_buf(), resume_ids);
         }
     }
     (persisted.items, persisted.runtimes)
@@ -1096,7 +1339,11 @@ fn persist_downloads_state_locked(
     let _guard = persist_lock.map(|m| crate::state::lock_unpoison(m));
     let items = crate::state::lock_unpoison(downloads).clone();
     let runtimes = crate::state::lock_unpoison(runtime).clone();
-    let persisted = PersistedDownloads { items, runtimes };
+    let persisted = PersistedDownloads {
+        items,
+        runtimes,
+        auto_resume_ids: get_shutdown_auto_resume_ids(app_data_dir),
+    };
     let Ok(json) = serde_json::to_string_pretty(&persisted) else {
         return;
     };
@@ -3180,11 +3427,13 @@ pub async fn start_download_from_preview(
     persist_downloads(&core);
 
     if let Some((run_gen, cancel_rx)) = cancel_rx_opt {
+        let active_guard = ActiveDlGuard::enter();
         let core_clone = Arc::clone(&core);
         let item_clone = item.clone();
         let known_probe = preview.probe;
         let preview_kind = preview.kind;
         tokio::spawn(async move {
+            let _active_guard = active_guard;
             let _worker_guard = WorkerLockGuard {
                 id: item_clone.id.clone(),
                 guard: Some(get_dl_worker_lock(&item_clone.id).lock_owned().await),
@@ -3694,8 +3943,16 @@ fn pump_download_queue(core: &Arc<AppCore>) {
         for (item, run_gen, cancel_rx) in to_start {
             let is_resume = crate::state::lock_unpoison(&core.dl_runtime).contains_key(&item.id)
                 || !item.file_path.is_empty();
+            let active_guard = ActiveDlGuard::enter();
             let core_clone = Arc::clone(core);
-            tokio::spawn(run_download_dispatch(core_clone, item, is_resume, run_gen, cancel_rx));
+            tokio::spawn(run_download_dispatch(
+                core_clone,
+                item,
+                is_resume,
+                run_gen,
+                cancel_rx,
+                active_guard,
+            ));
         }
     }
 }
@@ -3766,14 +4023,23 @@ pub async fn start_download(
     persist_downloads(&core);
 
     if let Some((run_gen, cancel_rx)) = cancel_rx_opt {
+        let active_guard = ActiveDlGuard::enter();
         let core_clone = Arc::clone(&core);
-        tokio::spawn(run_download_dispatch(core_clone, item.clone(), false, run_gen, cancel_rx));
+        tokio::spawn(run_download_dispatch(
+            core_clone,
+            item.clone(),
+            false,
+            run_gen,
+            cancel_rx,
+            active_guard,
+        ));
     }
 
     Ok(item)
 }
 
 pub fn pause_download(core: &Arc<AppCore>, id: &str) -> Result<(), String> {
+    remove_shutdown_auto_resume_id(&core.app_data_dir, id);
     // Signal without removing so the exiting worker owns cleanup and persists final state.
     if let Some((_, tx)) = crate::state::lock_unpoison(&core.dl_cancels).get(id) {
         let _ = tx.send(true);
@@ -3784,6 +4050,7 @@ pub fn pause_download(core: &Arc<AppCore>, id: &str) -> Result<(), String> {
             if item.status == "active" || item.status == "queued" {
                 item.status = "paused".into();
                 item.speed_bps = 0.0;
+                item.stage = None;
                 Some(item.clone())
             } else {
                 None
@@ -3884,6 +4151,7 @@ pub async fn start_single_gallery_image_download(
 }
 
 pub async fn resume_download(core: Arc<AppCore>, id: String) -> Result<(), String> {
+    remove_shutdown_auto_resume_id(&core.app_data_dir, &id);
     let (item, is_resume, cancel_rx_opt) = {
         let mut guard = crate::state::lock_unpoison(&core.downloads);
         let can_start = guard.iter().filter(|d| d.status == "active").count()
@@ -3921,13 +4189,22 @@ pub async fn resume_download(core: Arc<AppCore>, id: String) -> Result<(), Strin
     emit_update(&core.events, &item);
     persist_downloads(&core);
     if let Some((run_gen, cancel_rx)) = cancel_rx_opt {
+        let active_guard = ActiveDlGuard::enter();
         let core_clone = Arc::clone(&core);
-        tokio::spawn(run_download_dispatch(core_clone, item, is_resume, run_gen, cancel_rx));
+        tokio::spawn(run_download_dispatch(
+            core_clone,
+            item,
+            is_resume,
+            run_gen,
+            cancel_rx,
+            active_guard,
+        ));
     }
     Ok(())
 }
 
 pub fn remove_download(core: &Arc<AppCore>, id: &str) -> Result<(), String> {
+    remove_shutdown_auto_resume_id(&core.app_data_dir, id);
     if let Some((_, tx)) = crate::state::lock_unpoison(&core.dl_cancels).remove(id) {
         let _ = tx.send(true);
     }
@@ -4008,22 +4285,32 @@ pub fn clear_done_downloads(core: &Arc<AppCore>) {
 }
 
 pub fn cancel_all_downloads(core: &Arc<AppCore>) {
-    // Signal without draining so exiting HTTP workers still pass remove_cancel_if_gen and persist state.
-    let senders: Vec<_> = crate::state::lock_unpoison(&core.dl_cancels)
-        .values()
-        .map(|(_, tx)| tx.clone())
-        .collect();
-    for tx in senders {
-        let _ = tx.send(true);
-    }
-    {
+    // Hold downloads -> dl_cancels together (same order as spawn sites) so no promoted worker escapes cancel.
+    let (auto_resume_ids, senders) = {
         let mut guard = crate::state::lock_unpoison(&core.downloads);
+        let ids: Vec<String> = guard
+            .iter()
+            .rev()
+            .filter(|item| item.status == "active" || item.status == "queued")
+            .map(|item| item.id.clone())
+            .collect();
         for item in guard.iter_mut() {
             if item.status == "active" || item.status == "queued" {
                 item.status = "paused".into();
                 item.speed_bps = 0.0;
+                item.stage = None;
             }
         }
+        // Signal without draining so exiting HTTP workers still pass remove_cancel_if_gen and persist state.
+        let txs: Vec<_> = crate::state::lock_unpoison(&core.dl_cancels)
+            .values()
+            .map(|(_, tx)| tx.clone())
+            .collect();
+        (ids, txs)
+    };
+    merge_shutdown_auto_resume_ids(&core.app_data_dir, auto_resume_ids);
+    for tx in senders {
+        let _ = tx.send(true);
     }
     persist_downloads(core);
 }
@@ -4385,6 +4672,7 @@ async fn run_download_dispatch(
     is_resume: bool,
     run_gen: u64,
     mut cancel_rx: watch::Receiver<bool>,
+    _active_guard: ActiveDlGuard,
 ) {
     // Serialize lifecycle per download ID so Pause -> immediate Resume never races on .part files.
     let _worker_guard = WorkerLockGuard {
@@ -4702,9 +4990,15 @@ async fn run_ytdlp_download(
         .arg("--buffer-size")
         .arg("1M")
         .arg("--retries")
-        .arg("10")
+        .arg("20")
         .arg("--fragment-retries")
-        .arg("10")
+        .arg("20")
+        .arg("--retry-sleep")
+        .arg("exp=1:15")
+        .arg("--retry-sleep")
+        .arg("fragment:exp=1:15")
+        .arg("--retry-sleep")
+        .arg("extractor:exp=1:15")
         .arg("-P")
         .arg(&dl_dir);
     if let Some(ref ck) = cookies_file {
@@ -6484,9 +6778,16 @@ async fn download_range_sequential(
     if_range_val: Option<&str>,
     range_rejected: &AtomicBool,
     cancel_rx: &mut watch::Receiver<bool>,
+    can_wait_initial: bool,
+    wait_tracker: Option<(&Arc<AtomicUsize>, &Arc<AtomicUsize>)>,
 ) -> (Result<bool, String>, ChunkState) {
+    let mut wait_guard = wait_tracker.map(|(active, waiting)| {
+        WorkerWaitGuard::adopted(Arc::clone(active), Arc::clone(waiting))
+    });
     let end = chunk.end;
     let mut attempt = 0u32;
+    let mut wait_started: Option<Instant> = None;
+    let mut wait_attempt = 0u32;
 
     while chunk.current <= end {
         if *cancel_rx.borrow() {
@@ -6528,6 +6829,9 @@ async fn download_range_sequential(
                 return (Ok(false), chunk);
             }
             Ok(r) => {
+                if let Some(g) = wait_guard.as_mut() {
+                    g.set_waiting(false);
+                }
                 attempt += 1;
                 if attempt > MAX_RETRIES {
                     return (Err(format!("HTTP {}", r.status())), chunk);
@@ -6538,6 +6842,25 @@ async fn download_range_sequential(
                 continue;
             }
             Err(e) => {
+                let can_wait = (can_wait_initial || total_done.load(Ordering::Relaxed) > 0)
+                    && is_transient_network_error(&e);
+                if can_wait {
+                    let started = wait_started.get_or_insert_with(Instant::now);
+                    if started.elapsed() >= Duration::from_secs(MAX_NETWORK_WAIT_SECS) {
+                        return (Err(e.to_string()), chunk);
+                    }
+                    wait_attempt += 1;
+                    if let Some(g) = wait_guard.as_mut() {
+                        g.set_waiting(true);
+                    }
+                    if sleep_or_cancel(network_backoff(wait_attempt), cancel_rx).await {
+                        return (Ok(true), chunk);
+                    }
+                    continue;
+                }
+                if let Some(g) = wait_guard.as_mut() {
+                    g.set_waiting(false);
+                }
                 attempt += 1;
                 if attempt > MAX_RETRIES {
                     return (Err(e.to_string()), chunk);
@@ -6559,6 +6882,7 @@ async fn download_range_sequential(
 
         let mut stream = resp.bytes_stream();
         let mut stream_err = None;
+        let mut stream_err_transient = false;
         let mut made_progress = false;
         loop {
             tokio::select! {
@@ -6584,6 +6908,11 @@ async fn download_range_sequential(
                                 total_done.fetch_add(take as u64, Ordering::Relaxed);
                                 if take > 0 {
                                     made_progress = true;
+                                    wait_started = None;
+                                    wait_attempt = 0;
+                                    if let Some(g) = wait_guard.as_mut() {
+                                        g.set_waiting(false);
+                                    }
                                 }
                             }
                             if chunk.current > end {
@@ -6591,10 +6920,12 @@ async fn download_range_sequential(
                             }
                         }
                         Ok(Some(Err(e))) => {
+                            stream_err_transient = is_transient_network_error(&e);
                             stream_err = Some(e.to_string());
                             break;
                         }
                         Err(_) => {
+                            stream_err_transient = true;
                             stream_err = Some("Connection stalled (timeout)".into());
                             break;
                         }
@@ -6608,7 +6939,30 @@ async fn download_range_sequential(
         }
         if made_progress {
             attempt = 0;
-        } else {
+            wait_started = None;
+            wait_attempt = 0;
+        }
+        if stream_err_transient && (can_wait_initial || total_done.load(Ordering::Relaxed) > 0) {
+            let started = wait_started.get_or_insert_with(Instant::now);
+            if started.elapsed() >= Duration::from_secs(MAX_NETWORK_WAIT_SECS) {
+                return (
+                    Err(stream_err.unwrap_or_else(|| "Incomplete range response".into())),
+                    chunk,
+                );
+            }
+            wait_attempt += 1;
+            if let Some(g) = wait_guard.as_mut() {
+                g.set_waiting(true);
+            }
+            if sleep_or_cancel(network_backoff(wait_attempt), cancel_rx).await {
+                return (Ok(true), chunk);
+            }
+            continue;
+        }
+        if let Some(g) = wait_guard.as_mut() {
+            g.set_waiting(false);
+        }
+        if !made_progress {
             attempt += 1;
         }
         if attempt > MAX_RETRIES {
@@ -7055,6 +7409,8 @@ async fn run_http_download(
         let gdrive_origin = is_gdrive_url(&item.url).then(|| item.url.clone());
         let range_rejected = Arc::new(AtomicBool::new(false));
         let if_range_val = strong_if_range(saved_etag.as_deref(), saved_lm.as_deref());
+        let active_worker_tasks = Arc::new(AtomicUsize::new(0));
+        let waiting_workers = Arc::new(AtomicUsize::new(0));
 
         let mut handles = Vec::new();
         for initial_slot in slot_arcs {
@@ -7063,6 +7419,7 @@ async fn run_http_download(
                 initial_slot.active.store(false, Ordering::Release);
                 continue;
             }
+            active_worker_tasks.fetch_add(1, Ordering::AcqRel);
             let client = client.clone();
             let shared_url = Arc::clone(&shared_url);
             let worker_item_url = item.url.clone();
@@ -7073,20 +7430,26 @@ async fn run_http_download(
             let total_done = Arc::clone(&total_done);
             let range_rejected = Arc::clone(&range_rejected);
             let if_range_val = if_range_val.clone();
+            let worker_active_tasks = Arc::clone(&active_worker_tasks);
+            let worker_waiting = Arc::clone(&waiting_workers);
             let mut rx = abort_tx.subscribe();
             let worker_abort = abort_tx.clone();
 
             handles.push(tokio::spawn(async move {
+                let mut wait_guard = WorkerWaitGuard::adopted(worker_active_tasks, worker_waiting);
                 let mut current_slot = Some(initial_slot);
                 let mut gdrive_refreshed = false;
                 while let Some(slot) = current_slot.take() {
                     let mut offset = slot.current.load(Ordering::Acquire);
                     let mut retries = 0u32;
                     let mut rl_hits = 0u32;
+                    let mut wait_started: Option<Instant> = None;
+                    let mut wait_attempt = 0u32;
 
                     loop {
                         let cur_end = slot.end.load(Ordering::Acquire);
                         if offset > cur_end {
+                            wait_guard.set_waiting(false);
                             slot.active.store(false, Ordering::Release);
                             break;
                         }
@@ -7119,6 +7482,24 @@ async fn run_http_download(
                         let resp = match send_res {
                             Ok(r) => r,
                             Err(e) => {
+                                let can_wait = (is_resume || total_done.load(Ordering::Relaxed) > 0)
+                                    && is_transient_network_error(&e);
+                                if can_wait {
+                                    let started = wait_started.get_or_insert_with(Instant::now);
+                                    if started.elapsed() >= Duration::from_secs(MAX_NETWORK_WAIT_SECS)
+                                    {
+                                        let _ = worker_abort.send(true);
+                                        return Err(e.to_string());
+                                    }
+                                    wait_attempt += 1;
+                                    wait_guard.set_waiting(true);
+                                    if sleep_or_cancel(network_backoff(wait_attempt), &mut rx).await
+                                    {
+                                        return Ok(true);
+                                    }
+                                    continue;
+                                }
+                                wait_guard.set_waiting(false);
                                 retries += 1;
                                 if retries > MAX_RETRIES {
                                     let _ = worker_abort.send(true);
@@ -7161,6 +7542,7 @@ async fn run_http_download(
                         if status == StatusCode::TOO_MANY_REQUESTS
                             || status == StatusCode::SERVICE_UNAVAILABLE
                         {
+                            wait_guard.set_waiting(false);
                             rl_hits += 1;
                             if rl_hits <= 2 {
                                 if sleep_or_cancel(
@@ -7254,6 +7636,7 @@ async fn run_http_download(
 
                         let mut stream = resp.bytes_stream();
                         let mut stream_err = None;
+                        let mut stream_err_transient = false;
                         let mut hit_stolen_end = false;
                         let mut made_progress = false;
                         loop {
@@ -7288,6 +7671,9 @@ async fn run_http_download(
                                                 total_done.fetch_add(counted, Ordering::Relaxed);
                                                 if take > 0 {
                                                     made_progress = true;
+                                                    wait_started = None;
+                                                    wait_attempt = 0;
+                                                    wait_guard.set_waiting(false);
                                                 }
                                                 if offset > post_limit {
                                                     hit_stolen_end = true;
@@ -7299,10 +7685,12 @@ async fn run_http_download(
                                             }
                                         }
                                         Ok(Some(Err(e))) => {
+                                            stream_err_transient = is_transient_network_error(&e);
                                             stream_err = Some(e.to_string());
                                             break;
                                         }
                                         Err(_) => {
+                                            stream_err_transient = true;
                                             stream_err = Some("Connection stalled (timeout)".into());
                                             break;
                                         }
@@ -7313,13 +7701,32 @@ async fn run_http_download(
                         }
 
                         if hit_stolen_end || offset > slot.end.load(Ordering::Acquire) {
+                            wait_guard.set_waiting(false);
                             slot.active.store(false, Ordering::Release);
                             break;
                         }
 
                         if made_progress {
                             retries = 0;
-                        } else {
+                            wait_started = None;
+                            wait_attempt = 0;
+                        }
+                        if stream_err_transient && (is_resume || total_done.load(Ordering::Relaxed) > 0) {
+                            let started = wait_started.get_or_insert_with(Instant::now);
+                            if started.elapsed() >= Duration::from_secs(MAX_NETWORK_WAIT_SECS) {
+                                let _ = worker_abort.send(true);
+                                return Err(stream_err
+                                    .unwrap_or_else(|| "Connection closed prematurely".into()));
+                            }
+                            wait_attempt += 1;
+                            wait_guard.set_waiting(true);
+                            if sleep_or_cancel(network_backoff(wait_attempt), &mut rx).await {
+                                return Ok(true);
+                            }
+                            continue;
+                        }
+                        wait_guard.set_waiting(false);
+                        if !made_progress {
                             retries += 1;
                         }
                         if retries > MAX_RETRIES {
@@ -7351,6 +7758,8 @@ async fn run_http_download(
         let rep_pending = Arc::clone(&pending);
         let rep_runtime = Arc::clone(&runtime);
         let rep_persist = Arc::clone(&persist_lock);
+        let rep_active_tasks = Arc::clone(&active_worker_tasks);
+        let rep_waiting = Arc::clone(&waiting_workers);
         let rep_data_dir = app_data_dir.clone();
         let rep_part = part_path.clone();
         let rep_etag = saved_etag.clone();
@@ -7363,6 +7772,7 @@ async fn run_http_download(
             let mut last_time = Instant::now();
             let mut last_snapshot = Instant::now();
             let mut ema_speed = 0.0f64;
+            let mut was_all_waiting = false;
             loop {
                 tokio::select! {
                     _ = rep_stop_rx.changed() => break,
@@ -7378,10 +7788,17 @@ async fn run_http_download(
                         if !gen_ok {
                             break;
                         }
+                        let active_cnt = rep_active_tasks.load(Ordering::Acquire);
+                        let waiting_cnt = rep_waiting.load(Ordering::Acquire);
+                        let all_waiting = active_cnt > 0 && waiting_cnt >= active_cnt;
                         let now_bytes = rep_done.load(Ordering::Relaxed);
                         let dt = last_time.elapsed().as_secs_f64().max(0.001);
                         let inst = (now_bytes.saturating_sub(last_bytes)) as f64 / dt;
-                        ema_speed = smooth_ema_speed(ema_speed, inst);
+                        ema_speed = if all_waiting {
+                            0.0
+                        } else {
+                            smooth_ema_speed(ema_speed, inst)
+                        };
                         last_bytes = now_bytes;
                         last_time = Instant::now();
                         let pct = if total_bytes > 0 {
@@ -7393,8 +7810,11 @@ async fn run_http_download(
                             d.downloaded_bytes = now_bytes;
                             d.progress = pct;
                             d.speed_bps = ema_speed;
+                            d.stage = all_waiting.then(|| "Waiting for network...".into());
                         });
-                        if last_snapshot.elapsed() >= Duration::from_secs(2)
+                        let entering_wait = all_waiting && !was_all_waiting;
+                        was_all_waiting = all_waiting;
+                        if (entering_wait || last_snapshot.elapsed() >= Duration::from_secs(2))
                             && is_download_present(&rep_downloads, &rep_id)
                         {
                             last_snapshot = Instant::now();
@@ -7454,6 +7874,8 @@ async fn run_http_download(
                 };
                 let seq_url = shared_url.read().await.clone();
                 let seq_if_range = strong_if_range(saved_etag.as_deref(), saved_lm.as_deref());
+                active_worker_tasks.fetch_add(1, Ordering::AcqRel);
+                let seq_can_wait = is_resume || total_done.load(Ordering::Relaxed) > 0;
                 let (seq_res, updated_chunk) = download_range_sequential(
                     &client,
                     &seq_url,
@@ -7463,6 +7885,8 @@ async fn run_http_download(
                     seq_if_range.as_deref(),
                     &range_rejected,
                     &mut cancel_rx,
+                    seq_can_wait,
+                    Some((&active_worker_tasks, &waiting_workers)),
                 )
                 .await;
                 if range_rejected.load(Ordering::Acquire) {
@@ -7498,6 +7922,9 @@ async fn run_http_download(
             saved_etag = None;
             saved_lm = None;
             fallback_to_single = true;
+            update_item_and_emit(&app, &downloads, &item.id, |d| {
+                d.stage = None;
+            });
         } else {
             let present = is_download_present(&downloads, &item.id);
             if !present {
@@ -7535,6 +7962,7 @@ async fn run_http_download(
                         0.0
                     };
                     d.speed_bps = 0.0;
+                    d.stage = None;
                 });
                 return;
             }
@@ -7550,6 +7978,7 @@ async fn run_http_download(
                         0.0
                     };
                     d.speed_bps = 0.0;
+                    d.stage = None;
                     d.error = Some(err);
                 });
                 return;
@@ -7575,6 +8004,7 @@ async fn run_http_download(
                 update_item_and_emit(&app, &downloads, &item.id, |d| {
                     d.status = "error".into();
                     d.speed_bps = 0.0;
+                    d.stage = None;
                     d.error = Some("Some byte ranges did not finish; click Resume to retry.".into());
                 });
                 return;
@@ -7620,6 +8050,9 @@ async fn run_http_download(
     let mut high_water = downloaded;
     let mut zero_restarts = 0u32;
     let mut attempt = 0u32;
+    let mut wait_started: Option<Instant> = None;
+    let mut wait_attempt = 0u32;
+    let mut waiting_net = false;
     let mut reset_416_once = false;
     let mut gdrive_refreshed = false;
     let mut cancelled = false;
@@ -7660,6 +8093,60 @@ async fn run_http_download(
         let resp = match send_res {
             Ok(r) => r,
             Err(e) => {
+                let can_wait = (is_resume || has_started || downloaded > 0)
+                    && is_transient_network_error(&e);
+                if can_wait {
+                    let started = wait_started.get_or_insert_with(Instant::now);
+                    if started.elapsed() >= Duration::from_secs(MAX_NETWORK_WAIT_SECS) {
+                        last_err = Some(e.to_string());
+                        break;
+                    }
+                    wait_attempt += 1;
+                    if !waiting_net {
+                        waiting_net = true;
+                        let pct = if total > 0 {
+                            (downloaded as f64 / total as f64 * 100.0).clamp(0.0, 100.0)
+                        } else {
+                            0.0
+                        };
+                        update_item_and_emit(&app, &downloads, &item.id, |d| {
+                            d.downloaded_bytes = downloaded;
+                            d.total_bytes = total;
+                            d.progress = pct;
+                            d.speed_bps = 0.0;
+                            d.stage = Some("Waiting for network...".into());
+                        });
+                        if is_download_present(&downloads, &item.id) {
+                            crate::state::lock_unpoison(&runtime).insert(
+                                item.id.clone(),
+                                DownloadRuntime {
+                                    part_path: part_path.clone(),
+                                    chunks: None,
+                                    etag: saved_etag.clone(),
+                                    last_modified: saved_lm.clone(),
+                                    gallery_done: Vec::new(),
+                                },
+                            );
+                            persist_downloads_state_locked(
+                                &app_data_dir,
+                                &downloads,
+                                &runtime,
+                                Some(&persist_lock),
+                            );
+                        }
+                    }
+                    if sleep_or_cancel(network_backoff(wait_attempt), &mut cancel_rx).await {
+                        cancelled = true;
+                        break;
+                    }
+                    continue;
+                }
+                if waiting_net {
+                    waiting_net = false;
+                    update_item_and_emit(&app, &downloads, &item.id, |d| {
+                        d.stage = None;
+                    });
+                }
                 attempt += 1;
                 if attempt > MAX_RETRIES {
                     last_err = Some(e.to_string());
@@ -7722,6 +8209,12 @@ async fn run_http_download(
             if (status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS)
                 && attempt < MAX_RETRIES
             {
+                if waiting_net {
+                    waiting_net = false;
+                    update_item_and_emit(&app, &downloads, &item.id, |d| {
+                        d.stage = None;
+                    });
+                }
                 attempt += 1;
                 if sleep_or_cancel(Duration::from_secs(1u64 << (attempt - 1)), &mut cancel_rx).await {
                     cancelled = true;
@@ -7739,12 +8232,30 @@ async fn run_http_download(
         if let Some(new_lm) = resp.headers().get(LAST_MODIFIED).and_then(|v| v.to_str().ok()) {
             saved_lm = Some(new_lm.to_string());
         }
+        if is_download_present(&downloads, &item.id) {
+            crate::state::lock_unpoison(&runtime).insert(
+                item.id.clone(),
+                DownloadRuntime {
+                    part_path: part_path.clone(),
+                    chunks: None,
+                    etag: saved_etag.clone(),
+                    last_modified: saved_lm.clone(),
+                    gallery_done: Vec::new(),
+                },
+            );
+        }
 
         if status == StatusCode::PARTIAL_CONTENT {
             if let Some(cr) = resp.headers().get(CONTENT_RANGE).and_then(|v| v.to_str().ok()) {
                 if let Some(start) = parse_content_range_start(cr) {
                     if start != existing_len && !(start == 0 && existing_len > 0) {
                         // Never write non-zero Content-Range offset bytes at file offset 0.
+                        if waiting_net {
+                            waiting_net = false;
+                            update_item_and_emit(&app, &downloads, &item.id, |d| {
+                                d.stage = None;
+                            });
+                        }
                         attempt += 1;
                         if attempt > MAX_RETRIES {
                             last_err = Some("Server returned mismatched Content-Range offset".into());
@@ -7809,9 +8320,11 @@ async fn run_http_download(
         downloaded = existing_len;
         let mut last_bytes = downloaded;
         let mut last_emit = Instant::now();
+        let mut last_persist = Instant::now();
         let mut ema_speed = 0.0f64;
         let mut stream = resp.bytes_stream();
         let mut stream_err: Option<String> = None;
+        let mut stream_err_transient = false;
 
         loop {
             tokio::select! {
@@ -7831,6 +8344,7 @@ async fn run_http_download(
                                     update_item_and_emit(&app, &downloads, &item.id, |d| {
                                         d.status = "error".into();
                                         d.speed_bps = 0.0;
+                                        d.stage = None;
                                         d.error = last_err.clone();
                                     });
                                 }
@@ -7839,6 +8353,14 @@ async fn run_http_download(
                             if !bytes.is_empty() {
                                 has_started = true;
                                 fallback_to_single = false;
+                                wait_started = None;
+                                wait_attempt = 0;
+                                if waiting_net {
+                                    waiting_net = false;
+                                    update_item_and_emit(&app, &downloads, &item.id, |d| {
+                                        d.stage = None;
+                                    });
+                                }
                             }
                             downloaded += bytes.len() as u64;
                             if last_emit.elapsed() >= Duration::from_millis(200) {
@@ -7857,14 +8379,43 @@ async fn run_http_download(
                                     d.total_bytes = total;
                                     d.progress = pct;
                                     d.speed_bps = ema_speed;
+                                    d.stage = None;
                                 });
+                            }
+                            if last_persist.elapsed() >= Duration::from_secs(2)
+                                && is_download_present(&downloads, &item.id)
+                            {
+                                last_persist = Instant::now();
+                                if let Err(e) = writer.flush() {
+                                    stream_err = Some(e.to_string());
+                                    stream_err_transient = false;
+                                    break;
+                                }
+                                let pct = if total > 0 {
+                                    (downloaded as f64 / total as f64 * 100.0).clamp(0.0, 100.0)
+                                } else {
+                                    0.0
+                                };
+                                update_item_and_emit(&app, &downloads, &item.id, |d| {
+                                    d.downloaded_bytes = downloaded;
+                                    d.total_bytes = total;
+                                    d.progress = pct;
+                                });
+                                persist_downloads_state_locked(
+                                    &app_data_dir,
+                                    &downloads,
+                                    &runtime,
+                                    Some(&persist_lock),
+                                );
                             }
                         }
                         Ok(Some(Err(e))) => {
+                            stream_err_transient = is_transient_network_error(&e);
                             stream_err = Some(e.to_string());
                             break;
                         }
                         Err(_) => {
+                            stream_err_transient = true;
                             stream_err = Some("Connection stalled (timeout)".into());
                             break;
                         }
@@ -7877,6 +8428,7 @@ async fn run_http_download(
         if !cancelled && stream_err.is_none() {
             if let Err(e) = writer.flush() {
                 stream_err = Some(e.to_string());
+                stream_err_transient = false;
             }
         } else {
             let _ = writer.flush();
@@ -7891,10 +8443,68 @@ async fn run_http_download(
             last_err = None;
             break;
         }
-        if downloaded > high_water {
+        let made_progress = downloaded > high_water;
+        if made_progress {
             high_water = downloaded;
             attempt = 0;
-        } else {
+            wait_started = None;
+            wait_attempt = 0;
+        }
+        if stream_err_transient && (is_resume || has_started || downloaded > 0) {
+            let started = wait_started.get_or_insert_with(Instant::now);
+            if started.elapsed() >= Duration::from_secs(MAX_NETWORK_WAIT_SECS) {
+                last_err = Some(
+                    stream_err.unwrap_or_else(|| "Connection closed prematurely".into()),
+                );
+                break;
+            }
+            wait_attempt += 1;
+            if !waiting_net {
+                waiting_net = true;
+                let pct = if total > 0 {
+                    (downloaded as f64 / total as f64 * 100.0).clamp(0.0, 100.0)
+                } else {
+                    0.0
+                };
+                update_item_and_emit(&app, &downloads, &item.id, |d| {
+                    d.downloaded_bytes = downloaded;
+                    d.total_bytes = total;
+                    d.progress = pct;
+                    d.speed_bps = 0.0;
+                    d.stage = Some("Waiting for network...".into());
+                });
+                if is_download_present(&downloads, &item.id) {
+                    crate::state::lock_unpoison(&runtime).insert(
+                        item.id.clone(),
+                        DownloadRuntime {
+                            part_path: part_path.clone(),
+                            chunks: None,
+                            etag: saved_etag.clone(),
+                            last_modified: saved_lm.clone(),
+                            gallery_done: Vec::new(),
+                        },
+                    );
+                    persist_downloads_state_locked(
+                        &app_data_dir,
+                        &downloads,
+                        &runtime,
+                        Some(&persist_lock),
+                    );
+                }
+            }
+            if sleep_or_cancel(network_backoff(wait_attempt), &mut cancel_rx).await {
+                cancelled = true;
+                break;
+            }
+            continue;
+        }
+        if waiting_net {
+            waiting_net = false;
+            update_item_and_emit(&app, &downloads, &item.id, |d| {
+                d.stage = None;
+            });
+        }
+        if !made_progress {
             attempt += 1;
         }
         if attempt > MAX_RETRIES {
@@ -7942,6 +8552,7 @@ async fn run_http_download(
                 0.0
             };
             d.speed_bps = 0.0;
+            d.stage = None;
         });
         return;
     }
@@ -7956,6 +8567,7 @@ async fn run_http_download(
                 0.0
             };
             d.speed_bps = 0.0;
+            d.stage = None;
             d.error = Some(err);
         });
         return;
@@ -8450,7 +9062,7 @@ mod tests {
             Arc::new(Mutex::new(())),
             data_dir,
             item,
-            dl_dir,
+            dl_dir.clone(),
             false,
             None,
             1u64,
@@ -10259,5 +10871,531 @@ mod tests {
             "https://drive.usercontent.google.com/download?id=1",
             "NID=abc; AEC=xyz"
         ));
+    }
+
+    #[tokio::test]
+    async fn v148_single_stream_periodic_persist_and_crash_reload_reconciles_part() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let dl_dir = dir.path().join("dl");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::create_dir_all(&dl_dir).unwrap();
+
+        let part_f = dl_dir.join("single.bin.part");
+        fs::write(&part_f, vec![7u8; 42]).unwrap();
+
+        let mk_item = |id: &str, status: &str, engine: &str, dl: u64, total: u64| {
+            serde_json::json!({
+                "id": id,
+                "title": id,
+                "url": format!("https://example.com/{}.bin", id),
+                "engine": engine,
+                "format": "Direct HTTP",
+                "status": status,
+                "downloaded_bytes": dl,
+                "total_bytes": total,
+                "progress": if total > 0 { dl as f64 / total as f64 * 100.0 } else { 0.0 },
+                "speed_bps": 100.0,
+                "file_path": dl_dir.join(format!("{}.bin", id)).to_string_lossy().to_string(),
+                "error": null,
+                "playlist": false,
+                "threads": 0
+            })
+        };
+        let persisted = serde_json::json!({
+            "items": [
+                mk_item("hard_active", "active", "Rust HTTP", 10, 100),
+                mk_item("shutdown_paused", "paused", "Rust HTTP", 42, 100),
+                mk_item("manual_paused", "paused", "Rust HTTP", 0, 100),
+                mk_item("done_item", "done", "Rust HTTP", 100, 100),
+                mk_item("err_item", "error", "Rust HTTP", 10, 100)
+            ],
+            "runtimes": {
+                "shutdown_paused": {
+                    "part_path": part_f.to_string_lossy().to_string(),
+                    "chunks": null
+                }
+            },
+            "auto_resume_ids": ["shutdown_paused", "done_item", "err_item"]
+        });
+        fs::write(data_dir.join("downloads.json"), persisted.to_string()).unwrap();
+
+        let (loaded, _rts) = load_persisted_downloads(&data_dir);
+        let pending = take_pending_auto_resume_ids(&data_dir);
+        // Reverse scan keeps FIFO order: shutdown_paused (older) before hard_active (newer).
+        assert_eq!(pending, vec!["shutdown_paused", "hard_active"]);
+        let sp = loaded.iter().find(|i| i.id == "shutdown_paused").unwrap();
+        assert_eq!(sp.downloaded_bytes, 42);
+        assert!((sp.progress - 42.0).abs() < 0.001);
+        let mp = loaded.iter().find(|i| i.id == "manual_paused").unwrap();
+        assert_eq!(mp.status, "paused");
+        assert!(take_pending_auto_resume_ids(&data_dir).is_empty());
+
+        // cancel_all_downloads records active/queued only; pause_download removes manual pause.
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let core = Arc::new(crate::state::AppCore {
+            config: Mutex::new(crate::state::AppConfig {
+                download_dir: dl_dir.to_string_lossy().to_string(),
+                ..Default::default()
+            }),
+            http_client: reqwest::Client::builder().user_agent("Hustfy").build().unwrap(),
+            download_client: reqwest::Client::builder().user_agent("Hustfy").no_gzip().build().unwrap(),
+            downloads: Arc::new(Mutex::new(vec![
+                DownloadItem {
+                    id: "newer_q".into(),
+                    title: "q".into(),
+                    url: "https://example.com/q".into(),
+                    engine: "Rust HTTP".into(),
+                    format: "Direct HTTP".into(),
+                    status: "queued".into(),
+                    downloaded_bytes: 0,
+                    total_bytes: 100,
+                    progress: 0.0,
+                    speed_bps: 0.0,
+                    file_path: String::new(),
+                    error: None,
+                    playlist: false,
+                    threads: 0,
+                    stage: None,
+                },
+                DownloadItem {
+                    id: "older_a".into(),
+                    title: "a".into(),
+                    url: "https://example.com/a".into(),
+                    engine: "Rust HTTP".into(),
+                    format: "Direct HTTP".into(),
+                    status: "active".into(),
+                    downloaded_bytes: 5,
+                    total_bytes: 100,
+                    progress: 5.0,
+                    speed_bps: 10.0,
+                    file_path: String::new(),
+                    error: None,
+                    playlist: false,
+                    threads: 0,
+                    stage: Some("Waiting for network...".into()),
+                },
+                DownloadItem {
+                    id: "stay_paused".into(),
+                    title: "p".into(),
+                    url: "https://example.com/p".into(),
+                    engine: "Rust HTTP".into(),
+                    format: "Direct HTTP".into(),
+                    status: "paused".into(),
+                    downloaded_bytes: 0,
+                    total_bytes: 100,
+                    progress: 0.0,
+                    speed_bps: 0.0,
+                    file_path: String::new(),
+                    error: None,
+                    playlist: false,
+                    threads: 0,
+                    stage: None,
+                },
+            ])),
+            dl_cancels: Arc::new(Mutex::new(HashMap::new())),
+            dl_runtime: Arc::new(Mutex::new(HashMap::new())),
+            ytdlp_in_use: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            persist_lock: Arc::new(Mutex::new(())),
+            converter_jobs: Arc::new(Mutex::new(Vec::new())),
+            conv_cancels: Arc::new(Mutex::new(HashMap::new())),
+            app_data_dir: data_dir.clone(),
+            events: tx.clone(),
+        });
+        cancel_all_downloads(&core);
+        // Second call during double shutdown must NOT wipe recorded auto_resume_ids.
+        cancel_all_downloads(&core);
+        assert_eq!(get_shutdown_auto_resume_ids(&data_dir), vec!["older_a", "newer_q"]);
+        persist_downloads(&core);
+        let raw_after = fs::read_to_string(data_dir.join("downloads.json")).unwrap();
+        let parsed_after: PersistedDownloads = serde_json::from_str(&raw_after).unwrap();
+        assert_eq!(parsed_after.auto_resume_ids, vec!["older_a", "newer_q"]);
+        assert!(parsed_after.items.iter().all(|i| i.status == "paused" && i.stage.is_none()));
+        pause_download(&core, "older_a").unwrap();
+        assert_eq!(get_shutdown_auto_resume_ids(&data_dir), vec!["newer_q"]);
+        set_shutdown_auto_resume_ids(&data_dir, Vec::new());
+
+        // Live single-stream periodic persist writes non-zero downloaded_bytes mid-transfer (>2s).
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let chunk1 = vec![0x41u8; 4096];
+        let chunk2 = vec![0x42u8; 4096];
+        let total_len = chunk1.len() + chunk2.len();
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = sock.read(&mut buf).await;
+            let hdr = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                total_len
+            );
+            sock.write_all(hdr.as_bytes()).await.unwrap();
+            sock.write_all(&chunk1).await.unwrap();
+            let _ = sock.flush().await;
+            tokio::time::sleep(Duration::from_millis(2300)).await;
+            sock.write_all(&chunk2).await.unwrap();
+            let _ = sock.flush().await;
+        });
+
+        let item_id = "periodic_single".to_string();
+        let dl_item = DownloadItem {
+            id: item_id.clone(),
+            title: "periodic.bin".into(),
+            url: format!("http://{}/periodic.bin", addr),
+            engine: "Rust HTTP".into(),
+            format: "Direct HTTP".into(),
+            status: "active".into(),
+            downloaded_bytes: 0,
+            total_bytes: total_len as u64,
+            progress: 0.0,
+            speed_bps: 0.0,
+            file_path: dl_dir.join("periodic.bin").to_string_lossy().to_string(),
+            error: None,
+            playlist: false,
+            threads: 1,
+            stage: None,
+        };
+        let dls = Arc::new(Mutex::new(vec![dl_item.clone()]));
+        let cancels = Arc::new(Mutex::new(HashMap::new()));
+        let rts = Arc::new(Mutex::new(HashMap::new()));
+        let plock = Arc::new(Mutex::new(()));
+        let (ctx, crx) = watch::channel(false);
+        cancels.lock().unwrap().insert(item_id.clone(), (1u64, ctx));
+        let client = reqwest::Client::builder().user_agent("Hustfy").no_gzip().build().unwrap();
+        let p_data = data_dir.clone();
+        let task = tokio::spawn(run_http_download(
+            tx,
+            client,
+            Arc::clone(&dls),
+            cancels,
+            rts,
+            plock,
+            p_data.clone(),
+            dl_item,
+            dl_dir.clone(),
+            false,
+            Some(ProbeResult {
+                final_url: format!("http://{}/periodic.bin", addr),
+                status: 200,
+                content_type: "application/octet-stream".into(),
+                content_disposition: None,
+                total_bytes: total_len as u64,
+                accept_ranges: false,
+                etag: None,
+                last_modified: None,
+            }),
+            1u64,
+            crx,
+        ));
+        tokio::time::sleep(Duration::from_millis(2600)).await;
+        let mid_json = fs::read_to_string(p_data.join("downloads.json")).unwrap_or_default();
+        assert!(
+            mid_json.contains(&format!("\"downloaded_bytes\": {}", total_len))
+                || mid_json.contains("\"downloaded_bytes\": 4096"),
+            "expected mid-stream persist of >=4096 bytes, got: {}",
+            mid_json
+        );
+        task.await.unwrap();
+        srv.await.unwrap();
+        let final_item = dls.lock().unwrap()[0].clone();
+        assert_eq!(final_item.status, "done");
+        assert!(final_item.stage.is_none());
+    }
+
+    #[tokio::test]
+    async fn v148_transient_network_backoff_and_active_worker_guard() {
+        assert_eq!(network_backoff(1), Duration::from_secs(1));
+        assert_eq!(network_backoff(2), Duration::from_secs(2));
+        assert_eq!(network_backoff(3), Duration::from_secs(4));
+        assert_eq!(network_backoff(4), Duration::from_secs(8));
+        assert_eq!(network_backoff(5), Duration::from_secs(15));
+        assert_eq!(network_backoff(20), Duration::from_secs(15));
+
+        assert!(is_transient_network_message("Connection stalled (timeout)"));
+        assert!(is_transient_network_message("os error 10054: connection reset"));
+        assert!(is_transient_network_message("failed to lookup address information (11001)"));
+        assert!(!is_transient_network_message("invalid certificate: expired"));
+        assert!(!is_transient_network_message("unknown issuer"));
+        assert!(!is_transient_network_message("received fatal alert: UnknownCA"));
+        assert!(!is_transient_network_message("error sending request for url (https://example.com/dns-backup.zip)"));
+        assert!(is_transient_network_message("connection closed before message completed for url (https://example.com/ssl-certificate-guide.pdf)"));
+        assert!(is_transient_network_message("unexpected end of file"));
+        assert!(is_transient_network_message("request or response body error for url (https://example.com)"));
+        assert!(!is_transient_network_message("invalid URL"));
+
+        // Verify real reqwest 0.12 Kind::Body truncated-body error is classified as transient.
+        let body_srv = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let body_addr = body_srv.local_addr().unwrap();
+        let body_task = tokio::spawn(async move {
+            let (mut s, _) = body_srv.accept().await.unwrap();
+            let mut b = [0u8; 1024];
+            let _ = s.read(&mut b).await;
+            s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5000\r\nConnection: close\r\n\r\nhi")
+                .await
+                .unwrap();
+        });
+        let test_client = reqwest::Client::builder().no_gzip().build().unwrap();
+        let resp = test_client
+            .get(format!("http://{}/trunc", body_addr))
+            .send()
+            .await
+            .unwrap();
+        let body_err = resp.bytes().await.unwrap_err();
+        let body_chain = error_chain_lower(&body_err);
+        assert!(
+            body_err.is_body() || body_err.is_decode(),
+            "expected body/decode error, got {:?} ({})",
+            body_err,
+            body_chain
+        );
+        assert!(
+            is_transient_network_error(&body_err),
+            "truncated body error must be transient: {:?} ({})",
+            body_err,
+            body_chain
+        );
+        body_task.await.unwrap();
+
+        // Verify start_download_from_preview tracks active_worker_count while running.
+        let prev_srv = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let prev_addr = prev_srv.local_addr().unwrap();
+        let prev_srv_task = tokio::spawn(async move {
+            let (mut s, _) = prev_srv.accept().await.unwrap();
+            let mut b = [0u8; 1024];
+            let _ = s.read(&mut b).await;
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndone")
+                .await
+                .unwrap();
+        });
+        let pdir = tempfile::tempdir().unwrap();
+        let (ptx, _prx) = tokio::sync::mpsc::unbounded_channel();
+        let pcore = Arc::new(crate::state::AppCore {
+            config: Mutex::new(crate::state::AppConfig {
+                download_dir: pdir.path().to_string_lossy().to_string(),
+                ..Default::default()
+            }),
+            http_client: test_client.clone(),
+            download_client: test_client.clone(),
+            downloads: Arc::new(Mutex::new(Vec::new())),
+            dl_cancels: Arc::new(Mutex::new(HashMap::new())),
+            dl_runtime: Arc::new(Mutex::new(HashMap::new())),
+            ytdlp_in_use: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            persist_lock: Arc::new(Mutex::new(())),
+            converter_jobs: Arc::new(Mutex::new(Vec::new())),
+            conv_cancels: Arc::new(Mutex::new(HashMap::new())),
+            app_data_dir: pdir.path().join("pdata"),
+            events: ptx,
+        });
+        fs::create_dir_all(&pcore.app_data_dir).unwrap();
+        let before_prev = active_worker_count();
+        let started_prev = start_download_from_preview(
+            Arc::clone(&pcore),
+            LinkPreview {
+                url: format!("http://{}/prev.bin", prev_addr),
+                kind: LinkKind::DirectFile {
+                    filename: "prev.bin".into(),
+                    total_bytes: 4,
+                    accept_ranges: false,
+                    is_image: false,
+                },
+                probe: Some(ProbeResult {
+                    final_url: format!("http://{}/prev.bin", prev_addr),
+                    status: 200,
+                    content_type: "application/octet-stream".into(),
+                    content_disposition: None,
+                    total_bytes: 4,
+                    accept_ranges: false,
+                    etag: None,
+                    last_modified: None,
+                }),
+            },
+            "Direct HTTP".into(),
+            false,
+            1,
+        )
+        .await
+        .unwrap();
+        assert!(active_worker_count() > before_prev, "start_download_from_preview must enter ActiveDlGuard");
+        prev_srv_task.await.unwrap();
+        let wait_done = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < wait_done {
+            let st = pcore.downloads.lock().unwrap().iter().find(|d| d.id == started_prev.id).map(|d| d.status.clone());
+            if st.as_deref() == Some("done") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(
+            pcore.downloads.lock().unwrap()[0].status,
+            "done"
+        );
+
+        let before = active_worker_count();
+        {
+            let _g = ActiveDlGuard::enter();
+            assert_eq!(active_worker_count(), before + 1);
+        }
+        assert_eq!(active_worker_count(), before);
+
+        let act = Arc::new(AtomicUsize::new(1));
+        let wait = Arc::new(AtomicUsize::new(0));
+        {
+            let mut wg = WorkerWaitGuard::adopted(Arc::clone(&act), Arc::clone(&wait));
+            wg.set_waiting(true);
+            wg.set_waiting(true); // idempotent
+            assert_eq!(wait.load(Ordering::Acquire), 1);
+            assert_eq!(act.load(Ordering::Acquire), 1);
+        }
+        assert_eq!(wait.load(Ordering::Acquire), 0);
+        assert_eq!(act.load(Ordering::Acquire), 0);
+
+        // Single-stream mid-transfer drop waits, reconnects via Range, and completes byte-exact.
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let dl_dir = dir.path().join("dl");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::create_dir_all(&dl_dir).unwrap();
+        let payload: Vec<u8> = (0..16_384).map(|i| (i % 251) as u8).collect();
+        let split = 8192usize;
+        let payload_srv = payload.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            // Request 1: send half then abruptly drop connection.
+            let (mut s1, _) = listener.accept().await.unwrap();
+            let mut b1 = [0u8; 2048];
+            let _ = s1.read(&mut b1).await;
+            let hdr1 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                payload_srv.len()
+            );
+            s1.write_all(hdr1.as_bytes()).await.unwrap();
+            s1.write_all(&payload_srv[..split]).await.unwrap();
+            drop(s1);
+            // Request 2: serve remaining range cleanly.
+            let (mut s2, _) = listener.accept().await.unwrap();
+            let mut b2 = [0u8; 2048];
+            let n = s2.read(&mut b2).await.unwrap();
+            let req = String::from_utf8_lossy(&b2[..n]);
+            let start = req
+                .lines()
+                .find_map(|l| l.to_ascii_lowercase().strip_prefix("range: bytes=").map(str::to_string))
+                .and_then(|v| v.split('-').next().and_then(|s| s.parse::<usize>().ok()))
+                .unwrap_or(0);
+            let hdr2 = format!(
+                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {}-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                start,
+                payload_srv.len() - 1,
+                payload_srv.len(),
+                payload_srv.len() - start
+            );
+            s2.write_all(hdr2.as_bytes()).await.unwrap();
+            s2.write_all(&payload_srv[start..]).await.unwrap();
+            let _ = s2.flush().await;
+        });
+
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let item = DownloadItem {
+            id: "drop_wait".into(),
+            title: "drop.bin".into(),
+            url: format!("http://{}/drop.bin", addr),
+            engine: "Rust HTTP".into(),
+            format: "Direct HTTP".into(),
+            status: "active".into(),
+            downloaded_bytes: 0,
+            total_bytes: payload.len() as u64,
+            progress: 0.0,
+            speed_bps: 0.0,
+            file_path: dl_dir.join("drop.bin").to_string_lossy().to_string(),
+            error: None,
+            playlist: false,
+            threads: 1,
+            stage: None,
+        };
+        let dls = Arc::new(Mutex::new(vec![item.clone()]));
+        let cancels = Arc::new(Mutex::new(HashMap::new()));
+        let rts = Arc::new(Mutex::new(HashMap::new()));
+        let (ctx, crx) = watch::channel(false);
+        cancels.lock().unwrap().insert(item.id.clone(), (1u64, ctx));
+        let client = reqwest::Client::builder().user_agent("Hustfy").no_gzip().build().unwrap();
+        run_http_download(
+            tx,
+            client,
+            Arc::clone(&dls),
+            cancels,
+            rts,
+            Arc::new(Mutex::new(())),
+            data_dir,
+            item,
+            dl_dir.clone(),
+            false,
+            Some(ProbeResult {
+                final_url: format!("http://{}/drop.bin", addr),
+                status: 200,
+                content_type: "application/octet-stream".into(),
+                content_disposition: None,
+                total_bytes: payload.len() as u64,
+                accept_ranges: false,
+                etag: None,
+                last_modified: None,
+            }),
+            1u64,
+            crx,
+        )
+        .await;
+        srv.await.unwrap();
+        let done = dls.lock().unwrap()[0].clone();
+        assert_eq!(done.status, "done", "error={:?}", done.error);
+        assert!(done.stage.is_none());
+        assert_eq!(fs::read(&done.file_path).unwrap(), payload);
+
+        // Clean 0-byte truncated 206 EOF must fail via MAX_RETRIES, NOT hang 600s in outage wait.
+        let eof_srv = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let eof_addr = eof_srv.local_addr().unwrap();
+        let eof_task = tokio::spawn(async move {
+            for _ in 0..8 {
+                let Ok((mut s, _)) = eof_srv.accept().await else {
+                    break;
+                };
+                let mut b = [0u8; 1024];
+                let _ = s.read(&mut b).await;
+                let _ = s
+                    .write_all(
+                        b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-99/100\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+            }
+        });
+        let eof_part = dl_dir.join("eof.bin.part");
+        fs::write(&eof_part, vec![0u8; 100]).unwrap();
+        let eof_done = AtomicU64::new(10); // >0 so outage-wait would activate if EOF were misclassified
+        let eof_rejected = AtomicBool::new(false);
+        let (_etx, mut erx) = watch::channel(false);
+        let eof_start = Instant::now();
+        let (eof_res, _) = tokio::time::timeout(
+            Duration::from_secs(20),
+            download_range_sequential(
+                &test_client,
+                &format!("http://{}/eof", eof_addr),
+                &eof_part,
+                ChunkState {
+                    start: 0,
+                    end: 99,
+                    current: 0,
+                },
+                &eof_done,
+                None,
+                &eof_rejected,
+                &mut erx,
+                true,
+                None,
+            ),
+        )
+        .await
+        .expect("clean truncated 206 EOF must not hang in 600s wait");
+        assert!(eof_res.is_err(), "expected error on clean truncated 206 EOF, got {:?}", eof_res);
+        assert!(eof_start.elapsed() < Duration::from_secs(15));
+        eof_task.abort();
     }
 }

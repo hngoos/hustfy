@@ -329,6 +329,7 @@ pub struct App {
     last_update_check_epoch: u64,
     update_flash: Option<(String, u64)>,
     update_flash_seq: u64,
+    exiting: bool,
 }
 
 fn load_window_icon() -> Option<window::Icon> {
@@ -505,6 +506,7 @@ impl App {
             last_update_check_epoch: cfg.last_update_check_epoch,
             update_flash: None,
             update_flash_seq: 0,
+            exiting: false,
         };
 
         let mut tasks: Vec<Task<Message>> = Vec::new();
@@ -543,6 +545,18 @@ impl App {
             |_| Message::StartDeferredUpdateCheck,
         ));
         tasks.push(app.refresh_missing_files_task());
+        let auto_resume_ids = downloader::take_pending_auto_resume_ids(&app.core.app_data_dir);
+        if !auto_resume_ids.is_empty() {
+            let core_resume = Arc::clone(&app.core);
+            tasks.push(Task::perform(
+                async move {
+                    for id in auto_resume_ids {
+                        let _ = downloader::resume_download(Arc::clone(&core_resume), id).await;
+                    }
+                },
+                |_| Message::Noop,
+            ));
+        }
         let core_ck = Arc::clone(&app.core);
         let ck_seq = app.cookie_load_seq;
         tasks.push(Task::perform(
@@ -671,7 +685,11 @@ impl App {
         )
     }
 
-    fn begin_graceful_exit(&self) -> Task<Message> {
+    fn begin_graceful_exit(&mut self) -> Task<Message> {
+        if self.exiting {
+            return Task::none();
+        }
+        self.exiting = true;
         if let Some(cancel) = &self.dl_thumb_cancel {
             cancel.store(true, Ordering::Release);
         }
@@ -681,8 +699,9 @@ impl App {
         converter::cancel_tool_install();
         Task::perform(
             async {
-                let deadline = std::time::Instant::now() + Duration::from_millis(2000);
-                while (converter::active_worker_count() > 0
+                let deadline = std::time::Instant::now() + Duration::from_millis(2500);
+                while (downloader::active_worker_count() > 0
+                    || converter::active_worker_count() > 0
                     || converter::is_tool_install_active())
                     && std::time::Instant::now() < deadline
                 {
@@ -2067,7 +2086,7 @@ impl App {
         let content_w = (self.viewport_width - 232.0 - 1.0 - 52.0).max(320.0);
         let main_content = match self.route {
             Route::Downloads => self.view_downloads(p, content_w),
-            Route::Converter => self.view_converter(p),
+            Route::Converter => self.view_converter(p, content_w),
             Route::Image => self.image_ws.view(p, self.dark, content_w).map(Message::Image),
         };
 
@@ -3336,7 +3355,7 @@ impl App {
             .into()
     }
 
-    fn view_converter(&self, p: theme::Palette) -> Element<'_, Message> {
+    fn view_converter(&self, p: theme::Palette, content_w: f32) -> Element<'_, Message> {
         let mut drop_col = column![
             icons::upload(20.0, if self.drag_hover { p.text } else { p.muted }),
             text(if self.drag_hover {
@@ -3483,7 +3502,6 @@ impl App {
             for j in &self.jobs {
                 *name_counts.entry(j.name.as_str()).or_insert(0) += 1;
             }
-            let content_w = self.viewport_width - 232.0 - 1.0 - 52.0;
             let narrow = content_w < 680.0;
             let mut list = Column::new().spacing(8).width(Length::Fill);
             for job in &self.jobs {
