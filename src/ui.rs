@@ -72,10 +72,9 @@ impl Route {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsTab {
-    General,
-    Transfers,
-    Accounts,
-    Tools,
+    System,
+    Preferences,
+    Updates,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -608,7 +607,7 @@ impl App {
             conv_preset: cfg.conv_preset,
             conv_max_concurrent: cfg.conv_max_concurrent,
             conv_hw_accel: cfg.conv_hw_accel,
-            settings_tab: SettingsTab::General,
+            settings_tab: SettingsTab::System,
             settings_sizes: Vec::new(),
             temp_size_bytes: None,
             temp_clearing: false,
@@ -1672,17 +1671,14 @@ impl App {
                 self.settings_tab = tab;
                 self.reset_confirm_active = false;
                 match tab {
-                    SettingsTab::Accounts => self.load_signed_in_sites_task(),
-                    SettingsTab::Tools => Task::batch([
-                        self.load_settings_sizes_task(),
-                        self.load_temp_size_task(),
-                    ]),
-                    _ => Task::none(),
+                    SettingsTab::Preferences => self.load_signed_in_sites_task(),
+                    SettingsTab::System => self.load_temp_size_task(),
+                    SettingsTab::Updates => self.load_settings_sizes_task(),
                 }
             }
             Message::ThemeModeChanged(label) => {
                 let mode = match label.as_str() {
-                    "System" | "Theo máy" => "system",
+                    "System" | "Theo hệ thống" | "Theo máy" => "system",
                     "Light" | "Sáng" => "light",
                     _ => "dark",
                 };
@@ -1848,8 +1844,8 @@ impl App {
             }
             Message::ConvPresetChanged(preset) => {
                 let norm = match preset.as_str() {
-                    "Balanced" | "balanced" => "balanced",
-                    "Small" | "small" => "small",
+                    "Balanced" | "Cân bằng" | "balanced" => "balanced",
+                    "Small" | "Nhỏ gọn" | "small" => "small",
                     _ => "lossless",
                 };
                 self.conv_preset = norm.to_string();
@@ -3102,13 +3098,15 @@ impl App {
                     }
                 }
                 if manual {
+                    let up_to_date = self.lang.pick("Up to date", "Đang dùng bản mới nhất");
                     let tip = match res {
                         Ok(yr) if yr.updated_tag.is_some() => format!(
-                            "Up to date · v{} (yt-dlp {})",
+                            "{} · v{} (yt-dlp {})",
+                            up_to_date,
                             updater::CURRENT_VERSION,
                             yr.updated_tag.unwrap_or_default()
                         ),
-                        _ => format!("Up to date · v{}", updater::CURRENT_VERSION),
+                        _ => format!("{} · v{}", up_to_date, updater::CURRENT_VERSION),
                     };
                     self.update_flash_seq = self.update_flash_seq.wrapping_add(1);
                     let seq = self.update_flash_seq;
@@ -3275,33 +3273,26 @@ impl App {
         .align_y(Alignment::Center);
 
         let tabs = row![
-            button(text(lang.pick("General", "Chung")).size(12.0))
-                .on_press(Message::SelectSettingsTab(SettingsTab::General))
-                .padding(Padding::from([6, 13]))
+            button(text(lang.pick("System", "Hệ thống")).size(12.0))
+                .on_press(Message::SelectSettingsTab(SettingsTab::System))
+                .padding(Padding::from([6, 14]))
                 .style(theme::filter_btn_style(
                     p,
-                    self.settings_tab == SettingsTab::General,
+                    self.settings_tab == SettingsTab::System,
                 )),
-            button(text(lang.pick("Downloads & Convert", "Tải & Chuyển đổi")).size(12.0))
-                .on_press(Message::SelectSettingsTab(SettingsTab::Transfers))
-                .padding(Padding::from([6, 13]))
+            button(text(lang.pick("Preferences", "Thiết lập")).size(12.0))
+                .on_press(Message::SelectSettingsTab(SettingsTab::Preferences))
+                .padding(Padding::from([6, 14]))
                 .style(theme::filter_btn_style(
                     p,
-                    self.settings_tab == SettingsTab::Transfers,
+                    self.settings_tab == SettingsTab::Preferences,
                 )),
-            button(text(lang.pick("Accounts", "Tài khoản")).size(12.0))
-                .on_press(Message::SelectSettingsTab(SettingsTab::Accounts))
-                .padding(Padding::from([6, 13]))
+            button(text(lang.pick("Updates", "Cập nhật")).size(12.0))
+                .on_press(Message::SelectSettingsTab(SettingsTab::Updates))
+                .padding(Padding::from([6, 14]))
                 .style(theme::filter_btn_style(
                     p,
-                    self.settings_tab == SettingsTab::Accounts,
-                )),
-            button(text(lang.pick("Tools & Updates", "Công cụ & Cập nhật")).size(12.0))
-                .on_press(Message::SelectSettingsTab(SettingsTab::Tools))
-                .padding(Padding::from([6, 13]))
-                .style(theme::filter_btn_style(
-                    p,
-                    self.settings_tab == SettingsTab::Tools,
+                    self.settings_tab == SettingsTab::Updates,
                 )),
         ]
         .spacing(6)
@@ -3310,14 +3301,14 @@ impl App {
         let mut panel = Column::new().spacing(14).width(Length::Fill);
 
         match self.settings_tab {
-            SettingsTab::General => {
+            SettingsTab::System => {
                 let theme_opts = vec![
-                    lang.pick("System", "Theo máy").to_string(),
+                    lang.pick("System", "Theo hệ thống").to_string(),
                     lang.pick("Dark", "Tối").to_string(),
                     lang.pick("Light", "Sáng").to_string(),
                 ];
                 let cur_theme = match self.theme_mode.as_str() {
-                    "system" => lang.pick("System", "Theo máy"),
+                    "system" => lang.pick("System", "Theo hệ thống"),
                     "light" => lang.pick("Light", "Sáng"),
                     _ => lang.pick("Dark", "Tối"),
                 }
@@ -3332,14 +3323,14 @@ impl App {
                             .size(13.0)
                             .color(p.text),
                         row![
-                            text(lang.pick("Theme", "Chế độ sáng / tối"))
+                            text(lang.pick("Theme", "Giao diện"))
                                 .size(12.5)
                                 .color(p.muted)
                                 .width(Length::Fill),
                             pick_list(theme_opts, Some(cur_theme), Message::ThemeModeChanged)
                                 .text_size(12.0)
                                 .padding(Padding::from([5, 10]))
-                                .width(150)
+                                .width(160)
                                 .style(theme::pick_style(p))
                                 .menu_style(theme::menu_style(p)),
                         ]
@@ -3352,7 +3343,7 @@ impl App {
                             pick_list(lang_opts, Some(cur_lang), Message::LanguageChanged)
                                 .text_size(12.0)
                                 .padding(Padding::from([5, 10]))
-                                .width(150)
+                                .width(160)
                                 .style(theme::pick_style(p))
                                 .menu_style(theme::menu_style(p)),
                         ]
@@ -3367,7 +3358,7 @@ impl App {
 
                 let folder_card = container(
                     column![
-                        text(lang.pick("Output Folder", "Thư mục lưu"))
+                        text(lang.pick("Output Folder", "Thư mục lưu mặc định"))
                             .size(13.0)
                             .color(p.text),
                         row![
@@ -3392,7 +3383,7 @@ impl App {
                         checkbox(self.save_next_to_source)
                             .label(lang.pick(
                                 "Save converted & edited files next to source",
-                                "Lưu tệp chuyển đổi / chỉnh sửa cạnh tệp gốc",
+                                "Lưu tệp đầu ra cùng thư mục với tệp gốc",
                             ))
                             .on_toggle(Message::ToggleSaveNextToSource)
                             .style(theme::checkbox_style(p))
@@ -3413,7 +3404,7 @@ impl App {
                         checkbox(self.start_with_windows)
                             .label(lang.pick(
                                 "Start with Windows (minimized to tray)",
-                                "Khởi động cùng Windows (ẩn ở khay hệ thống)",
+                                "Khởi động cùng Windows (chạy ẩn dưới khay hệ thống)",
                             ))
                             .on_toggle(Message::ToggleStartWithWindows)
                             .style(theme::checkbox_style(p))
@@ -3421,7 +3412,7 @@ impl App {
                         checkbox(self.close_to_tray)
                             .label(lang.pick(
                                 "Close button hides to system tray",
-                                "Nút đóng thu gọn vào khay hệ thống",
+                                "Đóng cửa sổ sẽ ẩn xuống khay hệ thống",
                             ))
                             .on_toggle(Message::ToggleCloseToTray)
                             .style(theme::checkbox_style(p))
@@ -3434,40 +3425,142 @@ impl App {
                 .width(Length::Fill)
                 .style(theme::card_style(p));
 
-                panel = panel.push(appear_card).push(folder_card).push(sys_card);
+                let temp_label = match (&self.temp_cleared_note, self.temp_size_bytes) {
+                    (Some(note), Some(b)) => format!("{} ({})", format_bytes(b), note),
+                    (Some(note), None) => note.clone(),
+                    (None, Some(b)) => format_bytes(b),
+                    (None, None) => lang.pick("Measuring…", "Đang đo…").into(),
+                };
+                let reset_controls: Element<'_, Message> = if self.reset_confirm_active {
+                    row![
+                        button(
+                            text(lang.pick("Confirm reset", "Xác nhận"))
+                                .size(11.5)
+                                .color(p.error_fg),
+                        )
+                        .on_press(Message::ConfirmResetSettings)
+                        .padding(Padding::from([5, 11]))
+                        .style(theme::secondary_btn_style(p)),
+                        button(text(lang.pick("Cancel", "Hủy")).size(11.5))
+                            .on_press(Message::CancelResetSettings)
+                            .padding(Padding::from([5, 10]))
+                            .style(theme::ghost_btn_style(p)),
+                    ]
+                    .spacing(6)
+                    .into()
+                } else {
+                    button(
+                        text(lang.pick("Reset to defaults", "Khôi phục mặc định"))
+                            .size(11.5)
+                            .color(p.error_fg),
+                    )
+                    .on_press(Message::RequestResetSettings)
+                    .padding(Padding::from([6, 12]))
+                    .style(theme::secondary_btn_style(p))
+                    .into()
+                };
+                let maint_card = container(
+                    column![
+                        text(lang.pick("Maintenance", "Bảo trì"))
+                            .size(13.0)
+                            .color(p.text),
+                        row![
+                            column![
+                                text(lang.pick("Temporary files", "Tệp tạm"))
+                                    .size(12.5)
+                                    .color(p.text),
+                                text(temp_label).size(11.5).color(p.muted),
+                            ]
+                            .spacing(2)
+                            .width(Length::Fill),
+                            button(
+                                text(if self.temp_clearing {
+                                    lang.pick("Clearing…", "Đang dọn…")
+                                } else {
+                                    lang.pick("Clear", "Dọn dẹp")
+                                })
+                                .size(11.5),
+                            )
+                            .on_press_maybe(
+                                (!self.temp_clearing).then_some(Message::ClearTempFiles),
+                            )
+                            .padding(Padding::from([6, 12]))
+                            .style(theme::secondary_btn_style(p)),
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center),
+                        container(space::horizontal())
+                            .height(1)
+                            .width(Length::Fill)
+                            .style(theme::divider_style(p)),
+                        row![
+                            column![
+                                text(lang.pick("Reset settings", "Khôi phục cài đặt"))
+                                    .size(12.5)
+                                    .color(p.text),
+                                text(lang.pick(
+                                    "Restore default theme, language, and limits.",
+                                    "Đưa giao diện, ngôn ngữ và các tùy chọn về mặc định.",
+                                ))
+                                .size(11.5)
+                                .color(p.muted),
+                            ]
+                            .spacing(2)
+                            .width(Length::Fill),
+                            reset_controls,
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center),
+                    ]
+                    .spacing(12)
+                    .width(Length::Fill),
+                )
+                .padding(16)
+                .width(Length::Fill)
+                .style(theme::card_style(p));
+
+                panel = panel
+                    .push(appear_card)
+                    .push(folder_card)
+                    .push(sys_card)
+                    .push(maint_card);
             }
-            SettingsTab::Transfers => {
+            SettingsTab::Preferences => {
+                let unlimited_lbl = lang.pick("Unlimited", "Không giới hạn");
                 let speed_label = match self.dl_speed_limit_kbs {
                     1024 => "1 MB/s",
                     5120 => "5 MB/s",
                     10240 => "10 MB/s",
                     25600 => "25 MB/s",
-                    _ => "Unlimited",
+                    _ => unlimited_lbl,
                 };
-                let speed_opts: Vec<String> =
-                    ["Unlimited", "1 MB/s", "5 MB/s", "10 MB/s", "25 MB/s"]
-                        .iter()
-                        .map(|s| s.to_string())
-                        .collect();
+                let speed_opts: Vec<String> = vec![
+                    unlimited_lbl.to_string(),
+                    "1 MB/s".into(),
+                    "5 MB/s".into(),
+                    "10 MB/s".into(),
+                    "25 MB/s".into(),
+                ];
                 let dl_conc_opts: Vec<u8> = (1..=6).collect();
                 let conv_conc_opts: Vec<u8> = (1..=4).collect();
-                let preset_opts: Vec<String> = ["Lossless", "Balanced", "Small"]
-                    .iter()
-                    .map(|s| s.to_string())
-                    .collect();
+                let preset_opts: Vec<String> = vec![
+                    lang.pick("Lossless", "Nguyên bản").to_string(),
+                    lang.pick("Balanced", "Cân bằng").to_string(),
+                    lang.pick("Small", "Nhỏ gọn").to_string(),
+                ];
                 let cur_preset = match self.conv_preset.as_str() {
-                    "balanced" => "Balanced",
-                    "small" => "Small",
-                    _ => "Lossless",
+                    "balanced" => lang.pick("Balanced", "Cân bằng"),
+                    "small" => lang.pick("Small", "Nhỏ gọn"),
+                    _ => lang.pick("Lossless", "Nguyên bản"),
                 };
 
                 let dl_card = container(
                     column![
-                        text(lang.pick("Download Manager", "Download Manager"))
+                        text(lang.pick("Downloads", "Tải xuống"))
                             .size(13.0)
                             .color(p.text),
                         row![
-                            text(lang.pick("Max concurrent downloads", "Số lượt tải đồng thời"))
+                            text(lang.pick("Max concurrent downloads", "Số lượt tải song song"))
                                 .size(12.5)
                                 .color(p.muted)
                                 .width(Length::Fill),
@@ -3495,7 +3588,7 @@ impl App {
                             )
                             .text_size(12.0)
                             .padding(Padding::from([5, 10]))
-                            .width(130)
+                            .width(150)
                             .style(theme::pick_style(p))
                             .menu_style(theme::menu_style(p)),
                         ]
@@ -3503,7 +3596,7 @@ impl App {
                         checkbox(self.dl_embed_metadata)
                             .label(lang.pick(
                                 "Embed metadata & thumbnail (yt-dlp + FFmpeg)",
-                                "Nhúng metadata & ảnh bìa (yt-dlp + FFmpeg)",
+                                "Tự nhúng ảnh bìa & thông tin tệp",
                             ))
                             .on_toggle(Message::ToggleDlEmbedMetadata)
                             .style(theme::checkbox_style(p))
@@ -3511,7 +3604,7 @@ impl App {
                         checkbox(self.dl_embed_subs)
                             .label(lang.pick(
                                 "Embed EN/VI subtitles when available",
-                                "Nhúng phụ đề EN/VI nếu có",
+                                "Tự nhúng phụ đề EN/VI nếu có",
                             ))
                             .on_toggle(Message::ToggleDlEmbedSubs)
                             .style(theme::checkbox_style(p))
@@ -3541,13 +3634,13 @@ impl App {
                             )
                             .text_size(12.0)
                             .padding(Padding::from([5, 10]))
-                            .width(130)
+                            .width(150)
                             .style(theme::pick_style(p))
                             .menu_style(theme::menu_style(p)),
                         ]
                         .align_y(Alignment::Center),
                         row![
-                            text(lang.pick("Max concurrent jobs", "Số tệp xử lý đồng thời"))
+                            text(lang.pick("Max concurrent jobs", "Số tệp xử lý song song"))
                                 .size(12.5)
                                 .color(p.muted)
                                 .width(Length::Fill),
@@ -3566,7 +3659,7 @@ impl App {
                         checkbox(self.conv_hw_accel)
                             .label(lang.pick(
                                 "Use GPU H.264 acceleration (auto CPU fallback)",
-                                "Tăng tốc GPU H.264 (tự chuyển CPU nếu cần)",
+                                "Tăng tốc GPU H.264 (tự chuyển CPU khi cần)",
                             ))
                             .on_toggle(Message::ToggleConvHwAccel)
                             .style(theme::checkbox_style(p))
@@ -3579,13 +3672,10 @@ impl App {
                 .width(Length::Fill)
                 .style(theme::card_style(p));
 
-                panel = panel.push(dl_card).push(conv_card);
-            }
-            SettingsTab::Accounts => {
                 let mut list_col = Column::new().spacing(8).width(Length::Fill);
                 if self.signed_in_sites.is_empty() {
                     list_col = list_col.push(
-                        text(lang.pick("No active sign-ins.", "Chưa đăng nhập trang nào."))
+                        text(lang.pick("No active sign-ins.", "Chưa đăng nhập tài khoản nào."))
                             .size(12.0)
                             .color(p.muted),
                     );
@@ -3631,7 +3721,6 @@ impl App {
                         .width(Length::Fill),
                     );
                 }
-
                 let quick_sites = [
                     ("Pixiv", "https://www.pixiv.net/"),
                     ("X / Twitter", "https://x.com/"),
@@ -3654,29 +3743,19 @@ impl App {
                             .style(theme::secondary_btn_style(p)),
                     );
                 }
-
                 let accounts_card = container(
                     column![
                         text(lang.pick("Signed-in Accounts", "Tài khoản đã đăng nhập"))
                             .size(13.0)
                             .color(p.text),
                         list_col,
-                    ]
-                    .spacing(12)
-                    .width(Length::Fill),
-                )
-                .padding(16)
-                .width(Length::Fill)
-                .style(theme::card_style(p));
-
-                let sign_card = container(
-                    column![
-                        text(lang.pick("Sign in to…", "Đăng nhập trang…"))
-                            .size(13.0)
-                            .color(p.text),
+                        container(space::horizontal())
+                            .height(1)
+                            .width(Length::Fill)
+                            .style(theme::divider_style(p)),
                         text(lang.pick(
-                            "Sessions are stored locally for login-required links.",
-                            "Phiên đăng nhập lưu cục bộ để tải link yêu cầu tài khoản.",
+                            "Sign in to download login-required links (saved locally):",
+                            "Đăng nhập nhanh để tải link cần tài khoản (lưu trên máy):",
                         ))
                         .size(11.5)
                         .color(p.muted),
@@ -3689,13 +3768,13 @@ impl App {
                 .width(Length::Fill)
                 .style(theme::card_style(p));
 
-                panel = panel.push(accounts_card).push(sign_card);
+                panel = panel.push(dl_card).push(conv_card).push(accounts_card);
             }
-            SettingsTab::Tools => {
+            SettingsTab::Updates => {
                 let upd_status = if let Some(info) = &self.update_available {
                     format!(
                         "{}: {}",
-                        lang.pick("New version available", "Có bản mới"),
+                        lang.pick("New version available", "Có phiên bản mới"),
                         info.tag_name
                     )
                 } else if let Some((tip, _)) = &self.update_flash {
@@ -3703,7 +3782,7 @@ impl App {
                 } else if self.update_checking {
                     lang.pick("Checking for updates…", "Đang kiểm tra cập nhật…").into()
                 } else {
-                    lang.pick("Up to date", "Đã là bản mới nhất").into()
+                    lang.pick("Up to date", "Đang dùng bản mới nhất").into()
                 };
                 let mut upd_row = row![
                     column![
@@ -3730,22 +3809,13 @@ impl App {
                 ]
                 .spacing(8)
                 .align_y(Alignment::Center);
-                if let Some(info) = &self.update_available {
-                    if self.update_installing.is_none() {
-                        upd_row = upd_row.push(
-                            button(
-                                text(format!(
-                                    "{} {}",
-                                    lang.pick("Update to", "Cập nhật"),
-                                    info.tag_name
-                                ))
-                                .size(11.5),
-                            )
+                if self.update_available.is_some() && self.update_installing.is_none() {
+                    upd_row = upd_row.push(
+                        button(text(lang.pick("Update now", "Cập nhật ngay")).size(11.5))
                             .on_press(Message::InstallUpdate)
                             .padding(Padding::from([6, 12]))
                             .style(theme::primary_btn_style(p)),
-                        );
-                    }
+                    );
                 }
                 let version_card = container(upd_row)
                     .padding(16)
@@ -3754,7 +3824,7 @@ impl App {
 
                 let mut eng_col = Column::new().spacing(10).width(Length::Fill);
                 eng_col = eng_col.push(
-                    text(lang.pick("Engines & Storage", "Công cụ & Dung lượng"))
+                    text(lang.pick("Companion Tools & Storage", "Công cụ bổ trợ & Dung lượng"))
                         .size(13.0)
                         .color(p.text),
                 );
@@ -3790,7 +3860,7 @@ impl App {
                         .spacing(8)
                         .align_y(Alignment::Center);
                         let btn_lbl = if installed {
-                            lang.pick("Repair", "Sửa")
+                            lang.pick("Reinstall", "Cài lại")
                         } else {
                             lang.pick("Install", "Cài đặt")
                         };
@@ -3856,7 +3926,7 @@ impl App {
                             row![
                                 space::horizontal(),
                                 button(
-                                    text(lang.pick("Uninstall AI Models", "Gỡ mô hình AI"))
+                                    text(lang.pick("Uninstall AI Models", "Gỡ các gói AI"))
                                         .size(11.0)
                                         .color(p.error_fg),
                                 )
@@ -3875,104 +3945,7 @@ impl App {
                     .width(Length::Fill)
                     .style(theme::card_style(p));
 
-                let temp_label = match (&self.temp_cleared_note, self.temp_size_bytes) {
-                    (Some(note), Some(b)) => format!("{} ({})", format_bytes(b), note),
-                    (Some(note), None) => note.clone(),
-                    (None, Some(b)) => format_bytes(b),
-                    (None, None) => lang.pick("Measuring…", "Đang đo…").into(),
-                };
-                let reset_controls: Element<'_, Message> = if self.reset_confirm_active {
-                    row![
-                        button(
-                            text(lang.pick("Confirm reset", "Xác nhận"))
-                                .size(11.5)
-                                .color(p.error_fg),
-                        )
-                        .on_press(Message::ConfirmResetSettings)
-                        .padding(Padding::from([5, 11]))
-                        .style(theme::secondary_btn_style(p)),
-                        button(text(lang.pick("Cancel", "Hủy")).size(11.5))
-                            .on_press(Message::CancelResetSettings)
-                            .padding(Padding::from([5, 10]))
-                            .style(theme::ghost_btn_style(p)),
-                    ]
-                    .spacing(6)
-                    .into()
-                } else {
-                    button(
-                        text(lang.pick("Reset to defaults", "Đặt lại mặc định"))
-                            .size(11.5)
-                            .color(p.error_fg),
-                    )
-                    .on_press(Message::RequestResetSettings)
-                    .padding(Padding::from([6, 12]))
-                    .style(theme::secondary_btn_style(p))
-                    .into()
-                };
-                let maint_card = container(
-                    column![
-                        text(lang.pick("Maintenance", "Bảo trì"))
-                            .size(13.0)
-                            .color(p.text),
-                        row![
-                            column![
-                                text(lang.pick("Temporary files", "Bộ nhớ tạm"))
-                                    .size(12.5)
-                                    .color(p.text),
-                                text(temp_label).size(11.5).color(p.muted),
-                            ]
-                            .spacing(2)
-                            .width(Length::Fill),
-                            button(
-                                text(if self.temp_clearing {
-                                    lang.pick("Clearing…", "Đang dọn…")
-                                } else {
-                                    lang.pick("Clear temp", "Dọn tạm")
-                                })
-                                .size(11.5),
-                            )
-                            .on_press_maybe(
-                                (!self.temp_clearing).then_some(Message::ClearTempFiles),
-                            )
-                            .padding(Padding::from([6, 12]))
-                            .style(theme::secondary_btn_style(p)),
-                        ]
-                        .spacing(8)
-                        .align_y(Alignment::Center),
-                        container(space::horizontal())
-                            .height(1)
-                            .width(Length::Fill)
-                            .style(theme::divider_style(p)),
-                        row![
-                            column![
-                                text(lang.pick("Reset settings", "Đặt lại cài đặt"))
-                                    .size(12.5)
-                                    .color(p.text),
-                                text(lang.pick(
-                                    "Restore default theme, language, and limits.",
-                                    "Đưa giao diện, ngôn ngữ và giới hạn về mặc định.",
-                                ))
-                                .size(11.5)
-                                .color(p.muted),
-                            ]
-                            .spacing(2)
-                            .width(Length::Fill),
-                            reset_controls,
-                        ]
-                        .spacing(8)
-                        .align_y(Alignment::Center),
-                    ]
-                    .spacing(12)
-                    .width(Length::Fill),
-                )
-                .padding(16)
-                .width(Length::Fill)
-                .style(theme::card_style(p));
-
-                panel = panel
-                    .push(version_card)
-                    .push(engines_card)
-                    .push(maint_card);
+                panel = panel.push(version_card).push(engines_card);
             }
         }
 
@@ -4081,7 +4054,7 @@ impl App {
             nav_item(
                 self.route,
                 p,
-                "Download Manager",
+                lang.pick("Download Manager", "Tải xuống"),
                 Route::Downloads,
                 dl_icon,
                 Some(active_dl),
@@ -4116,14 +4089,18 @@ impl App {
                 column![
                     row![
                         text(if self.update_cancelling {
-                            "Cancelling...".into()
+                            lang.pick("Cancelling...", "Đang hủy...").into()
                         } else {
-                            format!("Updating... {:.0}%", pct.clamp(0.0, 100.0))
+                            format!(
+                                "{} {:.0}%",
+                                lang.pick("Updating...", "Đang cập nhật..."),
+                                pct.clamp(0.0, 100.0)
+                            )
                         })
                         .size(11.0)
                         .color(p.muted)
                         .width(Length::Fill),
-                        button(text("Cancel").size(10.5))
+                        button(text(lang.pick("Cancel", "Hủy")).size(10.5))
                             .on_press_maybe((!self.update_cancelling).then_some(Message::CancelUpdateDownload))
                             .padding(Padding::from([2, 6]))
                             .style(theme::ghost_btn_style(p)),
@@ -4141,7 +4118,7 @@ impl App {
             let mut upd_card = Column::new().spacing(6).width(Length::Fill);
             upd_card = upd_card.push(
                 row![
-                    text(format!("New: {}", info.tag_name))
+                    text(format!("{} {}", lang.pick("New:", "Bản mới:"), info.tag_name))
                         .size(12.0)
                         .color(p.text)
                         .width(Length::Fill),
@@ -4164,15 +4141,22 @@ impl App {
             }
             if self.update_confirm_active {
                 upd_card = upd_card
-                    .push(text("Active tasks will be stopped.").size(10.5).color(p.error_fg))
+                    .push(
+                        text(lang.pick(
+                            "Active tasks will be stopped.",
+                            "Các tác vụ đang chạy sẽ tạm dừng.",
+                        ))
+                        .size(10.5)
+                        .color(p.error_fg),
+                    )
                     .push(
                         row![
-                            button(text("Confirm").size(11.5))
+                            button(text(lang.pick("Confirm", "Xác nhận")).size(11.5))
                                 .on_press(Message::ConfirmInstallUpdate)
                                 .padding(Padding::from([6, 10]))
                                 .width(Length::Fill)
                                 .style(theme::primary_btn_style(p)),
-                            button(text("Cancel").size(11.5))
+                            button(text(lang.pick("Cancel", "Hủy")).size(11.5))
                                 .on_press(Message::CancelInstallUpdate)
                                 .padding(Padding::from([6, 10]))
                                 .style(theme::secondary_btn_style(p)),
@@ -4181,11 +4165,18 @@ impl App {
                     );
             } else {
                 upd_card = upd_card.push(
-                    button(text(format!("Update to {}", info.tag_name)).size(12.0))
-                        .on_press(Message::InstallUpdate)
-                        .padding(Padding::from([7, 12]))
-                        .width(Length::Fill)
-                        .style(theme::primary_btn_style(p)),
+                    button(
+                        text(format!(
+                            "{} {}",
+                            lang.pick("Update to", "Cập nhật"),
+                            info.tag_name
+                        ))
+                        .size(12.0),
+                    )
+                    .on_press(Message::InstallUpdate)
+                    .padding(Padding::from([7, 12]))
+                    .width(Length::Fill)
+                    .style(theme::primary_btn_style(p)),
                 );
             }
             col = col.push(
@@ -4299,15 +4290,19 @@ impl App {
             content = content.push(
                 container(
                     row![
-                        text(format!("{} links detected", multi_count))
-                            .size(12.0)
-                            .color(p.text)
-                            .width(Length::Fill),
+                        text(format!(
+                            "{} {}",
+                            multi_count,
+                            lang.pick("links detected", "liên kết được phát hiện")
+                        ))
+                        .size(12.0)
+                        .color(p.text)
+                        .width(Length::Fill),
                         button(
                             text(if self.dl_multi_queueing {
-                                "Queueing..."
+                                lang.pick("Queueing...", "Đang thêm...")
                             } else {
-                                "Queue all"
+                                lang.pick("Queue all", "Tải tất cả")
                             })
                             .size(12.0),
                         )
@@ -4353,7 +4348,7 @@ impl App {
                         )
                         .padding(Padding::from([5, 8]))
                         .style(theme::secondary_btn_style(p)),
-                    "Sign in",
+                    lang.pick("Sign in", "Đăng nhập"),
                     p,
                     tooltip::Position::Top,
                 ));
@@ -4546,7 +4541,11 @@ impl App {
                 accept_ranges,
                 is_image,
             } => {
-                let kind_label = if *is_image { "Image" } else { "Direct file" };
+                let kind_label = if *is_image {
+                    self.lang.pick("Image", "Ảnh")
+                } else {
+                    self.lang.pick("Direct file", "Tệp trực tiếp")
+                };
                 let meta = if *total_bytes > 0 {
                     format!("{} · {}", format_bytes(*total_bytes), kind_label)
                 } else {
@@ -4575,12 +4574,12 @@ impl App {
                 images,
             } => {
                 let n = images.len();
-                let meta = format!(
-                    "{} · {} image{}",
-                    site,
-                    n,
-                    if n == 1 { "" } else { "s" }
-                );
+                let meta = match self.lang {
+                    hustfy_lib::i18n::Lang::Vi => format!("{} · {} ảnh", site, n),
+                    hustfy_lib::i18n::Lang::En => {
+                        format!("{} · {} image{}", site, n, if n == 1 { "" } else { "s" })
+                    }
+                };
                 (title.as_str(), meta, false, false)
             }
             LinkKind::Ugoira {
@@ -4589,7 +4588,14 @@ impl App {
                 frames,
                 ..
             } => {
-                let meta = format!("{} · Animation ({} frames)", site, frames.len());
+                let meta = match self.lang {
+                    hustfy_lib::i18n::Lang::Vi => {
+                        format!("{} · Ảnh động ({} khung)", site, frames.len())
+                    }
+                    hustfy_lib::i18n::Lang::En => {
+                        format!("{} · Animation ({} frames)", site, frames.len())
+                    }
+                };
                 (title.as_str(), meta, false, false)
             }
         };
@@ -4644,19 +4650,33 @@ impl App {
                     .count();
                 let rem = images.len().saturating_sub(skip_cnt);
                 if rem == 0 {
-                    ("All handled".into(), false)
+                    (self.lang.pick("All handled", "Đã xử lý hết").into(), false)
                 } else if skip_cnt > 0 {
-                    (format!("Download remaining ({})", rem), true)
+                    (
+                        format!(
+                            "{} ({})",
+                            self.lang.pick("Download remaining", "Tải phần còn lại"),
+                            rem
+                        ),
+                        true,
+                    )
                 } else {
-                    (format!("Download all ({})", images.len()), true)
+                    (
+                        format!(
+                            "{} ({})",
+                            self.lang.pick("Download all", "Tải tất cả"),
+                            images.len()
+                        ),
+                        true,
+                    )
                 }
             }
-            _ => ("Download".into(), true),
+            _ => (self.lang.pick("Download", "Tải xuống").into(), true),
         };
         let mut btn_row = row![].spacing(8).align_y(Alignment::Center);
         if show_playlist {
             btn_row = btn_row.push(
-                button(text("Playlist").size(12.0))
+                button(text(self.lang.pick("Playlist", "Danh sách phát")).size(12.0))
                     .on_press(Message::TogglePlaylist)
                     .padding(Padding::from([7, 11]))
                     .style(theme::filter_btn_style(p, self.dl_playlist)),
@@ -4769,7 +4789,7 @@ impl App {
                             .and_then(|id| self.downloads.iter().find(|d| &d.id == id));
                         let btn_el: Element<'a, Message> = if self.dl_gallery_starting.contains(&idx) {
                             button(
-                                text("Downloading...")
+                                text(self.lang.pick("Downloading...", "Đang tải..."))
                                     .size(11.5)
                                     .color(p.muted)
                                     .align_x(Alignment::Center)
@@ -4782,7 +4802,7 @@ impl App {
                         } else {
                             match dl_item {
                             Some(d) if matches!(d.status.as_str(), "active" | "queued") => button(
-                                text("Downloading...")
+                                text(self.lang.pick("Downloading...", "Đang tải..."))
                                     .size(11.5)
                                     .color(p.muted)
                                     .align_x(Alignment::Center)
@@ -4798,7 +4818,7 @@ impl App {
                                     && self.missing_paths.contains(&d.file_path) =>
                             {
                                 button(
-                                    text("Deleted · Retry")
+                                    text(self.lang.pick("Deleted · Retry", "Đã xóa · Tải lại"))
                                         .size(11.5)
                                         .color(p.error_fg)
                                         .align_x(Alignment::Center)
@@ -4811,7 +4831,7 @@ impl App {
                                 .into()
                             }
                             Some(d) if d.status == "done" && !d.file_path.is_empty() => button(
-                                text("Saved")
+                                text(self.lang.pick("Saved", "Đã lưu"))
                                     .size(11.5)
                                     .color(p.success)
                                     .align_x(Alignment::Center)
@@ -4823,7 +4843,7 @@ impl App {
                             .style(theme::secondary_btn_style(p))
                             .into(),
                             Some(d) if d.status == "paused" => button(
-                                text("Paused · Resume")
+                                text(self.lang.pick("Paused · Resume", "Tạm dừng · Tiếp tục"))
                                     .size(11.5)
                                     .color(p.text)
                                     .align_x(Alignment::Center)
@@ -4835,7 +4855,7 @@ impl App {
                             .style(theme::secondary_btn_style(p))
                             .into(),
                             Some(d) if d.status == "error" => button(
-                                text("Retry")
+                                text(self.lang.pick("Retry", "Thử lại"))
                                     .size(11.5)
                                     .color(p.error_fg)
                                     .align_x(Alignment::Center)
@@ -4847,7 +4867,7 @@ impl App {
                             .style(theme::secondary_btn_style(p))
                             .into(),
                             _ => button(
-                                text("Download")
+                                text(self.lang.pick("Download", "Tải xuống"))
                                     .size(11.5)
                                     .align_x(Alignment::Center)
                                     .width(Length::Fill),
@@ -4924,7 +4944,11 @@ impl App {
             })
             .padding(Padding::from([6, 8]))
             .style(theme::ghost_btn_style(p)),
-            if is_copied { "Copied!" } else { "Copy URL" },
+            if is_copied {
+                self.lang.pick("Copied!", "Đã chép!")
+            } else {
+                self.lang.pick("Copy URL", "Sao chép liên kết")
+            },
             p,
             tooltip::Position::Top,
         );
@@ -4934,7 +4958,10 @@ impl App {
             "active" | "queued" => {
                 actions = actions.push(
                     button(
-                        row![icons::pause(12.0, p.text), text("Pause").size(12.0)]
+                        row![
+                            icons::pause(12.0, p.text),
+                            text(self.lang.pick("Pause", "Tạm dừng")).size(12.0)
+                        ]
                             .spacing(4)
                             .align_y(Alignment::Center),
                     )
@@ -4946,7 +4973,10 @@ impl App {
             "paused" => {
                 actions = actions.push(
                     button(
-                        row![icons::play(12.0, p.text), text("Resume").size(12.0)]
+                        row![
+                            icons::play(12.0, p.text),
+                            text(self.lang.pick("Resume", "Tiếp tục")).size(12.0)
+                        ]
                             .spacing(4)
                             .align_y(Alignment::Center),
                     )
@@ -4958,7 +4988,10 @@ impl App {
             "error" => {
                 actions = actions.push(
                     button(
-                        row![icons::refresh(12.0, p.text), text("Retry").size(12.0)]
+                        row![
+                            icons::refresh(12.0, p.text),
+                            text(self.lang.pick("Retry", "Thử lại")).size(12.0)
+                        ]
                             .spacing(4)
                             .align_y(Alignment::Center),
                     )
@@ -4973,7 +5006,7 @@ impl App {
                         .on_press(Message::ResumeDownload(item.id.clone()))
                         .padding(Padding::from([6, 9]))
                         .style(theme::secondary_btn_style(p)),
-                    "Redownload file",
+                    self.lang.pick("Redownload file", "Tải lại tệp"),
                     p,
                     tooltip::Position::Top,
                 ));
@@ -4982,11 +5015,11 @@ impl App {
                 let is_file = std::path::Path::new(&item.file_path).is_file();
                 if is_file && Self::is_image_handoff_path(&item.file_path) {
                     actions = actions.push(icon_tooltip(
-                        button(text("Edit").size(11.0))
+                        button(text(self.lang.pick("Edit", "Chỉnh sửa")).size(11.0))
                             .on_press(Message::HandoffToImage(item.file_path.clone()))
                             .padding(Padding::from([5, 8]))
                             .style(theme::secondary_btn_style(p)),
-                        "Open in Image tools",
+                        self.lang.pick("Open in Image tools", "Mở trong mục Ảnh"),
                         p,
                         tooltip::Position::Top,
                     ));
@@ -5024,9 +5057,9 @@ impl App {
             _ => {}
         }
         let remove_tip = if matches!(item.status.as_str(), "active" | "queued" | "paused") {
-            "Cancel & remove"
+            self.lang.pick("Cancel & remove", "Hủy & xóa")
         } else {
-            "Remove"
+            self.lang.pick("Remove", "Xóa")
         };
         actions = actions.push(icon_tooltip(
             button(icons::close(12.0, p.muted))
@@ -5053,9 +5086,9 @@ impl App {
                 );
             }
             summary_row = summary_row.push(if is_deleted {
-                text("Deleted").size(11.5).color(p.error_fg)
+                text(self.lang.pick("Deleted", "Đã xóa")).size(11.5).color(p.error_fg)
             } else {
-                text("Done").size(11.5).color(p.success)
+                text(self.lang.pick("Completed", "Hoàn tất")).size(11.5).color(p.success)
             });
             let done_row = row![
                 column![
@@ -5109,9 +5142,9 @@ impl App {
                     None => speed_eta,
                 }
             }
-            "queued" => "Queued".into(),
-            "paused" => "Paused".into(),
-            "error" => "Failed".into(),
+            "queued" => self.lang.pick("Queued", "Đang chờ").into(),
+            "paused" => self.lang.pick("Paused", "Đã tạm dừng").into(),
+            "error" => self.lang.pick("Failed", "Thất bại").into(),
             other => other.to_string(),
         };
 
@@ -5197,13 +5230,16 @@ impl App {
         .align_x(Alignment::Center);
         if self.jobs.is_empty() && !self.drag_hover {
             drop_col = drop_col.push(
-                text("Images · Video & Audio · PDF & Office · Data · Archives")
+                text(lang.pick(
+                    "Images · Video & Audio · PDF & Office · Data · Archives",
+                    "Ảnh · Video & Âm thanh · PDF & Office · Dữ liệu · Tệp nén",
+                ))
                     .size(11.5)
                     .color(p.muted),
             );
         }
         drop_col = drop_col.push(space::vertical().height(4)).push(
-            button(text("Choose Files").size(12.5))
+            button(text(lang.pick("Choose Files", "Chọn tệp")).size(12.5))
                 .on_press_maybe((!self.conv_picking).then_some(Message::PickConverterFiles))
                 .padding(Padding::from([8, 18]))
                 .style(theme::primary_btn_style(p)),
@@ -5277,10 +5313,10 @@ impl App {
                 pick_list(batch_targets, None::<String>, |upper| {
                     Message::SetAllConverterTargets(upper.to_ascii_lowercase())
                 })
-                .placeholder("All to...")
+                .placeholder(lang.pick("All to...", "Đổi hết sang..."))
                 .text_size(12.0)
                 .padding(Padding::from([5, 10]))
-                .width(106)
+                .width(122)
                 .style(theme::pick_style(p))
                 .menu_style(theme::menu_style(p)),
             );
@@ -5291,14 +5327,15 @@ impl App {
             .filter(|j| matches!(j.status.as_str(), "converting" | "queued"))
             .count();
         let conv_error_count = self.jobs.iter().filter(|j| j.status == "error").count();
-        let preset_opts: Vec<String> = ["Lossless", "Balanced", "Small"]
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
+        let preset_opts: Vec<String> = vec![
+            lang.pick("Lossless", "Nguyên bản").to_string(),
+            lang.pick("Balanced", "Cân bằng").to_string(),
+            lang.pick("Small", "Nhỏ gọn").to_string(),
+        ];
         let cur_preset = match self.conv_preset.as_str() {
-            "balanced" => "Balanced",
-            "small" => "Small",
-            _ => "Lossless",
+            "balanced" => lang.pick("Balanced", "Cân bằng"),
+            "small" => lang.pick("Small", "Nhỏ gọn"),
+            _ => lang.pick("Lossless", "Nguyên bản"),
         };
         summary_bar = summary_bar.push(
             pick_list(
@@ -5308,7 +5345,7 @@ impl App {
             )
             .text_size(11.5)
             .padding(Padding::from([5, 9]))
-            .width(98)
+            .width(114)
             .style(theme::pick_style(p))
             .menu_style(theme::menu_style(p)),
         );
@@ -5436,7 +5473,7 @@ impl App {
             }
             let cancelling = self.tool_install_stage == "Cancelling...";
             bar = bar.push(
-                button(text("Cancel").size(11.0).color(p.muted))
+                button(text(lang.pick("Cancel", "Hủy")).size(11.0).color(p.muted))
                     .on_press_maybe((!cancelling).then_some(Message::CancelToolInstall))
                     .padding(Padding::from([2, 8]))
                     .style(theme::ghost_btn_style(p)),
@@ -5475,12 +5512,16 @@ impl App {
         let action_btn: Element<'_, Message> = match job.status.as_str() {
             "converting" => {
                 let label = match job.progress {
-                    Some(pct) => format!("Converting... {:.0}%", pct.floor().clamp(0.0, 99.0)),
-                    None => "Converting...".into(),
+                    Some(pct) => format!(
+                        "{} {:.0}%",
+                        self.lang.pick("Converting...", "Đang chuyển..."),
+                        pct.floor().clamp(0.0, 99.0)
+                    ),
+                    None => self.lang.pick("Converting...", "Đang chuyển...").into(),
                 };
                 row![
                     text(label).size(12.0).color(p.muted),
-                    button(text("Cancel").size(11.5))
+                    button(text(self.lang.pick("Cancel", "Hủy")).size(11.5))
                         .on_press(Message::CancelConvertJob(job.id.clone()))
                         .padding(Padding::from([5, 10]))
                         .style(theme::secondary_btn_style(p)),
@@ -5490,8 +5531,8 @@ impl App {
                 .into()
             }
             "queued" => row![
-                text("Queued").size(12.0).color(p.muted),
-                button(text("Cancel").size(11.5))
+                text(self.lang.pick("Queued", "Đang chờ")).size(12.0).color(p.muted),
+                button(text(self.lang.pick("Cancel", "Hủy")).size(11.5))
                     .on_press(Message::CancelConvertJob(job.id.clone()))
                     .padding(Padding::from([5, 10]))
                     .style(theme::secondary_btn_style(p)),
@@ -5500,8 +5541,8 @@ impl App {
             .align_y(Alignment::Center)
             .into(),
             "done" if is_deleted => row![
-                text("Deleted").size(12.0).color(p.error_fg),
-                button(text("Retry").size(12.0))
+                text(self.lang.pick("Deleted", "Đã xóa")).size(12.0).color(p.error_fg),
+                button(text(self.lang.pick("Retry", "Thử lại")).size(12.0))
                     .on_press(Message::StartConvertJob(job.id.clone()))
                     .padding(Padding::from([6, 12]))
                     .style(theme::secondary_btn_style(p)),
@@ -5510,12 +5551,12 @@ impl App {
             .align_y(Alignment::Center)
             .into(),
             "done" if !job.output_path.is_empty() => {
-                let mut done_row = row![text(self.lang.pick("Done", "Xong")).size(12.0).color(p.success)]
+                let mut done_row = row![text(self.lang.pick("Done", "Hoàn tất")).size(12.0).color(p.success)]
                     .spacing(6)
                     .align_y(Alignment::Center);
                 if Self::is_image_handoff_path(&job.output_path) {
                     done_row = done_row.push(icon_tooltip(
-                        button(text(self.lang.pick("Edit", "Sửa")).size(11.0))
+                        button(text(self.lang.pick("Edit", "Chỉnh sửa")).size(11.0))
                             .on_press(Message::HandoffToImage(job.output_path.clone()))
                             .padding(Padding::from([5, 8]))
                             .style(theme::secondary_btn_style(p)),
@@ -5547,10 +5588,10 @@ impl App {
                     ))
                     .into()
             }
-            "done" => text("Done").size(12.0).color(p.success).into(),
+            "done" => text(self.lang.pick("Done", "Hoàn tất")).size(12.0).color(p.success).into(),
             "error" => row![
-                text("Failed").size(12.0).color(p.error_fg),
-                button(text("Retry").size(12.0))
+                text(self.lang.pick("Failed", "Thất bại")).size(12.0).color(p.error_fg),
+                button(text(self.lang.pick("Retry", "Thử lại")).size(12.0))
                     .on_press(Message::StartConvertJob(job.id.clone()))
                     .padding(Padding::from([6, 12]))
                     .style(theme::secondary_btn_style(p)),
@@ -5560,12 +5601,12 @@ impl App {
             .into(),
             _ if !job.engine_ready => {
                 let tip = if job.engine == "Office" {
-                    "Download LibreOffice locally"
+                    self.lang.pick("Download LibreOffice locally", "Tải LibreOffice cục bộ")
                 } else {
-                    "Download FFmpeg locally"
+                    self.lang.pick("Download FFmpeg locally", "Tải FFmpeg cục bộ")
                 };
                 icon_tooltip(
-                    button(text("Install").size(12.0))
+                    button(text(self.lang.pick("Install", "Cài đặt")).size(12.0))
                         .on_press_maybe(
                             self.installing_tool
                                 .is_none()
@@ -5578,7 +5619,7 @@ impl App {
                     tooltip::Position::Top,
                 )
             }
-            _ => button(text("Convert").size(12.0))
+            _ => button(text(self.lang.pick("Convert", "Chuyển đổi")).size(12.0))
                 .on_press(Message::StartConvertJob(job.id.clone()))
                 .padding(Padding::from([6, 12]))
                 .style(theme::primary_btn_style(p))
@@ -5635,7 +5676,11 @@ impl App {
                 .on_press(Message::RemoveConverterJob(job.id.clone()))
                 .padding(Padding::from([6, 8]))
                 .style(theme::ghost_btn_style(p)),
-            if is_active { "Cancel & remove" } else { "Remove" },
+            if is_active {
+                self.lang.pick("Cancel & remove", "Hủy & xóa")
+            } else {
+                self.lang.pick("Remove", "Xóa")
+            },
             p,
             tooltip::Position::Top,
         );
@@ -5659,7 +5704,7 @@ impl App {
             );
             card = card.push(
                 row![
-                    text("to").size(12.0).color(p.muted),
+                    text(self.lang.pick("to", "sang")).size(12.0).color(p.muted),
                     target_widget,
                     space::horizontal(),
                     action_btn,
@@ -5671,7 +5716,7 @@ impl App {
             card = card.push(
                 row![
                     info_col,
-                    text("to").size(12.0).color(p.muted),
+                    text(self.lang.pick("to", "sang")).size(12.0).color(p.muted),
                     target_widget,
                     action_btn,
                     remove_btn,
@@ -5696,7 +5741,7 @@ impl App {
                 let id_d = job.id.clone();
                 card = card.push(
                     row![
-                        text("SVG trace").size(11.0).color(p.muted),
+                        text(self.lang.pick("SVG trace", "Tạo SVG")).size(11.0).color(p.muted),
                         pick_list(presets, Some(cur_p), move |preset| {
                             Message::SetConverterJobSvgPreset {
                                 id: id_p.clone(),
@@ -5707,7 +5752,7 @@ impl App {
                         .padding(Padding::from([3, 8]))
                         .style(theme::pick_style(p))
                         .menu_style(theme::menu_style(p)),
-                        text(format!("Detail {}", cur_d)).size(11.0).color(p.muted),
+                        text(format!("{} {}", self.lang.pick("Detail", "Chi tiết"), cur_d)).size(11.0).color(p.muted),
                         container(
                             slider(1..=10, cur_d, move |detail| {
                                 Message::SetConverterJobSvgDetail {
@@ -5726,7 +5771,10 @@ impl App {
                 let id_i = job.id.clone();
                 card = card.push(
                     checkbox(job.ico_web_pack)
-                        .label("Include web icon pack ZIP (Apple/Android/manifest)")
+                        .label(self.lang.pick(
+                            "Include web icon pack ZIP (Apple/Android/manifest)",
+                            "Kèm gói icon web ZIP (Apple/Android/manifest)",
+                        ))
                         .on_toggle(move |pack| Message::ToggleConverterJobIcoPack {
                             id: id_i.clone(),
                             pack,
