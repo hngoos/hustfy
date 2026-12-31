@@ -1546,45 +1546,39 @@ fn emit_job(app: &EventTx, job: &ConverterJob) {
     let _ = app.send(CoreEvent::ConverterUpdated(job.clone()));
 }
 
-fn is_dir_writable_conv(dir: &Path) -> bool {
-    if !dir.is_dir() {
-        return false;
-    }
-    let probe = dir.join(format!(".hustfy-cprobe-{}", Uuid::new_v4()));
-    match std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&probe)
-    {
-        Ok(_) => {
-            let _ = fs::remove_file(&probe);
-            true
-        }
-        Err(_) => false,
-    }
-}
-
-fn is_temp_dir_conv(dir: &Path) -> bool {
-    let norm = |p: &Path| {
-        p.canonicalize()
-            .unwrap_or_else(|_| p.to_path_buf())
-            .to_string_lossy()
-            .to_ascii_lowercase()
+pub fn uninstall_tool_local(app_data_dir: &Path, name: &str) -> Result<String, String> {
+    let sub = match name {
+        "FFmpeg" => "ffmpeg",
+        "LibreOffice" | "Office" => "libreoffice",
+        _ => return Err(format!("Unsupported tool uninstall: {}", name)),
     };
-    let d = norm(dir);
-    let t = norm(&std::env::temp_dir());
-    d == t || d.starts_with(&format!("{}\\", t.trim_end_matches('\\')))
-        || d.starts_with(&format!("{}/", t.trim_end_matches('/')))
+    let roots = crate::state::bundled_tool_search_dirs(Some(app_data_dir));
+    for root in roots {
+        let dir = root.join(sub);
+        if !dir.exists() {
+            continue;
+        }
+        match fs::remove_dir_all(&dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(format!(
+                    "Failed to remove {} ({}). Close any active task using it and retry.",
+                    name, e
+                ));
+            }
+        }
+    }
+    Ok(format!("Uninstalled {}.", name))
 }
 
 pub fn pump_converter_queue(core: &Arc<AppCore>) {
     let mut to_spawn: Vec<(ConverterJob, Arc<AtomicBool>, Option<PathBuf>)> = Vec::new();
-    let (default_out, save_next, max_conc) = {
+    let (default_out, max_conc) = {
         let cfg = crate::state::lock_unpoison(&core.config);
         sync_converter_settings(&cfg.conv_preset, cfg.conv_hw_accel);
         (
             PathBuf::from(cfg.download_dir.clone()),
-            cfg.save_next_to_source,
             (cfg.conv_max_concurrent as usize).clamp(1, 4),
         )
     };
@@ -1615,18 +1609,8 @@ pub fn pump_converter_queue(core: &Arc<AppCore>) {
         }
         picked
     };
-    // Perform filesystem writability probe outside mutex locks.
     for (snapshot, flag) in candidates {
-        let out_dir = if save_next {
-            Path::new(&snapshot.input_path)
-                .parent()
-                .filter(|p| !is_temp_dir_conv(p) && is_dir_writable_conv(p))
-                .map(PathBuf::from)
-                .unwrap_or_else(|| default_out.clone())
-        } else {
-            default_out.clone()
-        };
-        to_spawn.push((snapshot, flag, Some(out_dir)));
+        to_spawn.push((snapshot, flag, Some(default_out.clone())));
     }
     for (snapshot, cancel_flag, out_dir) in to_spawn {
         spawn_job_inner(Arc::clone(core), out_dir, snapshot, cancel_flag);

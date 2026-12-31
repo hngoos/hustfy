@@ -373,7 +373,7 @@ pub enum ImageMessage {
         upscale: bool,
     },
     InstallAiModel(String),
-    UninstallAiModels,
+    UninstallAiModel(String),
     AiModelsUninstalled(Result<String, String>),
     AiModelInstalled(Result<String, String>),
     CancelAiInstall,
@@ -731,38 +731,6 @@ fn chain_targets_for(current: ToolId) -> &'static [(ToolId, &'static str)] {
     // Keep list static and filter current at render time.
     let _ = current;
     ALL_CHAINS
-}
-
-fn is_dir_writable(dir: &Path) -> bool {
-    if !dir.is_dir() {
-        return false;
-    }
-    let probe = dir.join(format!(".hustfy-probe-{}", Uuid::new_v4()));
-    match std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&probe)
-    {
-        Ok(_) => {
-            let _ = std::fs::remove_file(&probe);
-            true
-        }
-        Err(_) => false,
-    }
-}
-
-fn is_inside_temp_dir(dir: &Path) -> bool {
-    let tmp = std::env::temp_dir();
-    let norm = |p: &Path| {
-        p.canonicalize()
-            .unwrap_or_else(|_| p.to_path_buf())
-            .to_string_lossy()
-            .to_ascii_lowercase()
-    };
-    let d = norm(dir);
-    let t = norm(&tmp);
-    d == t || d.starts_with(&format!("{}\\", t.trim_end_matches('\\')))
-        || d.starts_with(&format!("{}/", t.trim_end_matches('/')))
 }
 
 fn allowed_formats_for_tool(id: ToolId) -> &'static [&'static str] {
@@ -1648,19 +1616,14 @@ impl ImageWorkspace {
         PathBuf::from(hustfy_lib::state::lock_unpoison(&self.core.config).download_dir.clone())
     }
 
-    pub fn output_dir_for(&self, input: Option<&Path>) -> PathBuf {
-        let (save_next, dl_dir) = {
-            let cfg = hustfy_lib::state::lock_unpoison(&self.core.config);
-            (cfg.save_next_to_source, PathBuf::from(cfg.download_dir.clone()))
-        };
-        if save_next {
-            if let Some(parent) = input.and_then(|p| p.parent()) {
-                if !is_inside_temp_dir(parent) && is_dir_writable(parent) {
-                    return parent.to_path_buf();
-                }
-            }
-        }
-        dl_dir
+    pub fn output_dir_for(&self, _input: Option<&Path>) -> PathBuf {
+        self.output_dir()
+    }
+
+    pub fn refresh_ai_ready(&mut self) {
+        self.rembg_ready = ai_ocr::is_rembg_ready(&self.core.app_data_dir);
+        self.rembg_hq_ready = ai_ocr::is_rembg_hq_ready(&self.core.app_data_dir);
+        self.upscale_ready = ai_ocr::is_upscale_ready(&self.core.app_data_dir);
     }
 
     fn tool_accepts_multiple_current(&self, id: ToolId) -> bool {
@@ -3974,7 +3937,7 @@ impl ImageWorkspace {
                 self.ai_install_stage = "Cancelling...".into();
                 Task::none()
             }
-            ImageMessage::UninstallAiModels => {
+            ImageMessage::UninstallAiModel(which) => {
                 if self.is_busy() || self.ai_installing.is_some() {
                     return Task::none();
                 }
@@ -3985,7 +3948,11 @@ impl ImageWorkspace {
                     async move {
                         tokio::task::spawn_blocking(move || {
                             let _w = worker_guard;
-                            ai_ocr::uninstall_ai_models(&data_dir)
+                            if which == "Upscale AI" {
+                                ai_ocr::uninstall_ai_upscale(&data_dir)
+                            } else {
+                                ai_ocr::uninstall_ai_rembg(&data_dir)
+                            }
                         })
                         .await
                         .unwrap_or_else(|e| Err(e.to_string()))
@@ -4240,9 +4207,8 @@ impl ImageWorkspace {
             return Task::none();
         }
         let files = self.files.clone();
-        let save_next = hustfy_lib::state::lock_unpoison(&self.core.config).save_next_to_source;
         let default_out_dir = self.output_dir();
-        let out_dir = self.output_dir_for(files.first().map(|p| p.as_path()));
+        let out_dir = default_out_dir.clone();
         let data_dir = self.core.app_data_dir.clone();
 
         if tool != ToolId::QrCode
@@ -4547,16 +4513,7 @@ impl ImageWorkspace {
                             errs.push(format!("{}: {}", fname, e));
                         };
 
-                        let file_out_dir = |f: &Path| -> PathBuf {
-                            if save_next {
-                                if let Some(parent) = f.parent() {
-                                    if !is_inside_temp_dir(parent) && is_dir_writable(parent) {
-                                        return parent.to_path_buf();
-                                    }
-                                }
-                            }
-                            default_out_dir.clone()
-                        };
+                        let file_out_dir = |_f: &Path| -> PathBuf { default_out_dir.clone() };
 
                         match tool {
                             ToolId::Compress => {
@@ -6912,12 +6869,12 @@ impl ImageWorkspace {
                     .push(text(lang.pick("Output format", "Định dạng đầu ra")).size(11.0).color(p.muted))
                     .push(fmt_picker(vec!["png", "webp", "jpg"], &self.opt_format))
                     .push(row![
-                        button(text(lang.pick("Reinstall Runtime", "Cài lại gói AI")).size(10.5))
+                        button(text(lang.pick("Update AI", "Cập nhật gói AI")).size(10.5))
                             .on_press_maybe((self.ai_installing.is_none() && !self.is_busy()).then(|| ImageMessage::InstallAiModel("Repair Remove Background".into())))
                             .padding(Padding::from([4, 8]))
                             .style(theme::ghost_btn_style(p)),
-                        button(text(lang.pick("Uninstall AI", "Gỡ gói AI")).size(10.5))
-                            .on_press_maybe((self.ai_installing.is_none() && !self.is_busy()).then_some(ImageMessage::UninstallAiModels))
+                        button(text(lang.pick("Uninstall AI", "Gỡ gói AI")).size(10.5).color(p.error_fg))
+                            .on_press_maybe((self.ai_installing.is_none() && !self.is_busy()).then(|| ImageMessage::UninstallAiModel("Remove BG AI".into())))
                             .padding(Padding::from([4, 8]))
                             .style(theme::ghost_btn_style(p)),
                     ].spacing(6));
@@ -6954,12 +6911,12 @@ impl ImageWorkspace {
                     );
                 } else {
                     c = c.push(row![
-                        button(text(lang.pick("Reinstall Real-ESRGAN", "Cài lại gói AI")).size(10.5))
-                            .on_press_maybe((!self.is_busy()).then(|| ImageMessage::InstallAiModel("Upscale AI".into())))
+                        button(text(lang.pick("Update AI", "Cập nhật gói AI")).size(10.5))
+                            .on_press_maybe((self.ai_installing.is_none() && !self.is_busy()).then(|| ImageMessage::InstallAiModel("Upscale AI".into())))
                             .padding(Padding::from([4, 8]))
                             .style(theme::ghost_btn_style(p)),
-                        button(text(lang.pick("Uninstall AI", "Gỡ gói AI")).size(10.5))
-                            .on_press_maybe((!self.is_busy()).then_some(ImageMessage::UninstallAiModels))
+                        button(text(lang.pick("Uninstall AI", "Gỡ gói AI")).size(10.5).color(p.error_fg))
+                            .on_press_maybe((self.ai_installing.is_none() && !self.is_busy()).then(|| ImageMessage::UninstallAiModel("Upscale AI".into())))
                             .padding(Padding::from([4, 8]))
                             .style(theme::ghost_btn_style(p)),
                     ].spacing(6));

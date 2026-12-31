@@ -1057,18 +1057,31 @@ pub fn cleanup_stale_temp_dir(temp_root: &Path, now: std::time::SystemTime) {
         let remove = if name.starts_with("hustfy-update-") {
             if is_update_download_active() {
                 false
-            } else {
-                let min_age = if p.join("FAILED.log").is_file() || p.join("FAILED.shown.log").is_file() {
-                    stale_age
-                } else {
-                    Duration::from_secs(30 * 60)
-                };
+            } else if p.join("FAILED.log").is_file() || p.join("FAILED.shown.log").is_file() {
                 fs::symlink_metadata(&p)
                     .ok()
                     .and_then(|m| m.modified().ok())
                     .and_then(|mtime| now.duration_since(mtime).ok())
-                    .map(|age| age >= min_age)
+                    .map(|age| age >= stale_age)
                     .unwrap_or(false)
+            } else {
+                let current_dir_v = format!(
+                    "hustfy-update-{}",
+                    sanitize_tag(&format!("v{}", CURRENT_VERSION))
+                )
+                .to_ascii_lowercase();
+                let current_dir_plain =
+                    format!("hustfy-update-{}", sanitize_tag(CURRENT_VERSION)).to_ascii_lowercase();
+                if name == current_dir_v || name == current_dir_plain {
+                    true
+                } else {
+                    fs::symlink_metadata(&p)
+                        .ok()
+                        .and_then(|m| m.modified().ok())
+                        .and_then(|mtime| now.duration_since(mtime).ok())
+                        .map(|age| age >= Duration::from_secs(30 * 60))
+                        .unwrap_or(false)
+                }
             }
         } else if name.starts_with("hustfy-") {
             fs::symlink_metadata(&p)
@@ -1310,13 +1323,19 @@ mod tests {
         assert!(!shot.exists());
         assert!(keep.join("keep.txt").is_file());
 
-        // Keep hustfy-update-* containing FAILED.log for 12h; clean dirs retained 30m so active downloads survive startup cleanup.
+        // Keep hustfy-update-* containing FAILED.log for 12h; clean dirs retained 30m so active downloads survive startup cleanup;
+        // current version's installer temp dir is cleaned immediately on startup once that version is running.
         let upd_failed = dir.path().join("hustfy-update-failed");
         let upd_clean = dir.path().join("hustfy-update-clean");
+        let upd_current = dir
+            .path()
+            .join(format!("hustfy-update-v{}", CURRENT_VERSION));
         fs::create_dir_all(&upd_failed).unwrap();
         fs::write(upd_failed.join("FAILED.log"), b"copy failed").unwrap();
         fs::create_dir_all(&upd_clean).unwrap();
+        fs::create_dir_all(&upd_current).unwrap();
         cleanup_stale_temp_dir(dir.path(), std::time::SystemTime::now());
+        assert!(!upd_current.exists(), "current version update dir should be removed immediately");
         assert!(upd_failed.exists(), "FAILED.log dir should be retained under 12h");
         assert!(upd_clean.exists(), "fresh update dir should be retained under 30m");
         let after_31m = std::time::SystemTime::now() + Duration::from_secs(31 * 60);

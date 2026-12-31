@@ -859,8 +859,10 @@ pub struct AppConfig {
     pub last_update_check_epoch: u64,
     #[serde(default)]
     pub cookies_file: Option<String>,
-    #[serde(default = "AppConfig::default_true")]
+    #[serde(default)]
     pub save_next_to_source: bool,
+    #[serde(default = "AppConfig::default_true")]
+    pub startup_initialized: bool,
     #[serde(default = "AppConfig::default_true")]
     pub close_to_tray: bool,
     #[serde(default)]
@@ -901,7 +903,7 @@ impl AppConfig {
     }
 
     pub fn default_theme() -> String {
-        "dark".into()
+        "system".into()
     }
 
     pub fn default_language() -> String {
@@ -923,16 +925,15 @@ impl AppConfig {
     pub fn default_download_dir() -> String {
         if let Some(user_dirs) = UserDirs::new() {
             if let Some(dl) = user_dirs.download_dir() {
-                return dl.join("Hustfy").to_string_lossy().to_string();
+                return dl.to_string_lossy().to_string();
             }
             return user_dirs
                 .home_dir()
                 .join("Downloads")
-                .join("Hustfy")
                 .to_string_lossy()
                 .to_string();
         }
-        "Downloads\\Hustfy".into()
+        "Downloads".into()
     }
 
     pub fn normalize(mut self) -> Self {
@@ -1004,7 +1005,8 @@ impl Default for AppConfig {
             ytdlp_etag: None,
             last_update_check_epoch: 0,
             cookies_file: None,
-            save_next_to_source: true,
+            save_next_to_source: false,
+            startup_initialized: false,
             close_to_tray: true,
             dl_speed_limit_kbs: 0,
             dl_max_concurrent: Self::default_dl_max_concurrent(),
@@ -1230,7 +1232,7 @@ mod tests {
             ..Default::default()
         }
         .normalize();
-        assert_eq!(cfg.theme, "dark");
+        assert_eq!(cfg.theme, "system");
         assert_eq!(cfg.last_route, "downloads");
         assert!(!cfg.download_dir.trim().is_empty());
         assert_eq!(cfg.dl_threads, 0);
@@ -1333,7 +1335,10 @@ mod tests {
             ..Default::default()
         }
         .normalize();
-        assert!(cfg.save_next_to_source);
+        assert!(!cfg.save_next_to_source);
+        assert!(!cfg.startup_initialized);
+        let def_dl = AppConfig::default_download_dir().to_ascii_lowercase();
+        assert!(!def_dl.ends_with("\\hustfy") && !def_dl.ends_with("/hustfy"));
         assert!(cfg.close_to_tray);
         assert_eq!(cfg.dl_speed_limit_kbs, 0);
         assert_eq!(cfg.dl_max_concurrent, 6);
@@ -1359,7 +1364,7 @@ mod tests {
             ..Default::default()
         }
         .normalize();
-        assert_eq!(bad_cfg.theme, "dark");
+        assert_eq!(bad_cfg.theme, "system");
         assert_eq!(bad_cfg.language, "en");
     }
 }

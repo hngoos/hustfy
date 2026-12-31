@@ -632,6 +632,62 @@ fn remove_ignore_not_found(path: &Path, is_dir: bool) -> Result<(), String> {
     }
 }
 
+fn remove_rembg_files_in(ai_dir: &Path) -> Result<bool, String> {
+    let mut deferred_dll = false;
+    if let Ok(entries) = fs::read_dir(ai_dir) {
+        for ent in entries.flatten() {
+            let p = ent.path();
+            if p.is_dir() {
+                continue;
+            }
+            let name = ent.file_name().to_string_lossy().to_ascii_lowercase();
+            if name.ends_with(".onnx") || name.ends_with(".tmp") {
+                remove_ignore_not_found(&p, false)?;
+            } else if name.starts_with(".stale-") && name.ends_with(".del") {
+                if remove_ignore_not_found(&p, false).is_err() {
+                    deferred_dll = true;
+                }
+            } else if name.ends_with(".del") {
+                remove_ignore_not_found(&p, false)?;
+            } else if name.ends_with(".dll") && retire_dll_file(ai_dir, &p)?.is_some() {
+                deferred_dll = true;
+            }
+        }
+    }
+    Ok(deferred_dll)
+}
+
+pub fn uninstall_ai_rembg(app_data_dir: &Path) -> Result<String, String> {
+    let _guard = InstallGuard::acquire()?;
+    clear_rembg_session();
+    let ai_dir = crate::state::resolve_tools_dir(app_data_dir).join("ai");
+    if !ai_dir.exists() {
+        return Ok("Uninstalled Remove BG AI.".into());
+    }
+    cleanup_stale_ai_files(&ai_dir);
+    let deferred_dll = remove_rembg_files_in(&ai_dir)?;
+    let _ = fs::remove_dir(&ai_dir);
+    if deferred_dll {
+        Ok("Remove BG AI removed. Active ONNX DLL will be cleaned up after restart.".into())
+    } else {
+        Ok("Uninstalled Remove BG AI.".into())
+    }
+}
+
+pub fn uninstall_ai_upscale(app_data_dir: &Path) -> Result<String, String> {
+    let _guard = InstallGuard::acquire()?;
+    let ai_dir = crate::state::resolve_tools_dir(app_data_dir).join("ai");
+    if !ai_dir.exists() {
+        return Ok("Uninstalled Upscale AI.".into());
+    }
+    let esrgan_dir = ai_dir.join("realesrgan");
+    if esrgan_dir.exists() {
+        remove_ignore_not_found(&esrgan_dir, true)?;
+    }
+    let _ = fs::remove_dir(&ai_dir);
+    Ok("Uninstalled Upscale AI.".into())
+}
+
 pub fn uninstall_ai_models(app_data_dir: &Path) -> Result<String, String> {
     let _guard = InstallGuard::acquire()?;
     clear_rembg_session();
@@ -644,26 +700,15 @@ pub fn uninstall_ai_models(app_data_dir: &Path) -> Result<String, String> {
     if esrgan_dir.exists() {
         remove_ignore_not_found(&esrgan_dir, true)?;
     }
-    let mut deferred_dll = false;
     if let Ok(entries) = fs::read_dir(&ai_dir) {
         for ent in entries.flatten() {
             let p = ent.path();
-            let name = ent.file_name().to_string_lossy().to_ascii_lowercase();
             if p.is_dir() {
                 remove_ignore_not_found(&p, true)?;
-            } else if name.ends_with(".onnx") || name.ends_with(".tmp") {
-                remove_ignore_not_found(&p, false)?;
-            } else if name.starts_with(".stale-") && name.ends_with(".del") {
-                if remove_ignore_not_found(&p, false).is_err() {
-                    deferred_dll = true;
-                }
-            } else if name.ends_with(".del") {
-                remove_ignore_not_found(&p, false)?;
-            } else if name.ends_with(".dll") && retire_dll_file(&ai_dir, &p)?.is_some() {
-                deferred_dll = true;
             }
         }
     }
+    let deferred_dll = remove_rembg_files_in(&ai_dir)?;
     let _ = fs::remove_dir(&ai_dir);
     if deferred_dll {
         Ok("AI models removed. Active ONNX DLL will be cleaned up after restart.".into())
