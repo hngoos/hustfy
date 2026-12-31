@@ -1,6 +1,6 @@
 [package]
 name = "hustfy"
-version = "2.0.1"
+version = "2.1.0"
 description = "Minimalist pure-Rust desktop toolbox with High-Speed Download Manager, Lossless File Converter, and Local Image Toolkit"
 edition = "2021"
 

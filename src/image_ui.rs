@@ -3,6 +3,7 @@ use crate::image_canvas::{self, CanvasEvent, CanvasMode};
 use crate::theme;
 use hustfy_lib::downloader;
 use hustfy_lib::events::CoreEvent;
+use hustfy_lib::i18n::Lang;
 use hustfy_lib::image_tools::ai_ocr::{self, RembgModel, UpscaleMode};
 use hustfy_lib::image_tools::edit::{
     self, BeautifyBg, DateStampStyle, RedactBox, RedactKind, WatermarkMode, WatermarkPos,
@@ -19,8 +20,8 @@ use hustfy_lib::image_tools::{
 use hustfy_lib::state::AppCore;
 use iced::widget::image as iced_image;
 use iced::widget::{
-    button, checkbox, column, container, pick_list, progress_bar, row, scrollable, slider, space,
-    text, text_editor, text_input, tooltip, Column,
+    button, checkbox, column, container, mouse_area, pick_list, progress_bar, row, scrollable,
+    slider, space, text, text_editor, text_input, tooltip, Column,
 };
 use iced::{clipboard, Alignment, Element, Length, Padding, Task};
 use std::path::{Path, PathBuf};
@@ -178,6 +179,7 @@ pub struct ToolResultSummary {
 pub type PaletteSwatches = Vec<([u8; 3], f32)>;
 pub type ColorFullLoad = (Arc<image::DynamicImage>, SampledColor, PaletteSwatches);
 pub type ColorSampleLoad = (SampledColor, PaletteSwatches);
+type CompressSourceCache = Arc<std::sync::Mutex<Option<(PathBuf, u64, Arc<image::DynamicImage>)>>>;
 
 #[derive(Debug, Clone)]
 pub enum ImageMessage {
@@ -245,6 +247,8 @@ pub enum ImageMessage {
     SetZoomFit,
     SetZoom100,
     SetZoom200,
+    PeekOriginalStart,
+    PeekOriginalEnd,
     ResultViewModeChanged(String),
     Canvas(CanvasEvent),
 
@@ -252,6 +256,10 @@ pub enum ImageMessage {
     CompressModeChanged(String),
     QualityChanged(u8),
     FormatChanged(String),
+    CompressEstimateReady {
+        seq: u64,
+        res: Option<(u64, u64)>,
+    },
     TargetKbChanged(String),
     KbFormatChanged(String),
     GifColorsChanged(String),
@@ -392,6 +400,7 @@ pub enum ImageMessage {
         res: Result<String, String>,
     },
     SaveOcrTxt,
+    OpenFile(String),
     OpenPath(String),
     DismissError,
     ClearCopyFlash(u64),
@@ -420,6 +429,9 @@ pub struct ImageWorkspace {
     cached_working: Option<(PathBuf, Arc<image::DynamicImage>, u32, u32)>,
     color_full_rgba: Option<(PathBuf, Arc<image::DynamicImage>)>,
     cached_wm_logo: Option<(PathBuf, Arc<image::DynamicImage>)>,
+    orig_preview_handle: Option<iced_image::Handle>,
+    orig_preview_size: (u32, u32),
+    peek_original: bool,
     preview_handle: Option<iced_image::Handle>,
     preview_size: (u32, u32),
     orig_size: (u32, u32),
@@ -462,6 +474,10 @@ pub struct ImageWorkspace {
     gif_colors: String,
     gif_scale: u8,
     exif_rows: Vec<(String, String)>,
+    compress_est_seq: u64,
+    compress_est: Option<(u64, u64)>,
+    compress_est_loading: bool,
+    compress_source_cache: CompressSourceCache,
 
     // Geometry
     resize_w: String,
@@ -918,6 +934,9 @@ impl ImageWorkspace {
             cached_working: None,
             color_full_rgba: None,
             cached_wm_logo: None,
+            orig_preview_handle: None,
+            orig_preview_size: (0, 0),
+            peek_original: false,
             preview_handle: None,
             preview_size: (0, 0),
             orig_size: (0, 0),
@@ -952,6 +971,10 @@ impl ImageWorkspace {
             gif_colors: "128".into(),
             gif_scale: 100,
             exif_rows: Vec::new(),
+            compress_est_seq: 0,
+            compress_est: None,
+            compress_est_loading: false,
+            compress_source_cache: Arc::new(std::sync::Mutex::new(None)),
 
             resize_w: String::new(),
             resize_h: String::new(),
@@ -1389,12 +1412,125 @@ impl ImageWorkspace {
         Task::batch(tasks)
     }
 
+    pub fn set_peek_original(&mut self, active: bool) {
+        self.peek_original = active && self.orig_preview_handle.is_some();
+    }
+
+    pub fn can_peek_with_space(&self) -> bool {
+        self.orig_preview_handle.is_some()
+            && !self.is_busy()
+            && matches!(
+                self.active_tool,
+                Some(
+                    ToolId::Compress
+                        | ToolId::Resize
+                        | ToolId::Crop
+                        | ToolId::RotateStraighten
+                        | ToolId::ContrastDuotone
+                        | ToolId::BlurRedact
+                        | ToolId::ScreenshotBeautifier
+                        | ToolId::RemoveBg
+                        | ToolId::Upscale
+                )
+            )
+    }
+
+    pub fn clear_temp_files(&mut self) {
+        if !self.is_busy() {
+            self.cleanup_pasted_temps();
+        }
+    }
+
+    fn format_bytes_short(bytes: u64) -> String {
+        const KB: f64 = 1024.0;
+        const MB: f64 = KB * 1024.0;
+        let b = bytes as f64;
+        if b >= MB {
+            format!("{:.2} MB", b / MB)
+        } else if b >= KB {
+            format!("{:.0} KB", b / KB)
+        } else {
+            format!("{} B", bytes)
+        }
+    }
+
+    fn schedule_compress_estimate(&mut self) -> Task<ImageMessage> {
+        self.compress_est_seq = self.compress_est_seq.wrapping_add(1);
+        if self.active_tool != Some(ToolId::Compress) || self.compress_mode != "Quality %" {
+            self.compress_est = None;
+            self.compress_est_loading = false;
+            return Task::none();
+        }
+        let Some(path) = self.active_preview_file() else {
+            self.compress_est = None;
+            self.compress_est_loading = false;
+            return Task::none();
+        };
+        let ext = file_ext_lower(&path);
+        if matches!(ext.as_str(), "gif" | "svg") {
+            self.compress_est = None;
+            self.compress_est_loading = false;
+            return Task::none();
+        }
+        let orig_bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        if orig_bytes == 0 {
+            self.compress_est = None;
+            self.compress_est_loading = false;
+            return Task::none();
+        }
+        let seq = self.compress_est_seq;
+        let quality = self.opt_quality;
+        let fmt_override = (self.opt_format != "original" && !self.opt_format.is_empty())
+            .then(|| self.opt_format.clone());
+        let cache_slot = Arc::clone(&self.compress_source_cache);
+        self.compress_est_loading = true;
+        Task::perform(
+            async move {
+                tokio::time::sleep(Duration::from_millis(160)).await;
+                let res = tokio::task::spawn_blocking(move || {
+                    let cached_full = hustfy_lib::state::lock_unpoison(&cache_slot)
+                        .as_ref()
+                        .filter(|(p, sz, _)| *p == path && *sz == orig_bytes)
+                        .map(|(_, _, img)| Arc::clone(img));
+                    let full_img = match cached_full {
+                        Some(im) => im,
+                        None => {
+                            let loaded = Arc::new(image_tools::load_image_oriented(&path).ok()?);
+                            *hustfy_lib::state::lock_unpoison(&cache_slot) =
+                                Some((path.clone(), orig_bytes, Arc::clone(&loaded)));
+                            loaded
+                        }
+                    };
+                    let est = optimize::estimate_compress_bytes(
+                        &full_img,
+                        &ext,
+                        fmt_override.as_deref(),
+                        quality,
+                    )
+                    .ok()?;
+                    Some((orig_bytes, est))
+                })
+                .await
+                .ok()
+                .flatten();
+                (seq, res)
+            },
+            |(seq, res)| ImageMessage::CompressEstimateReady { seq, res },
+        )
+    }
+
     pub fn release_memory(&mut self) {
         self.preview_in_flight = false;
         self.preview_dirty = false;
         self.cached_working = None;
         self.color_full_rgba = None;
         self.cached_wm_logo = None;
+        self.orig_preview_handle = None;
+        self.orig_preview_size = (0, 0);
+        self.peek_original = false;
+        *hustfy_lib::state::lock_unpoison(&self.compress_source_cache) = None;
+        self.compress_est = None;
+        self.compress_est_loading = false;
         self.preview_handle = None;
         self.result_preview_handle = None;
         self.compare_a_working = None;
@@ -1455,6 +1591,13 @@ impl ImageWorkspace {
         self.ocr_actual_lang.clear();
         self.ocr_content = text_editor::Content::new();
         self.exif_rows.clear();
+        self.orig_preview_handle = None;
+        self.orig_preview_size = (0, 0);
+        self.peek_original = false;
+        self.compress_est_seq = self.compress_est_seq.wrapping_add(1);
+        self.compress_est = None;
+        self.compress_est_loading = false;
+        *hustfy_lib::state::lock_unpoison(&self.compress_source_cache) = None;
         self.preview_handle = None;
         self.preview_in_flight = false;
         self.preview_dirty = false;
@@ -2153,6 +2296,13 @@ impl ImageWorkspace {
                 self.preview_seq = self.preview_seq.wrapping_add(1);
                 self.preview_in_flight = false;
                 self.preview_dirty = false;
+                self.orig_preview_handle = None;
+                self.orig_preview_size = (0, 0);
+                self.peek_original = false;
+                self.compress_est_seq = self.compress_est_seq.wrapping_add(1);
+                self.compress_est = None;
+                self.compress_est_loading = false;
+                *hustfy_lib::state::lock_unpoison(&self.compress_source_cache) = None;
                 self.preview_handle = None;
                 self.orig_size = (0, 0);
                 self.preview_size = (0, 0);
@@ -2198,6 +2348,13 @@ impl ImageWorkspace {
                 self.tool_session_seq = self.tool_session_seq.wrapping_add(1);
                 self.preview_seq = self.preview_seq.wrapping_add(1);
                 self.second_preview_seq = self.second_preview_seq.wrapping_add(1);
+                self.orig_preview_handle = None;
+                self.orig_preview_size = (0, 0);
+                self.peek_original = false;
+                self.compress_est_seq = self.compress_est_seq.wrapping_add(1);
+                self.compress_est = None;
+                self.compress_est_loading = false;
+                *hustfy_lib::state::lock_unpoison(&self.compress_source_cache) = None;
                 self.busy = false;
                 self.job_cancel = None;
                 self.batch_progress = None;
@@ -2601,6 +2758,13 @@ impl ImageWorkspace {
                 }
                 self.tool_session_seq = self.tool_session_seq.wrapping_add(1);
                 self.preview_seq = self.preview_seq.wrapping_add(1);
+                self.orig_preview_handle = None;
+                self.orig_preview_size = (0, 0);
+                self.peek_original = false;
+                self.compress_est_seq = self.compress_est_seq.wrapping_add(1);
+                self.compress_est = None;
+                self.compress_est_loading = false;
+                *hustfy_lib::state::lock_unpoison(&self.compress_source_cache) = None;
                 self.cached_working = None;
                 self.color_full_rgba = None;
                 self.exif_rows.clear();
@@ -2624,6 +2788,13 @@ impl ImageWorkspace {
                 self.tool_session_seq = self.tool_session_seq.wrapping_add(1);
                 self.preview_seq = self.preview_seq.wrapping_add(1);
                 self.second_preview_seq = self.second_preview_seq.wrapping_add(1);
+                self.orig_preview_handle = None;
+                self.orig_preview_size = (0, 0);
+                self.peek_original = false;
+                self.compress_est_seq = self.compress_est_seq.wrapping_add(1);
+                self.compress_est = None;
+                self.compress_est_loading = false;
+                *hustfy_lib::state::lock_unpoison(&self.compress_source_cache) = None;
                 self.busy = false;
                 self.files.clear();
                 self.second_file = None;
@@ -2683,10 +2854,26 @@ impl ImageWorkspace {
                                 return Task::none();
                             }
                             self.sync_crop_inputs();
+                            let orig_pw = img.width();
+                            let orig_ph = img.height();
+                            let orig_raw = img.to_rgba8().into_raw();
+                            self.orig_preview_handle =
+                                Some(iced_image::Handle::from_rgba(orig_pw, orig_ph, orig_raw));
+                            self.orig_preview_size = (orig_pw, orig_ph);
                             self.cached_working = Some((path, img, ow, oh));
-                            return self.refresh_preview();
+                            let est_task = if self.active_tool == Some(ToolId::Compress) {
+                                self.schedule_compress_estimate()
+                            } else {
+                                Task::none()
+                            };
+                            return Task::batch([self.refresh_preview(), est_task]);
                         }
                         Err(e) => {
+                            self.orig_preview_handle = None;
+                            self.orig_preview_size = (0, 0);
+                            self.peek_original = false;
+                            self.compress_est = None;
+                            self.compress_est_loading = false;
                             self.preview_handle = None;
                             self.cached_working = None;
                             self.orig_size = (0, 0);
@@ -2984,17 +3171,32 @@ impl ImageWorkspace {
                 }
             },
 
+            ImageMessage::PeekOriginalStart => {
+                self.set_peek_original(true);
+                Task::none()
+            }
+            ImageMessage::PeekOriginalEnd => {
+                self.peek_original = false;
+                Task::none()
+            }
             // Optimize
             ImageMessage::CompressModeChanged(s) => {
                 self.compress_mode = s;
-                Task::none()
+                self.schedule_compress_estimate()
             }
             ImageMessage::QualityChanged(v) => {
                 self.opt_quality = v;
-                Task::none()
+                self.schedule_compress_estimate()
             }
             ImageMessage::FormatChanged(s) => {
                 self.opt_format = s;
+                self.schedule_compress_estimate()
+            }
+            ImageMessage::CompressEstimateReady { seq, res } => {
+                if seq == self.compress_est_seq {
+                    self.compress_est_loading = false;
+                    self.compress_est = res;
+                }
                 Task::none()
             }
             ImageMessage::TargetKbChanged(s) => {
@@ -3999,6 +4201,16 @@ impl ImageWorkspace {
                 }
                 Task::none()
             }
+            ImageMessage::OpenFile(p) => {
+                if !Path::new(&p).is_file() {
+                    self.missing_paths.insert(p);
+                    return Task::none();
+                }
+                if let Err(e) = downloader::open_file_default(&p) {
+                    self.error = Some(e);
+                }
+                Task::none()
+            }
             ImageMessage::OpenPath(p) => {
                 if !Path::new(&p).exists() {
                     self.missing_paths.insert(p);
@@ -4879,24 +5091,28 @@ impl ImageWorkspace {
         dark: bool,
         content_width: f32,
         drag_hover: bool,
+        lang: Lang,
     ) -> Element<'_, ImageMessage> {
         match self.active_tool {
-            None => self.view_hub(p, content_width),
-            Some(id) => self.view_tool(id, p, dark, drag_hover),
+            None => self.view_hub(p, content_width, lang),
+            Some(id) => self.view_tool(id, p, dark, drag_hover, lang),
         }
     }
 
-    fn view_hub(&self, p: theme::Palette, content_width: f32) -> Element<'_, ImageMessage> {
+    fn view_hub(&self, p: theme::Palette, content_width: f32, lang: Lang) -> Element<'_, ImageMessage> {
         let search_bar = row![
             icons::search(14.0, p.muted),
-            text_input("Search image tools...", &self.search)
+            text_input(
+                lang.pick("Search image tools...", "Tìm công cụ ảnh..."),
+                &self.search,
+            )
                 .id(Self::search_input_id())
                 .on_input(ImageMessage::SearchChanged)
                 .padding(Padding::from([8, 6]))
                 .size(13.0)
                 .width(Length::Fill)
                 .style(theme::input_style(p)),
-            button(text("Paste Image").size(11.5))
+            button(text(lang.pick("Paste Image", "Dán ảnh")).size(11.5))
                 .on_press(ImageMessage::PasteImage)
                 .padding(Padding::from([7, 11]))
                 .style(theme::secondary_btn_style(p)),
@@ -4907,7 +5123,7 @@ impl ImageWorkspace {
         let mut pills = row![].spacing(6).align_y(Alignment::Center);
         for &cat in ToolCategory::ALL {
             pills = pills.push(
-                button(text(cat.label()).size(11.5))
+                button(text(lang.category_label(cat)).size(11.5))
                     .on_press(ImageMessage::CategorySelected(cat))
                     .padding(Padding::from([5, 11]))
                     .style(theme::filter_btn_style(p, self.category == cat)),
@@ -4947,7 +5163,7 @@ impl ImageWorkspace {
         let mut grid = Column::new().spacing(gap).width(Length::Fill);
         if filtered.is_empty() {
             grid = grid.push(
-                container(text("No matching tools.").size(13.0).color(p.muted))
+                container(text(lang.pick("No matching tools.", "Không tìm thấy công cụ.")).size(13.0).color(p.muted))
                     .padding(32)
                     .width(Length::Fill)
                     .center_x(Length::Fill),
@@ -4956,7 +5172,11 @@ impl ImageWorkspace {
             for chunk in filtered.chunks(cols) {
                 let mut r = row![].spacing(gap).width(Length::Fill);
                 for meta in chunk {
-                    let tile_label = short_tile_title(meta.id);
+                    let tile_label = if lang == Lang::Vi {
+                        lang.tool_title(meta.id)
+                    } else {
+                        short_tile_title(meta.id)
+                    };
                     let icon_box = container(icons::tool_icon(meta.id, icon_sz, p.text))
                         .width(icon_box_sz)
                         .height(icon_box_sz)
@@ -4983,7 +5203,7 @@ impl ImageWorkspace {
                         .style(theme::tile_btn_style(p));
                     let tile_wrapped = tooltip(
                         tile,
-                        text(meta.subtitle).size(11.5).color(p.text),
+                        text(lang.tool_subtitle(meta.id)).size(11.5).color(p.text),
                         tooltip::Position::Bottom,
                     )
                     .gap(6.0)
@@ -5062,12 +5282,16 @@ impl ImageWorkspace {
         p: theme::Palette,
         dark: bool,
         drag_hover: bool,
+        lang: Lang,
     ) -> Element<'_, ImageMessage> {
-        let meta = tool_meta(id);
+        let _meta = tool_meta(id);
         let back_btn = button(
-            row![icons::arrow_left(13.0, p.text), text("Image").size(12.0)]
-                .spacing(5)
-                .align_y(Alignment::Center),
+            row![
+                icons::arrow_left(13.0, p.text),
+                text(lang.pick("Image", "Ảnh")).size(12.0),
+            ]
+            .spacing(5)
+            .align_y(Alignment::Center),
         )
         .on_press_maybe((!self.is_busy()).then_some(ImageMessage::BackToHub))
         .padding(Padding::from([6, 10]))
@@ -5076,8 +5300,8 @@ impl ImageWorkspace {
         let mut top = row![
             back_btn,
             column![
-                text(meta.title).size(14.5).color(p.text),
-                text(meta.subtitle).size(11.0).color(p.muted),
+                text(lang.tool_title(id)).size(14.5).color(p.text),
+                text(lang.tool_subtitle(id)).size(11.0).color(p.muted),
             ]
             .spacing(1)
             .width(Length::Fill),
@@ -5088,7 +5312,7 @@ impl ImageWorkspace {
         if id != ToolId::QrCode && !(id == ToolId::Base64 && self.b64_mode == "Decode") {
             if !self.files.is_empty() {
                 top = top.push(
-                    button(text("Clear").size(11.5))
+                    button(text(lang.pick("Clear", "Xóa")).size(11.5))
                         .on_press_maybe((!self.is_busy()).then_some(ImageMessage::ClearFiles))
                         .padding(Padding::from([6, 10]))
                         .style(theme::ghost_btn_style(p)),
@@ -5096,7 +5320,7 @@ impl ImageWorkspace {
             }
             if id != ToolId::PdfImages {
                 top = top.push(
-                    button(text("Paste").size(11.5))
+                    button(text(lang.pick("Paste", "Dán")).size(11.5))
                         .on_press_maybe((!self.is_busy()).then_some(ImageMessage::PasteImage))
                         .padding(Padding::from([6, 10]))
                         .style(theme::secondary_btn_style(p)),
@@ -5105,9 +5329,9 @@ impl ImageWorkspace {
             top = top.push(
                 button(
                     text(if self.tool_accepts_multiple_current(id) {
-                        "Add Files"
+                        lang.pick("Add Files", "Thêm tệp")
                     } else {
-                        "Choose File"
+                        lang.pick("Choose File", "Chọn tệp")
                     })
                     .size(12.0),
                 )
@@ -5218,8 +5442,8 @@ impl ImageWorkspace {
             return body.into();
         }
 
-        let left_area = self.view_preview_or_files(id, p, dark, drag_hover);
-        let right_controls = self.view_controls(id, p);
+        let left_area = self.view_preview_or_files(id, p, dark, drag_hover, lang);
+        let right_controls = self.view_controls(id, p, lang);
 
         let split = row![
             container(left_area)
@@ -5256,23 +5480,23 @@ impl ImageWorkspace {
                 .spacing(6)
                 .align_y(Alignment::Center);
                 if is_deleted {
-                    item_row = item_row.push(text("Deleted").size(11.5).color(p.error_fg));
+                    item_row = item_row.push(text(lang.pick("Deleted", "Đã xóa")).size(11.5).color(p.error_fg));
                 } else {
-                    item_row = item_row.push(text("Done").size(11.5).color(p.success));
+                    item_row = item_row.push(text(lang.pick("Done", "Xong")).size(11.5).color(p.success));
                     if r.is_raster
                         && file_matches_tool_mode(id, &self.gif_studio_mode, Path::new(&r.path))
                         && id != ToolId::QrCode
                         && !(id == ToolId::Base64 && self.b64_mode == "Decode")
                     {
                         item_row = item_row.push(tip(
-                            button(text("Use as Input").size(11.0))
+                            button(text(lang.pick("Use as Input", "Dùng làm gốc")).size(11.0))
                                 .on_press_maybe(
                                     (!self.is_busy())
                                         .then(|| ImageMessage::UseResultAsInput(r.path.clone())),
                                 )
                                 .padding(Padding::from([5, 8]))
                                 .style(theme::secondary_btn_style(p)),
-                            "Feed this result back in as input",
+                            lang.pick("Feed this result back in as input", "Dùng kết quả này làm đầu vào"),
                             p,
                         ));
                     }
@@ -5295,18 +5519,28 @@ impl ImageWorkspace {
                                     tool: target,
                                 }
                             })
-                            .placeholder("Continue in…")
+                            .placeholder(lang.pick("Continue in…", "Tiếp tục với…"))
                             .text_size(11.0)
                             .padding(Padding::from([4, 8]))
                             .style(theme::pick_style(p))
                             .menu_style(theme::menu_style(p)),
                         );
                         item_row = item_row.push(tip(
-                            button(text("Copy").size(11.0))
+                            button(text(lang.pick("Copy", "Chép")).size(11.0))
                                 .on_press(ImageMessage::CopyImageFile(r.path.clone()))
                                 .padding(Padding::from([5, 8]))
                                 .style(theme::secondary_btn_style(p)),
-                            "Copy image to clipboard",
+                            lang.pick("Copy image to clipboard", "Sao chép ảnh vào clipboard"),
+                            p,
+                        ));
+                    }
+                    if Path::new(&r.path).is_file() {
+                        item_row = item_row.push(tip(
+                            button(icons::external_link(13.5, p.text))
+                                .on_press(ImageMessage::OpenFile(r.path.clone()))
+                                .padding(Padding::from([5, 8]))
+                                .style(theme::secondary_btn_style(p)),
+                            lang.pick("Open file", "Mở tệp"),
                             p,
                         ));
                     }
@@ -5315,7 +5549,7 @@ impl ImageWorkspace {
                             .on_press(ImageMessage::OpenPath(r.path.clone()))
                             .padding(Padding::from([5, 8]))
                             .style(theme::secondary_btn_style(p)),
-                        "Open file location",
+                        lang.pick("Open file location", "Mở thư mục"),
                         p,
                     ));
                 }
@@ -5387,6 +5621,7 @@ impl ImageWorkspace {
         p: theme::Palette,
         dark: bool,
         drag_hover: bool,
+        lang: Lang,
     ) -> Element<'_, ImageMessage> {
         if id == ToolId::ExifMetadata && !self.exif_rows.is_empty() {
             let mut list = Column::new().spacing(4).width(Length::Fill);
@@ -5566,7 +5801,19 @@ impl ImageWorkspace {
             let has_ai_split = matches!(id, ToolId::RemoveBg | ToolId::Upscale)
                 && self.result_preview_handle.is_some();
 
-            let (canvas_handle, cw, ch, mode) = match id {
+            let (canvas_handle, cw, ch, mode) = if self.peek_original {
+                if let Some(orig_h) = &self.orig_preview_handle {
+                    (
+                        orig_h.clone(),
+                        self.orig_preview_size.0,
+                        self.orig_preview_size.1,
+                        CanvasMode::Preview,
+                    )
+                } else {
+                    (handle.clone(), pw, ph, CanvasMode::Preview)
+                }
+            } else {
+                match id {
                 _ if has_ai_split && self.result_view_mode == "Result" => {
                     let rh = self.result_preview_handle.as_ref().unwrap();
                     (
@@ -5669,6 +5916,7 @@ impl ImageWorkspace {
                     },
                 ),
                 _ => (handle.clone(), pw, ph, CanvasMode::Preview),
+            }
             };
 
             let (disp_w, disp_h) = if id == ToolId::RotateStraighten
@@ -5733,6 +5981,35 @@ impl ImageWorkspace {
                 footer_bar = footer_bar.push(
                     text(pct).size(10.5).color(p.muted),
                 );
+            }
+            if self.peek_original && self.orig_preview_handle.is_some() {
+                footer_bar = footer_bar.push(
+                    container(
+                        text(lang.pick("ORIGINAL", "ẢNH GỐC"))
+                            .size(10.0)
+                            .color(p.text),
+                    )
+                    .padding(Padding::from([2, 6]))
+                    .style(theme::pill_style(p)),
+                );
+            }
+            if self.orig_preview_handle.is_some() && id != ToolId::Compare {
+                let eye_btn = mouse_area(
+                    container(icons::eye(
+                        13.0,
+                        if self.peek_original { p.text } else { p.muted },
+                    ))
+                    .padding(Padding::from([3, 6]))
+                    .style(theme::pill_style(p)),
+                )
+                .on_press(ImageMessage::PeekOriginalStart)
+                .on_release(ImageMessage::PeekOriginalEnd)
+                .on_exit(ImageMessage::PeekOriginalEnd);
+                footer_bar = footer_bar.push(tip(
+                    eye_btn,
+                    lang.pick("Hold (or Space) to view original", "Giữ (hoặc phím Space) xem ảnh gốc"),
+                    p,
+                ));
             }
             footer_bar = footer_bar
                 .push(
@@ -5827,7 +6104,7 @@ impl ImageWorkspace {
             .into()
     }
 
-    fn view_controls(&self, id: ToolId, p: theme::Palette) -> Element<'_, ImageMessage> {
+    fn view_controls(&self, id: ToolId, p: theme::Palette, lang: Lang) -> Element<'_, ImageMessage> {
         let mut c = Column::new().spacing(9).width(Length::Fill);
 
         let fmt_picker = |opts: Vec<&'static str>, current: &str| {
@@ -5841,16 +6118,16 @@ impl ImageWorkspace {
         };
 
         let run_label = match id {
-            ToolId::QrCode => "Generate QR",
-            ToolId::Ocr => "Extract Text",
-            ToolId::RemoveBg if self.files.len() > 1 => "Remove Backgrounds",
-            ToolId::RemoveBg => "Remove Background",
-            ToolId::Upscale if self.files.len() > 1 => "Upscale Images",
-            ToolId::Upscale => "Upscale Image",
-            ToolId::ExifMetadata => "Strip Metadata & Save Copy",
-            ToolId::Base64 if self.b64_mode == "Decode" => "Decode to Image",
-            ToolId::Base64 => "Encode Base64",
-            _ => "Process & Save",
+            ToolId::QrCode => lang.pick("Generate QR", "Tạo mã QR"),
+            ToolId::Ocr => lang.pick("Extract Text", "Quét chữ"),
+            ToolId::RemoveBg if self.files.len() > 1 => lang.pick("Remove Backgrounds", "Tách nền hàng loạt"),
+            ToolId::RemoveBg => lang.pick("Remove Background", "Tách nền"),
+            ToolId::Upscale if self.files.len() > 1 => lang.pick("Upscale Images", "Nâng nét hàng loạt"),
+            ToolId::Upscale => lang.pick("Upscale Image", "Nâng nét ảnh"),
+            ToolId::ExifMetadata => lang.pick("Strip Metadata & Save Copy", "Xóa EXIF & lưu bản sao"),
+            ToolId::Base64 if self.b64_mode == "Decode" => lang.pick("Decode to Image", "Giải mã thành ảnh"),
+            ToolId::Base64 => lang.pick("Encode Base64", "Mã hóa Base64"),
+            _ => lang.pick("Process & Save", "Xử lý & Lưu"),
         };
 
         match id {
@@ -5908,15 +6185,40 @@ impl ImageWorkspace {
                     } else {
                         c = c
                             .push(
-                                text(format!("Quality: {}%", self.opt_quality))
+                                text(format!("{}: {}%", lang.pick("Quality", "Chất lượng"), self.opt_quality))
                                     .size(12.0)
                                     .color(p.text),
                             )
                             .push(
                                 slider(10..=100, self.opt_quality, ImageMessage::QualityChanged)
                                     .style(theme::slider_style(p)),
-                            )
-                            .push(text("Output format").size(11.5).color(p.muted))
+                            );
+                        if self.compress_est_loading {
+                            c = c.push(
+                                text(lang.pick("Estimating size…", "Đang ước tính dung lượng…"))
+                                    .size(11.0)
+                                    .color(p.muted),
+                            );
+                        } else if let Some((orig_b, est_b)) = self.compress_est {
+                            let pct = if orig_b > 0 {
+                                ((est_b as f64 - orig_b as f64) / orig_b as f64 * 100.0).round()
+                            } else {
+                                0.0
+                            };
+                            let lbl = format!(
+                                "{} → ~{} ({:+.0}%)",
+                                Self::format_bytes_short(orig_b),
+                                Self::format_bytes_short(est_b),
+                                pct
+                            );
+                            c = c.push(
+                                text(lbl)
+                                    .size(11.5)
+                                    .color(if est_b < orig_b { p.success } else { p.muted }),
+                            );
+                        }
+                        c = c
+                            .push(text(lang.pick("Output format", "Định dạng đầu ra")).size(11.5).color(p.muted))
                             .push(fmt_picker(
                                 vec!["original", "jpg", "png", "webp"],
                                 &self.opt_format,
@@ -6604,11 +6906,11 @@ impl ImageWorkspace {
         if self.busy {
             c = c.push(
                 row![
-                    button(text("Working...").size(12.5))
+                    button(text(lang.pick("Working...", "Đang xử lý...")).size(12.5))
                         .padding(Padding::from([9, 16]))
                         .width(Length::Fill)
                         .style(theme::primary_btn_style(p)),
-                    button(text("Cancel").size(12.0))
+                    button(text(lang.pick("Cancel", "Hủy")).size(12.0))
                         .on_press(ImageMessage::CancelWork)
                         .padding(Padding::from([9, 14]))
                         .style(theme::secondary_btn_style(p)),

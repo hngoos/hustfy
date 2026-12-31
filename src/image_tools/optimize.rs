@@ -1611,3 +1611,73 @@ pub fn strip_exif_metadata(input: &Path, out_dir: &Path) -> Result<PathBuf, Stri
     save_image_hq(&img, &out_path, out_ext, 95)?;
     Ok(out_path)
 }
+
+/// Estimates exact encoded byte size for Compress & Optimize (Quality mode).
+pub fn estimate_compress_bytes(
+    img: &DynamicImage,
+    src_ext: &str,
+    format_override: Option<&str>,
+    quality: u8,
+) -> Result<u64, String> {
+    let norm_src = match src_ext.trim().to_ascii_lowercase().as_str() {
+        "jpeg" => "jpg",
+        "jpg" => "jpg",
+        "png" => "png",
+        "webp" => "webp",
+        _ => "jpg",
+    };
+    let explicit_fmt = format_override
+        .map(str::trim)
+        .filter(|f| !f.is_empty() && !f.eq_ignore_ascii_case("original"));
+    let target_ext = match explicit_fmt {
+        Some(f) => f.to_ascii_lowercase(),
+        None => norm_src.to_string(),
+    };
+    let q = quality.clamp(10, 100);
+    if target_ext == "png" && q < 85 {
+        let colors = ((q as f32 / 84.0) * 240.0).round().clamp(16.0, 256.0) as usize;
+        let q_bytes = encode_quantized_png(img, colors)?.len() as u64;
+        let l_bytes = encode_png_best(img)?.len() as u64;
+        Ok(q_bytes.min(l_bytes))
+    } else if target_ext == "png" {
+        Ok(encode_png_best(img)?.len() as u64)
+    } else if target_ext == "webp" {
+        struct RemoveOnDrop(PathBuf);
+        impl Drop for RemoveOnDrop {
+            fn drop(&mut self) {
+                let _ = fs::remove_file(&self.0);
+            }
+        }
+        let tmp_path = std::env::temp_dir().join(format!("hustfy-est-{}.webp", Uuid::new_v4()));
+        let _guard = RemoveOnDrop(tmp_path.clone());
+        save_image_format(img, &tmp_path, "webp", q)?;
+        fs::metadata(&tmp_path)
+            .map(|m| m.len())
+            .map_err(|e| format!("Failed to measure WebP estimate: {}", e))
+    } else {
+        Ok(encode_image_bytes(img, "jpg", q)?.len() as u64)
+    }
+}
+
+#[cfg(test)]
+mod v210_tests {
+    use super::*;
+
+    #[test]
+    fn estimate_compress_bytes_matches_quality_and_png() {
+        let mut buf = image::RgbImage::new(128, 128);
+        for (x, y, px) in buf.enumerate_pixels_mut() {
+            *px = image::Rgb([
+                ((x * 3 + y * 5) % 256) as u8,
+                (((x * 7) ^ (y * 11)) % 256) as u8,
+                ((x * 13 + y * 2) % 256) as u8,
+            ]);
+        }
+        let img = DynamicImage::ImageRgb8(buf);
+        let q40 = estimate_compress_bytes(&img, "jpg", None, 40).unwrap();
+        let q95 = estimate_compress_bytes(&img, "jpg", None, 95).unwrap();
+        assert!(q40 > 0 && q40 < q95, "expected q40 ({q40}) < q95 ({q95})");
+        let png_sz = estimate_compress_bytes(&img, "png", Some("png"), 90).unwrap();
+        assert!(png_sz > 0);
+    }
+}

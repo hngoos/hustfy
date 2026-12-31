@@ -4679,6 +4679,57 @@ pub fn open_path_in_explorer(path: &str) -> Result<(), String> {
     Err("File was moved or deleted".into())
 }
 
+pub fn open_file_default(path: &str) -> Result<(), String> {
+    let p = Path::new(path);
+    if !p.is_file() {
+        return Err("File was moved or deleted".into());
+    }
+    #[cfg(windows)]
+    {
+        use std::ffi::c_void;
+        const SW_SHOWNORMAL: i32 = 1;
+        #[link(name = "shell32")]
+        extern "system" {
+            fn ShellExecuteW(
+                hwnd: *mut c_void,
+                lp_operation: *const u16,
+                lp_file: *const u16,
+                lp_parameters: *const u16,
+                lp_directory: *const u16,
+                n_show_cmd: i32,
+            ) -> isize;
+        }
+        let op: Vec<u16> = "open\0".encode_utf16().collect();
+        let file: Vec<u16> = p
+            .to_string_lossy()
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let ret = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                op.as_ptr(),
+                file.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if ret <= 32 {
+            return Err(format!("Failed to open file (code {})", ret));
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(p)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+}
+
 fn decode_lossy_line(buf: &[u8]) -> String {
     let s = String::from_utf8_lossy(buf);
     s.trim_end_matches(&['\r', '\n'][..]).to_string()

@@ -7,6 +7,7 @@ use futures_util::stream;
 use hustfy_lib::converter::{self, ConverterJob, EngineStatus};
 use hustfy_lib::downloader::{self, DownloadItem, LinkKind, LinkPreview, SignedInSite};
 use hustfy_lib::events::CoreEvent;
+use hustfy_lib::i18n::Lang;
 use hustfy_lib::state::AppCore;
 use hustfy_lib::updater::{self, UpdateInfo};
 use iced::widget::{
@@ -47,6 +48,7 @@ pub enum Route {
     Downloads,
     Converter,
     Image,
+    Settings,
 }
 
 impl Route {
@@ -63,8 +65,17 @@ impl Route {
             Self::Downloads => "downloads",
             Self::Converter => "converter",
             Self::Image => "image",
+            Self::Settings => "downloads",
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsTab {
+    General,
+    Transfers,
+    Accounts,
+    Tools,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -131,7 +142,12 @@ pub enum Message {
     WindowOpened(window::Id),
     WindowOpenedSize(Size),
     WindowRawHandle(u64),
+    WindowResized(Size),
     WindowFocused,
+    WindowUnfocused,
+    WindowMaximizedChecked(bool, Size),
+    FlushWindowSize(u64),
+    SpacePeekChanged(bool),
     MissingFilesChecked {
         seq: u64,
         set: HashSet<String>,
@@ -145,7 +161,6 @@ pub enum Message {
     Core(CoreEvent),
 
     SelectRoute(Route),
-    ToggleTheme,
     EscapePressed,
     CtrlZPressed,
     CtrlVPressed,
@@ -160,7 +175,16 @@ pub enum Message {
     // Settings modal
     OpenSettings,
     CloseSettings,
+    SelectSettingsTab(SettingsTab),
+    ThemeModeChanged(String),
+    LanguageChanged(String),
     SettingsSizesLoaded(Vec<(String, String, u64)>),
+    TempSizeLoaded(u64),
+    ClearTempFiles,
+    TempFilesCleared(u64),
+    RequestResetSettings,
+    CancelResetSettings,
+    ConfirmResetSettings,
     ToggleStartWithWindows(bool),
     ToggleCloseToTray(bool),
     ToggleSaveNextToSource(bool),
@@ -222,6 +246,7 @@ pub enum Message {
     SetDownloadFilter(DownloadFilter),
     PickDownloadDir,
     DownloadDirPicked(Result<Option<String>, String>),
+    OpenFile(String),
     OpenPath(String),
 
     // Shared tool detection & local install
@@ -283,8 +308,6 @@ pub enum Message {
     OpenSignIn(String),
     CancelSignIn,
     SignInFinished(Result<downloader::SignInOutcome, String>),
-    OpenCookieManager,
-    CloseCookieManager,
     SignedInSitesLoaded {
         seq: u64,
         sites: Vec<SignedInSite>,
@@ -298,10 +321,17 @@ pub struct App {
     main_window: Option<window::Id>,
     main_hwnd: u64,
     tray_ready: bool,
+    win_width: f32,
+    win_height: f32,
     viewport_width: f32,
     viewport_height: f32,
+    window_maximized: bool,
+    resize_save_seq: u64,
     route: Route,
+    last_workspace_route: Route,
+    theme_mode: String,
     dark: bool,
+    lang: Lang,
 
     // Shared output folder & Download Manager state
     download_dir: String,
@@ -318,12 +348,15 @@ pub struct App {
     conv_preset: String,
     conv_max_concurrent: u8,
     conv_hw_accel: bool,
-    settings_open: bool,
+    settings_tab: SettingsTab,
     settings_sizes: Vec<(String, String, u64)>,
+    temp_size_bytes: Option<u64>,
+    temp_clearing: bool,
+    temp_cleared_note: Option<String>,
+    reset_confirm_active: bool,
     signin_active: bool,
     signin_target_url: Option<String>,
     signin_cancel: Option<tokio::sync::watch::Sender<bool>>,
-    cookie_modal_open: bool,
     cookie_op_busy: bool,
     cookie_load_seq: u64,
     signed_in_sites: Vec<SignedInSite>,
@@ -402,34 +435,20 @@ fn load_window_icon() -> Option<window::Icon> {
     window::icon::from_rgba(img.into_raw(), w, h).ok()
 }
 
-const FIXED_WIN_WIDTH: f32 = 1040.0;
-const FIXED_WIN_HEIGHT: f32 = 680.0;
-
-fn fixed_window_size() -> (f32, f32) {
-    let Some((wa_w, wa_h)) = hustfy_lib::state::primary_work_area() else {
-        return (FIXED_WIN_WIDTH, FIXED_WIN_HEIGHT);
-    };
-    let scale = (wa_w / FIXED_WIN_WIDTH)
-        .min(wa_h / FIXED_WIN_HEIGHT)
-        .min(1.0);
-    if scale < 1.0 && scale > 0.0 {
-        (
-            (FIXED_WIN_WIDTH * scale).floor().max(640.0).min(wa_w.max(640.0)),
-            (FIXED_WIN_HEIGHT * scale).floor().max(420.0).min(wa_h.max(420.0)),
-        )
-    } else {
-        (FIXED_WIN_WIDTH, FIXED_WIN_HEIGHT)
-    }
+fn clamp_to_work_area(width: f32, height: f32) -> (f32, f32) {
+    let (max_w, max_h) = hustfy_lib::state::primary_work_area()
+        .map(|(wa_w, wa_h)| (wa_w.max(820.0), wa_h.max(520.0)))
+        .unwrap_or((3840.0, 2160.0));
+    (width.clamp(820.0, max_w), height.clamp(520.0, max_h))
 }
 
-fn open_main_window() -> (window::Id, Task<Message>) {
-    let (w, h) = fixed_window_size();
+fn open_main_window(width: f32, height: f32, maximized: bool) -> (window::Id, Task<Message>) {
+    let (w, h) = clamp_to_work_area(width, height);
     let settings = window::Settings {
         size: Size::new(w, h),
-        min_size: Some(Size::new(w, h)),
-        max_size: Some(Size::new(w, h)),
-        resizable: false,
-        maximized: false,
+        min_size: Some(Size::new(820.0, 520.0)),
+        resizable: true,
+        maximized,
         exit_on_close_request: false,
         icon: load_window_icon(),
         ..Default::default()
@@ -551,7 +570,10 @@ impl App {
         let tray_ready = INIT_TRAY_READY.load(Ordering::Acquire);
         let route = Route::from_str(&cfg.last_route);
 
-        let (init_w, init_h) = fixed_window_size();
+        let (init_w, init_h) = clamp_to_work_area(cfg.window_width, cfg.window_height);
+        let theme_mode = cfg.theme.clone();
+        let dark = hustfy_lib::state::resolve_is_dark(&theme_mode);
+        let lang = Lang::from_code(&cfg.language);
 
         downloader::set_dl_speed_limit_kbs(cfg.dl_speed_limit_kbs);
         converter::sync_converter_settings(&cfg.conv_preset, cfg.conv_hw_accel);
@@ -561,10 +583,17 @@ impl App {
             main_window: None,
             main_hwnd: 0,
             tray_ready,
+            win_width: init_w,
+            win_height: init_h,
             viewport_width: init_w,
             viewport_height: init_h,
+            window_maximized: cfg.window_maximized,
+            resize_save_seq: 0,
             route,
-            dark: cfg.theme != "light",
+            last_workspace_route: route,
+            theme_mode,
+            dark,
+            lang,
             download_dir: cfg.download_dir,
             dir_picking: false,
             save_next_to_source: cfg.save_next_to_source,
@@ -579,12 +608,15 @@ impl App {
             conv_preset: cfg.conv_preset,
             conv_max_concurrent: cfg.conv_max_concurrent,
             conv_hw_accel: cfg.conv_hw_accel,
-            settings_open: false,
+            settings_tab: SettingsTab::General,
             settings_sizes: Vec::new(),
+            temp_size_bytes: None,
+            temp_clearing: false,
+            temp_cleared_note: None,
+            reset_confirm_active: false,
             signin_active: false,
             signin_target_url: None,
             signin_cancel: None,
-            cookie_modal_open: false,
             cookie_op_busy: false,
             cookie_load_seq: 1,
             signed_in_sites: Vec::new(),
@@ -652,7 +684,7 @@ impl App {
         if start_hidden && tray_ready {
             tray::trim_working_set();
         } else {
-            let (id, open_task) = open_main_window();
+            let (id, open_task) = open_main_window(init_w, init_h, cfg.window_maximized);
             app.main_window = Some(id);
             tasks.push(open_task);
             if route == Route::Converter {
@@ -720,9 +752,11 @@ impl App {
 
     pub fn subscription(&self) -> Subscription<Message> {
         let close_sub = window::close_requests().map(Message::WindowCloseRequested);
+        let resize_sub = window::resize_events().map(|(_id, size)| Message::WindowResized(size));
         let win_events = window::events().filter_map(|(_id, event)| match event {
             window::Event::Opened { size, .. } => Some(Message::WindowOpenedSize(size)),
             window::Event::Focused => Some(Message::WindowFocused),
+            window::Event::Unfocused => Some(Message::WindowUnfocused),
             window::Event::FileHovered(_) => Some(Message::FileHovered),
             window::Event::FilesHoveredLeft => Some(Message::FileHoverLeft),
             window::Event::FileDropped(path) => Some(Message::FileDropped(path)),
@@ -759,23 +793,35 @@ impl App {
                 Some(Message::CtrlRunPressed)
             }
             keyboard::Event::KeyPressed {
+                key: keyboard::Key::Named(keyboard::key::Named::Space),
+                modifiers,
+                ..
+            } if !modifiers.control() && !modifiers.alt() && !modifiers.shift() => {
+                Some(Message::SpacePeekChanged(true))
+            }
+            keyboard::Event::KeyReleased {
+                key: keyboard::Key::Named(keyboard::key::Named::Space),
+                ..
+            } => Some(Message::SpacePeekChanged(false)),
+            keyboard::Event::KeyPressed {
                 key: keyboard::Key::Named(keyboard::key::Named::Escape),
                 ..
             } => Some(Message::EscapePressed),
             _ => None,
         });
         let core_sub = Subscription::run(core_event_stream).map(Message::Core);
-        Subscription::batch([close_sub, win_events, key_sub, core_sub])
+        Subscription::batch([close_sub, resize_sub, win_events, key_sub, core_sub])
     }
 
     fn save_config(&self) {
         let mut cfg = hustfy_lib::state::lock_unpoison(&self.core.config);
-        cfg.theme = if self.dark { "dark" } else { "light" }.into();
-        cfg.last_route = self.route.as_str().into();
+        cfg.theme = self.theme_mode.clone();
+        cfg.language = self.lang.as_str().into();
+        cfg.last_route = self.last_workspace_route.as_str().into();
         cfg.dl_threads = self.dl_threads;
-        cfg.window_width = FIXED_WIN_WIDTH;
-        cfg.window_height = FIXED_WIN_HEIGHT;
-        cfg.window_maximized = false;
+        cfg.window_width = self.win_width;
+        cfg.window_height = self.win_height;
+        cfg.window_maximized = self.window_maximized;
         cfg.update_etag = self.update_etag.clone();
         cfg.ytdlp_etag = self.ytdlp_etag.clone();
         cfg.last_update_check_epoch = self.last_update_check_epoch;
@@ -964,6 +1010,61 @@ impl App {
         }
     }
 
+    fn load_temp_size_task(&self) -> Task<Message> {
+        Task::perform(
+            async move {
+                tokio::task::spawn_blocking(|| {
+                    let temp_root = std::env::temp_dir();
+                    let mut total = 0u64;
+                    if let Ok(entries) = std::fs::read_dir(&temp_root) {
+                        for entry in entries.flatten() {
+                            let name = entry.file_name();
+                            let name_s = name.to_string_lossy();
+                            if !name_s.starts_with("hustfy-") {
+                                continue;
+                            }
+                            let Ok(ft) = entry.file_type() else {
+                                continue;
+                            };
+                            if ft.is_symlink() {
+                                continue;
+                            }
+                            let p = entry.path();
+                            if ft.is_dir() {
+                                total = total.saturating_add(Self::compute_dir_size_bytes(&p));
+                            } else {
+                                total = total.saturating_add(
+                                    entry.metadata().map(|m| m.len()).unwrap_or(0),
+                                );
+                            }
+                        }
+                    }
+                    total
+                })
+                .await
+                .unwrap_or(0)
+            },
+            Message::TempSizeLoaded,
+        )
+    }
+
+    fn load_signed_in_sites_task(&mut self) -> Task<Message> {
+        if self.cookie_op_busy {
+            return Task::none();
+        }
+        self.cookie_load_seq = self.cookie_load_seq.wrapping_add(1);
+        let seq = self.cookie_load_seq;
+        let core_ck = Arc::clone(&self.core);
+        Task::perform(
+            async move {
+                tokio::task::spawn_blocking(move || downloader::list_signed_in_sites(&core_ck))
+                    .await
+                    .unwrap_or_default()
+            },
+            move |sites| Message::SignedInSitesLoaded { seq, sites },
+        )
+    }
+
     fn load_settings_sizes_task(&self) -> Task<Message> {
         let data_dir = self.core.app_data_dir.clone();
         Task::perform(
@@ -1133,7 +1234,10 @@ impl App {
                     | Message::WindowOpened(_)
                     | Message::WindowOpenedSize(_)
                     | Message::WindowRawHandle(_)
+                    | Message::WindowResized(_)
+                    | Message::WindowMaximizedChecked(_, _)
                     | Message::WindowFocused
+                    | Message::WindowUnfocused
                     | Message::WindowCloseRequested(_)
                     | Message::SignInFinished(_)
             )
@@ -1185,6 +1289,64 @@ impl App {
                 tray::apply_window_taskbar_icon(raw);
                 Task::none()
             }
+            Message::WindowResized(size) => {
+                if size.width < 320.0 || size.height < 200.0 {
+                    return Task::none();
+                }
+                self.viewport_width = size.width;
+                self.viewport_height = size.height;
+                if let Some(id) = self.main_window {
+                    return window::is_maximized(id)
+                        .map(move |is_max| Message::WindowMaximizedChecked(is_max, size));
+                }
+                Task::none()
+            }
+            Message::WindowMaximizedChecked(is_max, size) => {
+                let mut dirty = self.window_maximized != is_max;
+                self.window_maximized = is_max;
+                if !is_max && size.width >= 820.0 && size.height >= 520.0 {
+                    let nw = size.width.min(3840.0);
+                    let nh = size.height.min(2160.0);
+                    if (self.win_width - nw).abs() > 1.0 || (self.win_height - nh).abs() > 1.0 {
+                        self.win_width = nw;
+                        self.win_height = nh;
+                        dirty = true;
+                    }
+                }
+                if dirty {
+                    self.resize_save_seq = self.resize_save_seq.wrapping_add(1);
+                    let seq = self.resize_save_seq;
+                    return Task::perform(
+                        async move {
+                            tokio::time::sleep(Duration::from_millis(500)).await;
+                            seq
+                        },
+                        Message::FlushWindowSize,
+                    );
+                }
+                Task::none()
+            }
+            Message::FlushWindowSize(seq) => {
+                if seq == self.resize_save_seq {
+                    self.save_config();
+                }
+                Task::none()
+            }
+            Message::WindowUnfocused => {
+                self.image_ws.set_peek_original(false);
+                Task::none()
+            }
+            Message::SpacePeekChanged(pressed) => {
+                if !pressed {
+                    self.image_ws.set_peek_original(false);
+                } else if !self.signin_active
+                    && self.route == Route::Image
+                    && self.image_ws.can_peek_with_space()
+                {
+                    self.image_ws.set_peek_original(true);
+                }
+                Task::none()
+            }
             Message::PortableUpdateFailure(msg) => {
                 if let Some(err) = msg {
                     self.update_error = Some(format!("Previous portable update failed: {}", err));
@@ -1194,14 +1356,6 @@ impl App {
             Message::WindowCloseRequested(id) => {
                 if self.signin_active {
                     return self.update(Message::CancelSignIn);
-                }
-                if self.settings_open {
-                    self.settings_open = false;
-                    return Task::none();
-                }
-                if self.cookie_modal_open {
-                    self.cookie_modal_open = false;
-                    return Task::none();
                 }
                 if !self.tray_ready || !self.close_to_tray {
                     return self.begin_graceful_exit();
@@ -1234,7 +1388,7 @@ impl App {
             }
             Message::FinishExit => iced::exit(),
             Message::FileHovered => {
-                if !self.signin_active && !self.cookie_modal_open {
+                if !self.signin_active && self.route != Route::Settings {
                     self.drag_hover = true;
                 }
                 Task::none()
@@ -1245,7 +1399,7 @@ impl App {
             }
             Message::FileDropped(path) => {
                 self.drag_hover = false;
-                if self.signin_active || self.cookie_modal_open || self.settings_open {
+                if self.signin_active || self.route == Route::Settings {
                     return Task::none();
                 }
                 if self.route == Route::Image {
@@ -1388,7 +1542,8 @@ impl App {
                     if let Some(id) = self.main_window {
                         window::minimize(id, false).chain(window::gain_focus(id))
                     } else {
-                        let (id, open_task) = open_main_window();
+                        let (id, open_task) =
+                            open_main_window(self.win_width, self.win_height, self.window_maximized);
                         self.main_window = Some(id);
                         open_task
                     }
@@ -1407,13 +1562,18 @@ impl App {
             },
 
             Message::SelectRoute(route) => {
-                if self.signin_active || self.cookie_modal_open || self.settings_open {
+                if self.signin_active {
                     return Task::none();
+                }
+                if route == Route::Settings {
+                    return self.update(Message::OpenSettings);
                 }
                 if self.route == Route::Image && route != Route::Image {
                     self.image_ws.release_memory();
                 }
                 self.route = route;
+                self.last_workspace_route = route;
+                self.reset_confirm_active = false;
                 self.save_config();
                 let missing_task = self.refresh_missing_files_task();
                 if route == Route::Image && self.image_ws.has_active_tool() {
@@ -1436,7 +1596,12 @@ impl App {
                 }
                 missing_task
             }
-            Message::WindowFocused => self.refresh_missing_files_task(),
+            Message::WindowFocused => {
+                if self.theme_mode == "system" {
+                    self.dark = hustfy_lib::state::system_prefers_dark();
+                }
+                self.refresh_missing_files_task()
+            }
             Message::MissingFilesChecked { seq, set } => {
                 if seq == self.missing_check_seq {
                     self.missing_paths = set.clone();
@@ -1444,25 +1609,14 @@ impl App {
                 }
                 Task::none()
             }
-            Message::ToggleTheme => {
-                self.dark = !self.dark;
-                self.save_config();
-                Task::none()
-            }
             Message::CtrlZPressed => {
-                if !self.signin_active
-                    && !self.cookie_modal_open
-                    && !self.settings_open
-                    && self.route == Route::Image
-                {
+                if !self.signin_active && self.route == Route::Image {
                     return self.image_ws.handle_undo().map(Message::Image);
                 }
                 Task::none()
             }
             Message::CtrlVPressed => {
                 if !self.signin_active
-                    && !self.cookie_modal_open
-                    && !self.settings_open
                     && self.route == Route::Image
                     && self.image_ws.accepts_ctrl_v_image()
                     && hustfy_lib::image_tools::clipboard_has_image()
@@ -1474,8 +1628,6 @@ impl App {
             }
             Message::CtrlKPressed => {
                 if !self.signin_active
-                    && !self.cookie_modal_open
-                    && !self.settings_open
                     && self.route == Route::Image
                     && !self.image_ws.has_active_tool()
                 {
@@ -1484,39 +1636,166 @@ impl App {
                 Task::none()
             }
             Message::CtrlRunPressed => {
-                if !self.signin_active
-                    && !self.cookie_modal_open
-                    && !self.settings_open
-                    && self.route == Route::Image
-                {
+                if !self.signin_active && self.route == Route::Image {
                     return self.image_ws.handle_run_shortcut().map(Message::Image);
                 }
                 Task::none()
             }
             Message::CtrlShiftCPressed => {
-                if !self.signin_active
-                    && !self.cookie_modal_open
-                    && !self.settings_open
-                    && self.route == Route::Image
-                {
+                if !self.signin_active && self.route == Route::Image {
                     return self.image_ws.handle_copy_shortcut().map(Message::Image);
                 }
                 Task::none()
             }
             Message::OpenSettings => {
-                if self.signin_active || self.cookie_modal_open {
+                if self.signin_active {
                     return Task::none();
                 }
-                self.settings_open = true;
+                if self.route == Route::Image {
+                    self.image_ws.release_memory();
+                }
+                self.route = Route::Settings;
+                self.temp_cleared_note = None;
+                self.reset_confirm_active = false;
                 self.start_with_windows = tray::is_start_with_windows_enabled();
-                self.load_settings_sizes_task()
+                Task::batch([
+                    self.load_settings_sizes_task(),
+                    self.load_temp_size_task(),
+                    self.load_signed_in_sites_task(),
+                ])
             }
             Message::CloseSettings => {
-                self.settings_open = false;
+                self.reset_confirm_active = false;
+                self.update(Message::SelectRoute(self.last_workspace_route))
+            }
+            Message::SelectSettingsTab(tab) => {
+                self.settings_tab = tab;
+                self.reset_confirm_active = false;
+                match tab {
+                    SettingsTab::Accounts => self.load_signed_in_sites_task(),
+                    SettingsTab::Tools => Task::batch([
+                        self.load_settings_sizes_task(),
+                        self.load_temp_size_task(),
+                    ]),
+                    _ => Task::none(),
+                }
+            }
+            Message::ThemeModeChanged(label) => {
+                let mode = match label.as_str() {
+                    "System" | "Theo máy" => "system",
+                    "Light" | "Sáng" => "light",
+                    _ => "dark",
+                };
+                self.theme_mode = mode.into();
+                self.dark = hustfy_lib::state::resolve_is_dark(&self.theme_mode);
+                self.save_config();
+                Task::none()
+            }
+            Message::LanguageChanged(label) => {
+                self.lang = if label == "Tiếng Việt" || label.eq_ignore_ascii_case("vi") {
+                    Lang::Vi
+                } else {
+                    Lang::En
+                };
+                self.save_config();
                 Task::none()
             }
             Message::SettingsSizesLoaded(sizes) => {
                 self.settings_sizes = sizes;
+                Task::none()
+            }
+            Message::TempSizeLoaded(bytes) => {
+                self.temp_size_bytes = Some(bytes);
+                Task::none()
+            }
+            Message::ClearTempFiles => {
+                if self.temp_clearing {
+                    return Task::none();
+                }
+                self.temp_clearing = true;
+                self.temp_cleared_note = None;
+                self.image_ws.clear_temp_files();
+                Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(|| {
+                            let temp_root = std::env::temp_dir();
+                            let update_active = updater::is_update_download_active();
+                            let mut freed = 0u64;
+                            if let Ok(entries) = std::fs::read_dir(&temp_root) {
+                                for entry in entries.flatten() {
+                                    let name = entry.file_name();
+                                    let name_s = name.to_string_lossy();
+                                    if !name_s.starts_with("hustfy-") {
+                                        continue;
+                                    }
+                                    if update_active && name_s.starts_with("hustfy-update-") {
+                                        continue;
+                                    }
+                                    let Ok(ft) = entry.file_type() else {
+                                        continue;
+                                    };
+                                    if ft.is_symlink() {
+                                        continue;
+                                    }
+                                    let p = entry.path();
+                                    if ft.is_dir() {
+                                        let sz = Self::compute_dir_size_bytes(&p);
+                                        if std::fs::remove_dir_all(&p).is_ok() {
+                                            freed = freed.saturating_add(sz);
+                                        }
+                                    } else {
+                                        let sz = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                                        if std::fs::remove_file(&p).is_ok() {
+                                            freed = freed.saturating_add(sz);
+                                        }
+                                    }
+                                }
+                            }
+                            freed
+                        })
+                        .await
+                        .unwrap_or(0)
+                    },
+                    Message::TempFilesCleared,
+                )
+            }
+            Message::TempFilesCleared(freed) => {
+                self.temp_clearing = false;
+                self.temp_cleared_note = Some(format!(
+                    "{} {}",
+                    self.lang.pick("Cleared", "Đã dọn"),
+                    format_bytes(freed)
+                ));
+                self.load_temp_size_task()
+            }
+            Message::RequestResetSettings => {
+                self.reset_confirm_active = true;
+                Task::none()
+            }
+            Message::CancelResetSettings => {
+                self.reset_confirm_active = false;
+                Task::none()
+            }
+            Message::ConfirmResetSettings => {
+                self.reset_confirm_active = false;
+                self.theme_mode = "dark".into();
+                self.dark = true;
+                self.lang = Lang::En;
+                self.close_to_tray = true;
+                self.save_next_to_source = true;
+                self.dl_threads = 0;
+                self.dl_max_concurrent = 3;
+                self.dl_speed_limit_kbs = 0;
+                self.dl_embed_metadata = true;
+                self.dl_embed_subs = false;
+                self.conv_preset = "lossless".into();
+                self.conv_max_concurrent = 2;
+                self.conv_hw_accel = true;
+                let _ = tray::set_start_with_windows(false);
+                self.start_with_windows = false;
+                downloader::set_dl_speed_limit_kbs(0);
+                converter::sync_converter_settings("lossless", true);
+                self.save_config();
                 Task::none()
             }
             Message::ToggleStartWithWindows(enabled) => {
@@ -1597,8 +1876,8 @@ impl App {
                 if self.image_ws.is_busy() || self.image_ws.is_installing_ai() {
                     return Task::none();
                 }
-                self.settings_open = false;
                 self.route = Route::Image;
+                self.last_workspace_route = Route::Image;
                 self.save_config();
                 let target_tool = if which.contains("Upscale") {
                     hustfy_lib::image_tools::ToolId::Upscale
@@ -1619,8 +1898,8 @@ impl App {
                 if self.image_ws.is_busy() || self.image_ws.is_installing_ai() {
                     return Task::none();
                 }
-                self.settings_open = false;
                 self.route = Route::Image;
+                self.last_workspace_route = Route::Image;
                 self.save_config();
                 let open_t = self
                     .image_ws
@@ -1674,15 +1953,12 @@ impl App {
                 self.image_ws.open_with_files(vec![p]).map(Message::Image)
             }
             Message::EscapePressed => {
+                self.image_ws.set_peek_original(false);
                 if self.signin_active {
                     return self.update(Message::CancelSignIn);
                 }
-                if self.settings_open {
-                    self.settings_open = false;
-                    return Task::none();
-                }
-                if self.cookie_modal_open {
-                    self.cookie_modal_open = false;
+                if self.reset_confirm_active {
+                    self.reset_confirm_active = false;
                     return Task::none();
                 }
                 if self.update_confirm_active {
@@ -1729,7 +2005,7 @@ impl App {
 
             // Downloads (2-step)
             Message::DownloadUrlChanged(val) => {
-                if self.signin_active || self.cookie_modal_open || self.dl_starting {
+                if self.signin_active || self.dl_starting {
                     return Task::none();
                 }
                 if val != self.dl_url {
@@ -1754,13 +2030,13 @@ impl App {
                 Task::none()
             }
             Message::PasteDownloadUrl => {
-                if self.signin_active || self.cookie_modal_open || self.dl_starting {
+                if self.signin_active || self.dl_starting {
                     return Task::none();
                 }
                 clipboard::read().map(Message::DownloadUrlPasted)
             }
             Message::DownloadUrlPasted(opt) => {
-                if self.signin_active || self.cookie_modal_open || self.dl_starting {
+                if self.signin_active || self.dl_starting {
                     return Task::none();
                 }
                 if let Some(raw) = opt {
@@ -1789,7 +2065,7 @@ impl App {
                 Task::none()
             }
             Message::QueueMultiUrls => {
-                if self.signin_active || self.cookie_modal_open || self.dl_multi_queueing {
+                if self.signin_active || self.dl_multi_queueing {
                     return Task::none();
                 }
                 let urls = downloader::extract_all_url_tokens(&self.dl_url);
@@ -1867,7 +2143,7 @@ impl App {
                 Task::none()
             }
             Message::SubmitDownloadUrl => {
-                if self.signin_active || self.cookie_modal_open || self.dl_starting {
+                if self.signin_active || self.dl_starting {
                     return Task::none();
                 }
                 if downloader::extract_all_url_tokens(&self.dl_url).len() >= 2 {
@@ -1886,7 +2162,6 @@ impl App {
             }
             Message::InspectDownloadUrl => {
                 if self.signin_active
-                    || self.cookie_modal_open
                     || self.dl_inspecting
                     || self.dl_starting
                 {
@@ -2236,7 +2511,6 @@ impl App {
                 if self.signin_active || self.cookie_op_busy {
                     return Task::none();
                 }
-                self.cookie_modal_open = false;
                 let trimmed = target_url.trim().to_string();
                 self.signin_active = true;
                 self.signin_target_url = Some(trimmed.clone());
@@ -2301,30 +2575,6 @@ impl App {
                     }
                 }
             }
-            Message::OpenCookieManager => {
-                if self.signin_active {
-                    return Task::none();
-                }
-                self.cookie_modal_open = true;
-                if self.cookie_op_busy {
-                    return Task::none();
-                }
-                self.cookie_load_seq = self.cookie_load_seq.wrapping_add(1);
-                let seq = self.cookie_load_seq;
-                let core_ck = Arc::clone(&self.core);
-                Task::perform(
-                    async move {
-                        tokio::task::spawn_blocking(move || downloader::list_signed_in_sites(&core_ck))
-                            .await
-                            .unwrap_or_default()
-                    },
-                    move |sites| Message::SignedInSitesLoaded { seq, sites },
-                )
-            }
-            Message::CloseCookieManager => {
-                self.cookie_modal_open = false;
-                Task::none()
-            }
             Message::SignedInSitesLoaded { seq, sites } => {
                 if seq != self.cookie_load_seq {
                     return Task::none();
@@ -2382,8 +2632,24 @@ impl App {
                     Err(e) => match self.route {
                         Route::Converter => self.conv_error = Some(e),
                         Route::Image => self.image_ws.set_error(e),
-                        Route::Downloads => self.dl_error = Some(e),
+                        Route::Downloads | Route::Settings => self.dl_error = Some(e),
                     },
+                }
+                Task::none()
+            }
+            Message::OpenFile(path) => {
+                if !std::path::Path::new(&path).is_file() {
+                    self.missing_paths.insert(path);
+                    self.missing_check_seq = self.missing_check_seq.wrapping_add(1);
+                    self.image_ws.set_missing_paths(self.missing_paths.clone());
+                    return Task::none();
+                }
+                if let Err(e) = downloader::open_file_default(&path) {
+                    match self.route {
+                        Route::Converter => self.conv_error = Some(e),
+                        Route::Image => self.image_ws.set_error(e),
+                        Route::Downloads | Route::Settings => self.dl_error = Some(e),
+                    }
                 }
                 Task::none()
             }
@@ -2398,7 +2664,7 @@ impl App {
                     match self.route {
                         Route::Converter => self.conv_error = Some(e),
                         Route::Image => self.image_ws.set_error(e),
-                        Route::Downloads => self.dl_error = Some(e),
+                        Route::Downloads | Route::Settings => self.dl_error = Some(e),
                     }
                 }
                 Task::none()
@@ -2432,9 +2698,9 @@ impl App {
                 if self.installing_tool.is_some() {
                     return Task::none();
                 }
-                if self.settings_open {
-                    self.settings_open = false;
+                if self.route == Route::Settings {
                     self.route = Route::Converter;
+                    self.last_workspace_route = Route::Converter;
                     self.save_config();
                 }
                 let canonical = if name == "Office" {
@@ -2958,8 +3224,9 @@ impl App {
             Route::Converter => self.view_converter(p, content_w),
             Route::Image => self
                 .image_ws
-                .view(p, self.dark, content_w, self.drag_hover)
+                .view(p, self.dark, content_w, self.drag_hover, self.lang)
                 .map(Message::Image),
+            Route::Settings => self.view_settings(p, content_w),
         };
 
         let body = container(main_content)
@@ -2988,448 +3255,743 @@ impl App {
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .into()
-        } else if self.cookie_modal_open {
-            let blocked_base = Element::from(base_layout).map(|_| Message::Noop);
-            let scrim = opaque(
-                mouse_area(
-                    container(space::horizontal())
-                        .width(Length::Fill)
-                        .height(Length::Fill)
-                        .style(theme::modal_scrim_style()),
-                )
-                .on_press(Message::CloseCookieManager),
-            );
-
-            let mut list_col = Column::new().spacing(6).width(Length::Fill);
-            if self.signed_in_sites.is_empty() {
-                list_col = list_col.push(
-                    container(
-                        text("No active sign-ins")
-                            .size(12.5)
-                            .color(p.muted),
-                    )
-                    .padding(Padding::from([20, 12]))
-                    .width(Length::Fill)
-                    .center_x(Length::Fill),
-                );
-            } else {
-                for site in &self.signed_in_sites {
-                    list_col = list_col.push(
-                        container(
-                            row![
-                                text(site.label.as_str())
-                                    .size(13.0)
-                                    .color(p.text)
-                                    .width(Length::Fill),
-                                button(text("Sign out").size(11.5).color(p.error_fg))
-                                    .on_press_maybe(
-                                        (!self.cookie_op_busy)
-                                            .then_some(Message::SignOutSite(site.key.clone())),
-                                    )
-                                    .padding(Padding::from([4, 10]))
-                                    .style(theme::secondary_btn_style(p)),
-                            ]
-                            .spacing(8)
-                            .align_y(Alignment::Center),
-                        )
-                        .padding(Padding::from([8, 12]))
-                        .width(Length::Fill)
-                        .style(theme::card_style(p)),
-                    );
-                }
-            }
-
-            let mut modal_col = column![
-                row![
-                    icons::cookie(15.0, p.text),
-                    text("Signed-in Accounts")
-                        .size(14.0)
-                        .color(p.text)
-                        .width(Length::Fill),
-                    button(icons::close(12.0, p.muted))
-                        .on_press(Message::CloseCookieManager)
-                        .padding(Padding::from([4, 6]))
-                        .style(theme::ghost_btn_style(p)),
-                ]
-                .spacing(8)
-                .align_y(Alignment::Center),
-                container(
-                    scrollable(list_col)
-                        .height(Length::Shrink)
-                        .direction(theme::hidden_scroll_dir())
-                        .style(theme::scroll_style(p)),
-                )
-                .max_height(280.0)
-                .width(Length::Fill),
-            ]
-            .spacing(12)
-            .width(Length::Fill);
-
-            if !self.signed_in_sites.is_empty() {
-                modal_col = modal_col.push(
-                    row![
-                        space::horizontal(),
-                        button(text("Sign out all").size(12.0).color(p.error_fg))
-                            .on_press_maybe((!self.cookie_op_busy).then_some(Message::SignOutAllSites))
-                            .padding(Padding::from([6, 12]))
-                            .style(theme::secondary_btn_style(p)),
-                    ]
-                    .width(Length::Fill),
-                );
-            }
-
-            let quick_sites = [
-                ("Pixiv", "https://www.pixiv.net/"),
-                ("X / Twitter", "https://x.com/"),
-                ("TikTok", "https://www.tiktok.com/"),
-                ("Instagram", "https://www.instagram.com/"),
-                ("Reddit", "https://www.reddit.com/"),
-                ("YouTube", "https://www.youtube.com/"),
-                ("Google Drive", "https://drive.google.com/"),
-            ];
-            let mut site_pills = row![].spacing(6).align_y(Alignment::Center);
-            for (label, url) in quick_sites {
-                let u = url.to_string();
-                site_pills = site_pills.push(
-                    button(text(label).size(11.0))
-                        .on_press_maybe((!self.signin_active).then_some(Message::OpenSignIn(u)))
-                        .padding(Padding::from([4, 9]))
-                        .style(theme::secondary_btn_style(p)),
-                );
-            }
-            modal_col = modal_col
-                .push(text("Sign in to…").size(11.5).color(p.muted))
-                .push(site_pills.wrap().vertical_spacing(6));
-
-            let dialog = opaque(
-                mouse_area(
-                    container(modal_col)
-                        .width(Length::Fixed(400.0))
-                        .padding(Padding::from([16, 18]))
-                        .style(theme::card_style(p)),
-                )
-                .on_press(Message::Noop),
-            );
-            let centered = container(dialog)
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .center_x(Length::Fill)
-                .center_y(Length::Fill);
-
-            stack![blocked_base, scrim, centered]
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .into()
-        } else if self.settings_open {
-            let blocked_base = Element::from(base_layout).map(|_| Message::Noop);
-            let scrim = opaque(
-                mouse_area(
-                    container(space::horizontal())
-                        .width(Length::Fill)
-                        .height(Length::Fill)
-                        .style(theme::modal_scrim_style()),
-                )
-                .on_press(Message::CloseSettings),
-            );
-
-            let speed_label = match self.dl_speed_limit_kbs {
-                1024 => "1 MB/s",
-                5120 => "5 MB/s",
-                10240 => "10 MB/s",
-                25600 => "25 MB/s",
-                _ => "Unlimited",
-            };
-            let speed_opts: Vec<String> = ["Unlimited", "1 MB/s", "5 MB/s", "10 MB/s", "25 MB/s"]
-                .iter()
-                .map(|s| s.to_string())
-                .collect();
-            let dl_conc_opts: Vec<u8> = (1..=6).collect();
-            let conv_conc_opts: Vec<u8> = (1..=4).collect();
-            let preset_opts: Vec<String> = ["Lossless", "Balanced", "Small"]
-                .iter()
-                .map(|s| s.to_string())
-                .collect();
-            let cur_preset = match self.conv_preset.as_str() {
-                "balanced" => "Balanced",
-                "small" => "Small",
-                _ => "Lossless",
-            };
-
-            let mut s_col = Column::new().spacing(12).width(Length::Fill);
-            // General
-            s_col = s_col.push(text("General").size(12.5).color(p.text));
-            s_col = s_col.push(
-                checkbox(self.start_with_windows)
-                    .label("Start with Windows (minimized to tray)")
-                    .on_toggle(Message::ToggleStartWithWindows)
-                    .style(theme::checkbox_style(p))
-                    .text_size(12.0),
-            );
-            s_col = s_col.push(
-                checkbox(self.close_to_tray)
-                    .label("Close button hides to system tray")
-                    .on_toggle(Message::ToggleCloseToTray)
-                    .style(theme::checkbox_style(p))
-                    .text_size(12.0),
-            );
-            s_col = s_col.push(
-                checkbox(self.save_next_to_source)
-                    .label("Save converted/edited files next to source")
-                    .on_toggle(Message::ToggleSaveNextToSource)
-                    .style(theme::checkbox_style(p))
-                    .text_size(12.0),
-            );
-            s_col = s_col.push(
-                row![
-                    text(self.download_dir.as_str())
-                        .size(11.0)
-                        .color(p.muted)
-                        .width(Length::Fill),
-                    button(text("Change folder").size(11.5))
-                        .on_press_maybe((!self.dir_picking).then_some(Message::PickDownloadDir))
-                        .padding(Padding::from([5, 10]))
-                        .style(theme::secondary_btn_style(p)),
-                ]
-                .spacing(8)
-                .align_y(Alignment::Center),
-            );
-
-            // Downloads
-            s_col = s_col.push(container(space::horizontal()).height(1).width(Length::Fill).style(theme::divider_style(p)));
-            s_col = s_col.push(text("Downloads").size(12.5).color(p.text));
-            s_col = s_col.push(
-                row![
-                    text("Max concurrent").size(12.0).color(p.muted).width(Length::Fill),
-                    pick_list(
-                        dl_conc_opts,
-                        Some(self.dl_max_concurrent.clamp(1, 6)),
-                        Message::DlMaxConcurrentChanged,
-                    )
-                    .text_size(12.0)
-                    .padding(Padding::from([4, 10]))
-                    .width(72)
-                    .style(theme::pick_style(p))
-                    .menu_style(theme::menu_style(p)),
-                ]
-                .align_y(Alignment::Center),
-            );
-            s_col = s_col.push(
-                row![
-                    text("Speed limit").size(12.0).color(p.muted).width(Length::Fill),
-                    pick_list(
-                        speed_opts,
-                        Some(speed_label.to_string()),
-                        Message::DlSpeedLimitChanged,
-                    )
-                    .text_size(12.0)
-                    .padding(Padding::from([4, 10]))
-                    .width(120)
-                    .style(theme::pick_style(p))
-                    .menu_style(theme::menu_style(p)),
-                ]
-                .align_y(Alignment::Center),
-            );
-            s_col = s_col.push(
-                checkbox(self.dl_embed_metadata)
-                    .label("Embed metadata & thumbnail (yt-dlp + FFmpeg)")
-                    .on_toggle(Message::ToggleDlEmbedMetadata)
-                    .style(theme::checkbox_style(p))
-                    .text_size(12.0),
-            );
-            s_col = s_col.push(
-                checkbox(self.dl_embed_subs)
-                    .label("Embed EN/VI subtitles when available")
-                    .on_toggle(Message::ToggleDlEmbedSubs)
-                    .style(theme::checkbox_style(p))
-                    .text_size(12.0),
-            );
-
-            // Converter
-            s_col = s_col.push(container(space::horizontal()).height(1).width(Length::Fill).style(theme::divider_style(p)));
-            s_col = s_col.push(text("Converter").size(12.5).color(p.text));
-            s_col = s_col.push(
-                row![
-                    text("Quality preset").size(12.0).color(p.muted).width(Length::Fill),
-                    pick_list(
-                        preset_opts,
-                        Some(cur_preset.to_string()),
-                        Message::ConvPresetChanged,
-                    )
-                    .text_size(12.0)
-                    .padding(Padding::from([4, 10]))
-                    .width(120)
-                    .style(theme::pick_style(p))
-                    .menu_style(theme::menu_style(p)),
-                ]
-                .align_y(Alignment::Center),
-            );
-            s_col = s_col.push(
-                row![
-                    text("Max concurrent").size(12.0).color(p.muted).width(Length::Fill),
-                    pick_list(
-                        conv_conc_opts,
-                        Some(self.conv_max_concurrent.clamp(1, 4)),
-                        Message::ConvMaxConcurrentChanged,
-                    )
-                    .text_size(12.0)
-                    .padding(Padding::from([4, 10]))
-                    .width(72)
-                    .style(theme::pick_style(p))
-                    .menu_style(theme::menu_style(p)),
-                ]
-                .align_y(Alignment::Center),
-            );
-            s_col = s_col.push(
-                checkbox(self.conv_hw_accel)
-                    .label("Use GPU H.264 acceleration (auto CPU fallback)")
-                    .on_toggle(Message::ToggleConvHwAccel)
-                    .style(theme::checkbox_style(p))
-                    .text_size(12.0),
-            );
-
-            // Engines & Storage
-            s_col = s_col.push(container(space::horizontal()).height(1).width(Length::Fill).style(theme::divider_style(p)));
-            s_col = s_col.push(text("Engines & Storage").size(12.5).color(p.text));
-            if self.settings_sizes.is_empty() {
-                s_col = s_col.push(text("Measuring disk usage...").size(11.5).color(p.muted));
-            } else {
-                let ai_action_ok =
-                    !self.image_ws.is_installing_ai() && !self.image_ws.is_busy();
-                for (name, status, sz) in &self.settings_sizes {
-                    let installed = status == "Installed";
-                    let mut erow = row![
-                        text(name.as_str()).size(12.0).color(p.text).width(Length::Fill),
-                        text(if *sz > 0 {
-                            format!("{} · {}", status, format_bytes(*sz))
-                        } else {
-                            status.clone()
-                        })
-                        .size(11.0)
-                        .color(if installed { p.success } else { p.muted }),
-                    ]
-                    .spacing(8)
-                    .align_y(Alignment::Center);
-                    match name.as_str() {
-                        "LibreOffice" => {
-                            erow = erow.push(
-                                button(text(if installed { "Repair" } else { "Install" }).size(10.5))
-                                    .on_press_maybe(
-                                        self.installing_tool
-                                            .is_none()
-                                            .then(|| Message::InstallEngine("LibreOffice".into())),
-                                    )
-                                    .padding(Padding::from([3, 8]))
-                                    .style(theme::secondary_btn_style(p)),
-                            );
-                        }
-                        "FFmpeg" => {
-                            erow = erow.push(
-                                button(text(if installed { "Repair" } else { "Install" }).size(10.5))
-                                    .on_press_maybe(
-                                        self.installing_tool
-                                            .is_none()
-                                            .then(|| Message::InstallEngine("FFmpeg".into())),
-                                    )
-                                    .padding(Padding::from([3, 8]))
-                                    .style(theme::secondary_btn_style(p)),
-                            );
-                        }
-                        "Remove BG AI" => {
-                            erow = erow.push(
-                                button(text(if installed { "Repair" } else { "Install" }).size(10.5))
-                                    .on_press_maybe(ai_action_ok.then(|| {
-                                        Message::SettingsInstallAi(if installed {
-                                            "Repair Remove Background".into()
-                                        } else {
-                                            "Remove Background".into()
-                                        })
-                                    }))
-                                    .padding(Padding::from([3, 8]))
-                                    .style(theme::secondary_btn_style(p)),
-                            );
-                        }
-                        "Upscale AI" => {
-                            erow = erow.push(
-                                button(text(if installed { "Repair" } else { "Install" }).size(10.5))
-                                    .on_press_maybe(ai_action_ok.then(|| {
-                                        Message::SettingsInstallAi("Upscale AI".into())
-                                    }))
-                                    .padding(Padding::from([3, 8]))
-                                    .style(theme::secondary_btn_style(p)),
-                            );
-                        }
-                        _ => {}
-                    }
-                    s_col = s_col.push(erow);
-                }
-                let has_ai = self
-                    .settings_sizes
-                    .iter()
-                    .any(|(n, _, sz)| (n == "Remove BG AI" || n == "Upscale AI") && *sz > 0);
-                if has_ai {
-                    s_col = s_col.push(
-                        row![
-                            space::horizontal(),
-                            button(text("Uninstall AI Models").size(11.0).color(p.error_fg))
-                                .on_press_maybe(
-                                    ai_action_ok.then_some(Message::SettingsUninstallAi),
-                                )
-                                .padding(Padding::from([4, 10]))
-                                .style(theme::secondary_btn_style(p)),
-                        ]
-                        .width(Length::Fill),
-                    );
-                }
-            }
-
-            let modal_col = column![
-                row![
-                    icons::settings(15.0, p.text),
-                    text("Settings").size(14.5).color(p.text).width(Length::Fill),
-                    button(icons::close(12.0, p.muted))
-                        .on_press(Message::CloseSettings)
-                        .padding(Padding::from([4, 6]))
-                        .style(theme::ghost_btn_style(p)),
-                ]
-                .spacing(8)
-                .align_y(Alignment::Center),
-                container(
-                    scrollable(s_col)
-                        .height(Length::Shrink)
-                        .direction(theme::hidden_scroll_dir())
-                        .style(theme::scroll_style(p)),
-                )
-                .max_height((self.viewport_height - 140.0).clamp(240.0, 520.0))
-                .width(Length::Fill),
-            ]
-            .spacing(12)
-            .width(Length::Fill);
-
-            let dialog = opaque(
-                mouse_area(
-                    container(modal_col)
-                        .width(Length::Fixed(460.0))
-                        .padding(Padding::from([16, 18]))
-                        .style(theme::card_style(p)),
-                )
-                .on_press(Message::Noop),
-            );
-            let centered = container(dialog)
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .center_x(Length::Fill)
-                .center_y(Length::Fill);
-
-            stack![blocked_base, scrim, centered]
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .into()
         } else {
             base_layout.into()
         }
     }
 
+    fn view_settings(&self, p: theme::Palette, _content_w: f32) -> Element<'_, Message> {
+        let lang = self.lang;
+        let header = row![
+            icons::settings(17.0, p.text),
+            text(lang.pick("Settings", "Cài đặt")).size(17.0).color(p.text),
+            space::horizontal(),
+            button(text(lang.pick("Back", "Quay lại")).size(11.5))
+                .on_press(Message::CloseSettings)
+                .padding(Padding::from([5, 11]))
+                .style(theme::secondary_btn_style(p)),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+
+        let tabs = row![
+            button(text(lang.pick("General", "Chung")).size(12.0))
+                .on_press(Message::SelectSettingsTab(SettingsTab::General))
+                .padding(Padding::from([6, 13]))
+                .style(theme::filter_btn_style(
+                    p,
+                    self.settings_tab == SettingsTab::General,
+                )),
+            button(text(lang.pick("Downloads & Convert", "Tải & Chuyển đổi")).size(12.0))
+                .on_press(Message::SelectSettingsTab(SettingsTab::Transfers))
+                .padding(Padding::from([6, 13]))
+                .style(theme::filter_btn_style(
+                    p,
+                    self.settings_tab == SettingsTab::Transfers,
+                )),
+            button(text(lang.pick("Accounts", "Tài khoản")).size(12.0))
+                .on_press(Message::SelectSettingsTab(SettingsTab::Accounts))
+                .padding(Padding::from([6, 13]))
+                .style(theme::filter_btn_style(
+                    p,
+                    self.settings_tab == SettingsTab::Accounts,
+                )),
+            button(text(lang.pick("Tools & Updates", "Công cụ & Cập nhật")).size(12.0))
+                .on_press(Message::SelectSettingsTab(SettingsTab::Tools))
+                .padding(Padding::from([6, 13]))
+                .style(theme::filter_btn_style(
+                    p,
+                    self.settings_tab == SettingsTab::Tools,
+                )),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center);
+
+        let mut panel = Column::new().spacing(14).width(Length::Fill);
+
+        match self.settings_tab {
+            SettingsTab::General => {
+                let theme_opts = vec![
+                    lang.pick("System", "Theo máy").to_string(),
+                    lang.pick("Dark", "Tối").to_string(),
+                    lang.pick("Light", "Sáng").to_string(),
+                ];
+                let cur_theme = match self.theme_mode.as_str() {
+                    "system" => lang.pick("System", "Theo máy"),
+                    "light" => lang.pick("Light", "Sáng"),
+                    _ => lang.pick("Dark", "Tối"),
+                }
+                .to_string();
+
+                let lang_opts = vec!["English".to_string(), "Tiếng Việt".to_string()];
+                let cur_lang = self.lang.label().to_string();
+
+                let appear_card = container(
+                    column![
+                        text(lang.pick("Appearance & Language", "Giao diện & Ngôn ngữ"))
+                            .size(13.0)
+                            .color(p.text),
+                        row![
+                            text(lang.pick("Theme", "Chế độ sáng / tối"))
+                                .size(12.5)
+                                .color(p.muted)
+                                .width(Length::Fill),
+                            pick_list(theme_opts, Some(cur_theme), Message::ThemeModeChanged)
+                                .text_size(12.0)
+                                .padding(Padding::from([5, 10]))
+                                .width(150)
+                                .style(theme::pick_style(p))
+                                .menu_style(theme::menu_style(p)),
+                        ]
+                        .align_y(Alignment::Center),
+                        row![
+                            text(lang.pick("Language", "Ngôn ngữ"))
+                                .size(12.5)
+                                .color(p.muted)
+                                .width(Length::Fill),
+                            pick_list(lang_opts, Some(cur_lang), Message::LanguageChanged)
+                                .text_size(12.0)
+                                .padding(Padding::from([5, 10]))
+                                .width(150)
+                                .style(theme::pick_style(p))
+                                .menu_style(theme::menu_style(p)),
+                        ]
+                        .align_y(Alignment::Center),
+                    ]
+                    .spacing(12)
+                    .width(Length::Fill),
+                )
+                .padding(16)
+                .width(Length::Fill)
+                .style(theme::card_style(p));
+
+                let folder_card = container(
+                    column![
+                        text(lang.pick("Output Folder", "Thư mục lưu"))
+                            .size(13.0)
+                            .color(p.text),
+                        row![
+                            text(self.download_dir.as_str())
+                                .size(12.0)
+                                .color(p.muted)
+                                .wrapping(text::Wrapping::WordOrGlyph)
+                                .width(Length::Fill),
+                            button(text(lang.pick("Open folder", "Mở thư mục")).size(11.5))
+                                .on_press(Message::OpenPath(self.download_dir.clone()))
+                                .padding(Padding::from([6, 11]))
+                                .style(theme::secondary_btn_style(p)),
+                            button(text(lang.pick("Change folder", "Đổi thư mục")).size(11.5))
+                                .on_press_maybe(
+                                    (!self.dir_picking).then_some(Message::PickDownloadDir),
+                                )
+                                .padding(Padding::from([6, 11]))
+                                .style(theme::secondary_btn_style(p)),
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center),
+                        checkbox(self.save_next_to_source)
+                            .label(lang.pick(
+                                "Save converted & edited files next to source",
+                                "Lưu tệp chuyển đổi / chỉnh sửa cạnh tệp gốc",
+                            ))
+                            .on_toggle(Message::ToggleSaveNextToSource)
+                            .style(theme::checkbox_style(p))
+                            .text_size(12.0),
+                    ]
+                    .spacing(10)
+                    .width(Length::Fill),
+                )
+                .padding(16)
+                .width(Length::Fill)
+                .style(theme::card_style(p));
+
+                let sys_card = container(
+                    column![
+                        text(lang.pick("Startup & Tray", "Khởi động & Khay hệ thống"))
+                            .size(13.0)
+                            .color(p.text),
+                        checkbox(self.start_with_windows)
+                            .label(lang.pick(
+                                "Start with Windows (minimized to tray)",
+                                "Khởi động cùng Windows (ẩn ở khay hệ thống)",
+                            ))
+                            .on_toggle(Message::ToggleStartWithWindows)
+                            .style(theme::checkbox_style(p))
+                            .text_size(12.0),
+                        checkbox(self.close_to_tray)
+                            .label(lang.pick(
+                                "Close button hides to system tray",
+                                "Nút đóng thu gọn vào khay hệ thống",
+                            ))
+                            .on_toggle(Message::ToggleCloseToTray)
+                            .style(theme::checkbox_style(p))
+                            .text_size(12.0),
+                    ]
+                    .spacing(10)
+                    .width(Length::Fill),
+                )
+                .padding(16)
+                .width(Length::Fill)
+                .style(theme::card_style(p));
+
+                panel = panel.push(appear_card).push(folder_card).push(sys_card);
+            }
+            SettingsTab::Transfers => {
+                let speed_label = match self.dl_speed_limit_kbs {
+                    1024 => "1 MB/s",
+                    5120 => "5 MB/s",
+                    10240 => "10 MB/s",
+                    25600 => "25 MB/s",
+                    _ => "Unlimited",
+                };
+                let speed_opts: Vec<String> =
+                    ["Unlimited", "1 MB/s", "5 MB/s", "10 MB/s", "25 MB/s"]
+                        .iter()
+                        .map(|s| s.to_string())
+                        .collect();
+                let dl_conc_opts: Vec<u8> = (1..=6).collect();
+                let conv_conc_opts: Vec<u8> = (1..=4).collect();
+                let preset_opts: Vec<String> = ["Lossless", "Balanced", "Small"]
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect();
+                let cur_preset = match self.conv_preset.as_str() {
+                    "balanced" => "Balanced",
+                    "small" => "Small",
+                    _ => "Lossless",
+                };
+
+                let dl_card = container(
+                    column![
+                        text(lang.pick("Download Manager", "Download Manager"))
+                            .size(13.0)
+                            .color(p.text),
+                        row![
+                            text(lang.pick("Max concurrent downloads", "Số lượt tải đồng thời"))
+                                .size(12.5)
+                                .color(p.muted)
+                                .width(Length::Fill),
+                            pick_list(
+                                dl_conc_opts,
+                                Some(self.dl_max_concurrent.clamp(1, 6)),
+                                Message::DlMaxConcurrentChanged,
+                            )
+                            .text_size(12.0)
+                            .padding(Padding::from([5, 10]))
+                            .width(80)
+                            .style(theme::pick_style(p))
+                            .menu_style(theme::menu_style(p)),
+                        ]
+                        .align_y(Alignment::Center),
+                        row![
+                            text(lang.pick("Speed limit", "Giới hạn tốc độ"))
+                                .size(12.5)
+                                .color(p.muted)
+                                .width(Length::Fill),
+                            pick_list(
+                                speed_opts,
+                                Some(speed_label.to_string()),
+                                Message::DlSpeedLimitChanged,
+                            )
+                            .text_size(12.0)
+                            .padding(Padding::from([5, 10]))
+                            .width(130)
+                            .style(theme::pick_style(p))
+                            .menu_style(theme::menu_style(p)),
+                        ]
+                        .align_y(Alignment::Center),
+                        checkbox(self.dl_embed_metadata)
+                            .label(lang.pick(
+                                "Embed metadata & thumbnail (yt-dlp + FFmpeg)",
+                                "Nhúng metadata & ảnh bìa (yt-dlp + FFmpeg)",
+                            ))
+                            .on_toggle(Message::ToggleDlEmbedMetadata)
+                            .style(theme::checkbox_style(p))
+                            .text_size(12.0),
+                        checkbox(self.dl_embed_subs)
+                            .label(lang.pick(
+                                "Embed EN/VI subtitles when available",
+                                "Nhúng phụ đề EN/VI nếu có",
+                            ))
+                            .on_toggle(Message::ToggleDlEmbedSubs)
+                            .style(theme::checkbox_style(p))
+                            .text_size(12.0),
+                    ]
+                    .spacing(12)
+                    .width(Length::Fill),
+                )
+                .padding(16)
+                .width(Length::Fill)
+                .style(theme::card_style(p));
+
+                let conv_card = container(
+                    column![
+                        text(lang.pick("Converter", "Chuyển đổi tệp"))
+                            .size(13.0)
+                            .color(p.text),
+                        row![
+                            text(lang.pick("Quality preset", "Chất lượng mặc định"))
+                                .size(12.5)
+                                .color(p.muted)
+                                .width(Length::Fill),
+                            pick_list(
+                                preset_opts,
+                                Some(cur_preset.to_string()),
+                                Message::ConvPresetChanged,
+                            )
+                            .text_size(12.0)
+                            .padding(Padding::from([5, 10]))
+                            .width(130)
+                            .style(theme::pick_style(p))
+                            .menu_style(theme::menu_style(p)),
+                        ]
+                        .align_y(Alignment::Center),
+                        row![
+                            text(lang.pick("Max concurrent jobs", "Số tệp xử lý đồng thời"))
+                                .size(12.5)
+                                .color(p.muted)
+                                .width(Length::Fill),
+                            pick_list(
+                                conv_conc_opts,
+                                Some(self.conv_max_concurrent.clamp(1, 4)),
+                                Message::ConvMaxConcurrentChanged,
+                            )
+                            .text_size(12.0)
+                            .padding(Padding::from([5, 10]))
+                            .width(80)
+                            .style(theme::pick_style(p))
+                            .menu_style(theme::menu_style(p)),
+                        ]
+                        .align_y(Alignment::Center),
+                        checkbox(self.conv_hw_accel)
+                            .label(lang.pick(
+                                "Use GPU H.264 acceleration (auto CPU fallback)",
+                                "Tăng tốc GPU H.264 (tự chuyển CPU nếu cần)",
+                            ))
+                            .on_toggle(Message::ToggleConvHwAccel)
+                            .style(theme::checkbox_style(p))
+                            .text_size(12.0),
+                    ]
+                    .spacing(12)
+                    .width(Length::Fill),
+                )
+                .padding(16)
+                .width(Length::Fill)
+                .style(theme::card_style(p));
+
+                panel = panel.push(dl_card).push(conv_card);
+            }
+            SettingsTab::Accounts => {
+                let mut list_col = Column::new().spacing(8).width(Length::Fill);
+                if self.signed_in_sites.is_empty() {
+                    list_col = list_col.push(
+                        text(lang.pick("No active sign-ins.", "Chưa đăng nhập trang nào."))
+                            .size(12.0)
+                            .color(p.muted),
+                    );
+                } else {
+                    for site in &self.signed_in_sites {
+                        list_col = list_col.push(
+                            row![
+                                icons::cookie(14.0, p.text),
+                                text(site.label.as_str())
+                                    .size(12.5)
+                                    .color(p.text)
+                                    .width(Length::Fill),
+                                button(
+                                    text(lang.pick("Sign out", "Đăng xuất"))
+                                        .size(11.5)
+                                        .color(p.error_fg),
+                                )
+                                .on_press_maybe(
+                                    (!self.cookie_op_busy)
+                                        .then_some(Message::SignOutSite(site.key.clone())),
+                                )
+                                .padding(Padding::from([4, 10]))
+                                .style(theme::secondary_btn_style(p)),
+                            ]
+                            .spacing(8)
+                            .align_y(Alignment::Center),
+                        );
+                    }
+                    list_col = list_col.push(
+                        row![
+                            space::horizontal(),
+                            button(
+                                text(lang.pick("Sign out all", "Đăng xuất tất cả"))
+                                    .size(11.5)
+                                    .color(p.error_fg),
+                            )
+                            .on_press_maybe(
+                                (!self.cookie_op_busy).then_some(Message::SignOutAllSites),
+                            )
+                            .padding(Padding::from([5, 11]))
+                            .style(theme::secondary_btn_style(p)),
+                        ]
+                        .width(Length::Fill),
+                    );
+                }
+
+                let quick_sites = [
+                    ("Pixiv", "https://www.pixiv.net/"),
+                    ("X / Twitter", "https://x.com/"),
+                    ("TikTok", "https://www.tiktok.com/"),
+                    ("Instagram", "https://www.instagram.com/"),
+                    ("Reddit", "https://www.reddit.com/"),
+                    ("YouTube", "https://www.youtube.com/"),
+                    ("Google Drive", "https://drive.google.com/"),
+                ];
+                let mut site_pills = row![].spacing(6).align_y(Alignment::Center);
+                for (label, url) in quick_sites {
+                    let u = url.to_string();
+                    site_pills = site_pills.push(
+                        button(text(label).size(11.5))
+                            .on_press_maybe(
+                                (!self.signin_active && !self.cookie_op_busy)
+                                    .then_some(Message::OpenSignIn(u)),
+                            )
+                            .padding(Padding::from([5, 11]))
+                            .style(theme::secondary_btn_style(p)),
+                    );
+                }
+
+                let accounts_card = container(
+                    column![
+                        text(lang.pick("Signed-in Accounts", "Tài khoản đã đăng nhập"))
+                            .size(13.0)
+                            .color(p.text),
+                        list_col,
+                    ]
+                    .spacing(12)
+                    .width(Length::Fill),
+                )
+                .padding(16)
+                .width(Length::Fill)
+                .style(theme::card_style(p));
+
+                let sign_card = container(
+                    column![
+                        text(lang.pick("Sign in to…", "Đăng nhập trang…"))
+                            .size(13.0)
+                            .color(p.text),
+                        text(lang.pick(
+                            "Sessions are stored locally for login-required links.",
+                            "Phiên đăng nhập lưu cục bộ để tải link yêu cầu tài khoản.",
+                        ))
+                        .size(11.5)
+                        .color(p.muted),
+                        site_pills.wrap().vertical_spacing(6),
+                    ]
+                    .spacing(10)
+                    .width(Length::Fill),
+                )
+                .padding(16)
+                .width(Length::Fill)
+                .style(theme::card_style(p));
+
+                panel = panel.push(accounts_card).push(sign_card);
+            }
+            SettingsTab::Tools => {
+                let upd_status = if let Some(info) = &self.update_available {
+                    format!(
+                        "{}: {}",
+                        lang.pick("New version available", "Có bản mới"),
+                        info.tag_name
+                    )
+                } else if let Some((tip, _)) = &self.update_flash {
+                    tip.clone()
+                } else if self.update_checking {
+                    lang.pick("Checking for updates…", "Đang kiểm tra cập nhật…").into()
+                } else {
+                    lang.pick("Up to date", "Đã là bản mới nhất").into()
+                };
+                let mut upd_row = row![
+                    column![
+                        text(format!("Hustfy v{}", updater::CURRENT_VERSION))
+                            .size(13.5)
+                            .color(p.text),
+                        text(upd_status).size(11.5).color(
+                            if self.update_available.is_some() {
+                                p.success
+                            } else {
+                                p.muted
+                            }
+                        ),
+                    ]
+                    .spacing(2)
+                    .width(Length::Fill),
+                    button(text(lang.pick("Check updates", "Kiểm tra cập nhật")).size(11.5))
+                        .on_press_maybe(
+                            (!self.update_checking && self.update_installing.is_none())
+                                .then_some(Message::CheckForUpdate),
+                        )
+                        .padding(Padding::from([6, 12]))
+                        .style(theme::secondary_btn_style(p)),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center);
+                if let Some(info) = &self.update_available {
+                    if self.update_installing.is_none() {
+                        upd_row = upd_row.push(
+                            button(
+                                text(format!(
+                                    "{} {}",
+                                    lang.pick("Update to", "Cập nhật"),
+                                    info.tag_name
+                                ))
+                                .size(11.5),
+                            )
+                            .on_press(Message::InstallUpdate)
+                            .padding(Padding::from([6, 12]))
+                            .style(theme::primary_btn_style(p)),
+                        );
+                    }
+                }
+                let version_card = container(upd_row)
+                    .padding(16)
+                    .width(Length::Fill)
+                    .style(theme::card_style(p));
+
+                let mut eng_col = Column::new().spacing(10).width(Length::Fill);
+                eng_col = eng_col.push(
+                    text(lang.pick("Engines & Storage", "Công cụ & Dung lượng"))
+                        .size(13.0)
+                        .color(p.text),
+                );
+                if self.settings_sizes.is_empty() {
+                    eng_col = eng_col.push(
+                        text(lang.pick("Measuring disk usage…", "Đang đo dung lượng…"))
+                            .size(11.5)
+                            .color(p.muted),
+                    );
+                } else {
+                    let ai_action_ok =
+                        !self.image_ws.is_installing_ai() && !self.image_ws.is_busy();
+                    for (name, status, sz) in &self.settings_sizes {
+                        let installed = status == "Installed";
+                        let st_label = if installed {
+                            lang.pick("Installed", "Đã cài")
+                        } else {
+                            lang.pick("Not installed", "Chưa cài")
+                        };
+                        let mut erow = row![
+                            text(name.as_str())
+                                .size(12.5)
+                                .color(p.text)
+                                .width(Length::Fill),
+                            text(if *sz > 0 {
+                                format!("{} · {}", st_label, format_bytes(*sz))
+                            } else {
+                                st_label.to_string()
+                            })
+                            .size(11.5)
+                            .color(if installed { p.success } else { p.muted }),
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center);
+                        let btn_lbl = if installed {
+                            lang.pick("Repair", "Sửa")
+                        } else {
+                            lang.pick("Install", "Cài đặt")
+                        };
+                        match name.as_str() {
+                            "LibreOffice" => {
+                                erow = erow.push(
+                                    button(text(btn_lbl).size(11.0))
+                                        .on_press_maybe(
+                                            self.installing_tool
+                                                .is_none()
+                                                .then(|| Message::InstallEngine("LibreOffice".into())),
+                                        )
+                                        .padding(Padding::from([4, 9]))
+                                        .style(theme::secondary_btn_style(p)),
+                                );
+                            }
+                            "FFmpeg" => {
+                                erow = erow.push(
+                                    button(text(btn_lbl).size(11.0))
+                                        .on_press_maybe(
+                                            self.installing_tool
+                                                .is_none()
+                                                .then(|| Message::InstallEngine("FFmpeg".into())),
+                                        )
+                                        .padding(Padding::from([4, 9]))
+                                        .style(theme::secondary_btn_style(p)),
+                                );
+                            }
+                            "Remove BG AI" => {
+                                erow = erow.push(
+                                    button(text(btn_lbl).size(11.0))
+                                        .on_press_maybe(ai_action_ok.then(|| {
+                                            Message::SettingsInstallAi(if installed {
+                                                "Repair Remove Background".into()
+                                            } else {
+                                                "Remove Background".into()
+                                            })
+                                        }))
+                                        .padding(Padding::from([4, 9]))
+                                        .style(theme::secondary_btn_style(p)),
+                                );
+                            }
+                            "Upscale AI" => {
+                                erow = erow.push(
+                                    button(text(btn_lbl).size(11.0))
+                                        .on_press_maybe(ai_action_ok.then(|| {
+                                            Message::SettingsInstallAi("Upscale AI".into())
+                                        }))
+                                        .padding(Padding::from([4, 9]))
+                                        .style(theme::secondary_btn_style(p)),
+                                );
+                            }
+                            _ => {}
+                        }
+                        eng_col = eng_col.push(erow);
+                    }
+                    let has_ai = self
+                        .settings_sizes
+                        .iter()
+                        .any(|(n, _, sz)| (n == "Remove BG AI" || n == "Upscale AI") && *sz > 0);
+                    if has_ai {
+                        eng_col = eng_col.push(
+                            row![
+                                space::horizontal(),
+                                button(
+                                    text(lang.pick("Uninstall AI Models", "Gỡ mô hình AI"))
+                                        .size(11.0)
+                                        .color(p.error_fg),
+                                )
+                                .on_press_maybe(
+                                    ai_action_ok.then_some(Message::SettingsUninstallAi),
+                                )
+                                .padding(Padding::from([4, 10]))
+                                .style(theme::secondary_btn_style(p)),
+                            ]
+                            .width(Length::Fill),
+                        );
+                    }
+                }
+                let engines_card = container(eng_col)
+                    .padding(16)
+                    .width(Length::Fill)
+                    .style(theme::card_style(p));
+
+                let temp_label = match (&self.temp_cleared_note, self.temp_size_bytes) {
+                    (Some(note), Some(b)) => format!("{} ({})", format_bytes(b), note),
+                    (Some(note), None) => note.clone(),
+                    (None, Some(b)) => format_bytes(b),
+                    (None, None) => lang.pick("Measuring…", "Đang đo…").into(),
+                };
+                let reset_controls: Element<'_, Message> = if self.reset_confirm_active {
+                    row![
+                        button(
+                            text(lang.pick("Confirm reset", "Xác nhận"))
+                                .size(11.5)
+                                .color(p.error_fg),
+                        )
+                        .on_press(Message::ConfirmResetSettings)
+                        .padding(Padding::from([5, 11]))
+                        .style(theme::secondary_btn_style(p)),
+                        button(text(lang.pick("Cancel", "Hủy")).size(11.5))
+                            .on_press(Message::CancelResetSettings)
+                            .padding(Padding::from([5, 10]))
+                            .style(theme::ghost_btn_style(p)),
+                    ]
+                    .spacing(6)
+                    .into()
+                } else {
+                    button(
+                        text(lang.pick("Reset to defaults", "Đặt lại mặc định"))
+                            .size(11.5)
+                            .color(p.error_fg),
+                    )
+                    .on_press(Message::RequestResetSettings)
+                    .padding(Padding::from([6, 12]))
+                    .style(theme::secondary_btn_style(p))
+                    .into()
+                };
+                let maint_card = container(
+                    column![
+                        text(lang.pick("Maintenance", "Bảo trì"))
+                            .size(13.0)
+                            .color(p.text),
+                        row![
+                            column![
+                                text(lang.pick("Temporary files", "Bộ nhớ tạm"))
+                                    .size(12.5)
+                                    .color(p.text),
+                                text(temp_label).size(11.5).color(p.muted),
+                            ]
+                            .spacing(2)
+                            .width(Length::Fill),
+                            button(
+                                text(if self.temp_clearing {
+                                    lang.pick("Clearing…", "Đang dọn…")
+                                } else {
+                                    lang.pick("Clear temp", "Dọn tạm")
+                                })
+                                .size(11.5),
+                            )
+                            .on_press_maybe(
+                                (!self.temp_clearing).then_some(Message::ClearTempFiles),
+                            )
+                            .padding(Padding::from([6, 12]))
+                            .style(theme::secondary_btn_style(p)),
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center),
+                        container(space::horizontal())
+                            .height(1)
+                            .width(Length::Fill)
+                            .style(theme::divider_style(p)),
+                        row![
+                            column![
+                                text(lang.pick("Reset settings", "Đặt lại cài đặt"))
+                                    .size(12.5)
+                                    .color(p.text),
+                                text(lang.pick(
+                                    "Restore default theme, language, and limits.",
+                                    "Đưa giao diện, ngôn ngữ và giới hạn về mặc định.",
+                                ))
+                                .size(11.5)
+                                .color(p.muted),
+                            ]
+                            .spacing(2)
+                            .width(Length::Fill),
+                            reset_controls,
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center),
+                    ]
+                    .spacing(12)
+                    .width(Length::Fill),
+                )
+                .padding(16)
+                .width(Length::Fill)
+                .style(theme::card_style(p));
+
+                panel = panel
+                    .push(version_card)
+                    .push(engines_card)
+                    .push(maint_card);
+            }
+        }
+
+        column![
+            header,
+            tabs.wrap().vertical_spacing(6),
+            scrollable(panel)
+                .height(Length::Fill)
+                .direction(theme::hidden_scroll_dir())
+                .style(theme::scroll_style(p)),
+        ]
+        .spacing(14)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
+    }
+
     fn view_sidebar(&self, p: theme::Palette) -> Element<'_, Message> {
+        let lang = self.lang;
         let active_dl = self
             .downloads
             .iter()
@@ -3437,122 +3999,18 @@ impl App {
             .count();
         let job_count = self.jobs.len();
 
-        // 3 compact utility icons beside the logo: Theme, Check Update, Shared Folder
-        let theme_icon_btn = icon_tooltip(
-            button(if self.dark {
-                icons::sun(14.0, p.muted)
-            } else {
-                icons::moon(14.0, p.muted)
-            })
-            .on_press(Message::ToggleTheme)
-            .padding(Padding::from([6, 6]))
-            .style(theme::ghost_btn_style(p)),
-            if self.dark {
-                "Light mode"
-            } else {
-                "Dark mode"
-            },
-            p,
-            tooltip::Position::Bottom,
-        );
-
-        let update_has_new = self.update_available.is_some();
-        let update_flashing = !update_has_new && self.update_flash.is_some();
-        let update_tip = if let Some(info) = &self.update_available {
-            format!("Update to {}", info.tag_name)
-        } else if let Some((tip, _)) = &self.update_flash {
-            tip.clone()
-        } else if self.update_checking {
-            "Checking for updates...".into()
-        } else {
-            format!("Check update (v{})", updater::CURRENT_VERSION)
-        };
-        let update_icon = if update_flashing {
-            icons::check(14.0, p.success)
-        } else {
-            icons::refresh(
-                14.0,
-                if update_has_new {
-                    p.primary_fg
-                } else {
-                    p.muted
-                },
-            )
-        };
-        let update_btn_el = button(update_icon)
-            .on_press_maybe(if self.update_installing.is_some() || self.update_checking {
-                None
-            } else if update_has_new {
-                Some(Message::InstallUpdate)
-            } else {
-                Some(Message::CheckForUpdate)
-            })
-            .padding(Padding::from([6, 6]));
-        let update_btn_styled: Element<'_, Message> = if update_has_new {
-            update_btn_el.style(theme::primary_btn_style(p)).into()
-        } else {
-            update_btn_el.style(theme::ghost_btn_style(p)).into()
-        };
-        let update_icon_btn = icon_tooltip(update_btn_styled, update_tip, p, tooltip::Position::Bottom);
-
-        let folder_icon_btn = icon_tooltip(
-            button(icons::folder(14.0, p.muted))
-                .on_press(Message::PickDownloadDir)
-                .padding(Padding::from([5, 5]))
-                .style(theme::ghost_btn_style(p)),
-            format!("Save folder: {}", self.download_dir),
-            p,
-            tooltip::Position::Bottom,
-        );
-
-        let cookie_count = self.signed_in_sites.len();
-        let cookie_tip = if cookie_count > 0 {
-            format!("Signed-in accounts ({})", cookie_count)
-        } else {
-            "Signed-in accounts".into()
-        };
-        let cookie_icon_btn = icon_tooltip(
-            button(icons::cookie(
-                14.0,
-                if cookie_count > 0 { p.text } else { p.muted },
-            ))
-            .on_press(Message::OpenCookieManager)
-            .padding(Padding::from([5, 5]))
-            .style(theme::ghost_btn_style(p)),
-            cookie_tip,
-            p,
-            tooltip::Position::Bottom,
-        );
-
-        let settings_icon_btn = icon_tooltip(
-            button(icons::settings(14.0, p.muted))
-                .on_press(Message::OpenSettings)
-                .padding(Padding::from([5, 5]))
-                .style(theme::ghost_btn_style(p)),
-            "Settings",
-            p,
-            tooltip::Position::Bottom,
-        );
-
-        let top_bar = row![
-            text("WORKSPACE").size(11.5).color(p.muted),
-            space::horizontal(),
-            theme_icon_btn,
-            update_icon_btn,
-            folder_icon_btn,
-            cookie_icon_btn,
-            settings_icon_btn,
-        ]
-        .spacing(1)
-        .align_y(Alignment::Center);
+        let top_bar = row![text("WORKSPACE").size(11.5).color(p.muted)]
+            .padding(Padding::from([2, 6]))
+            .align_y(Alignment::Center);
 
         fn nav_item<'a>(
             current: Route,
             p: theme::Palette,
-            label: &'static str,
+            label: &'a str,
             route: Route,
             icon_el: Element<'a, Message>,
             badge: Option<usize>,
+            update_dot: bool,
         ) -> Element<'a, Message> {
             let active = current == route;
             let mut content = row![icon_el, text(label).size(13)]
@@ -3560,7 +4018,11 @@ impl App {
                 .align_y(Alignment::Center)
                 .width(Length::Fill);
 
-            if let Some(n) = badge.filter(|v| *v > 0) {
+            if update_dot {
+                content = content.push(space::horizontal()).push(
+                    text("•").size(16.0).color(p.success),
+                );
+            } else if let Some(n) = badge.filter(|v| *v > 0) {
                 content = content.push(space::horizontal()).push(
                     container(text(n.to_string()).size(11).color(p.muted))
                         .padding(Padding::from([1, 6]))
@@ -3603,6 +4065,15 @@ impl App {
             },
         )
         .into();
+        let settings_icon = icons::settings(
+            15.0,
+            if self.route == Route::Settings {
+                p.text
+            } else {
+                p.muted
+            },
+        )
+        .into();
 
         let mut col = column![
             top_bar,
@@ -3613,23 +4084,26 @@ impl App {
                 "Download Manager",
                 Route::Downloads,
                 dl_icon,
-                Some(active_dl)
+                Some(active_dl),
+                false,
             ),
             nav_item(
                 self.route,
                 p,
-                "Convert",
+                lang.pick("Convert", "Chuyển đổi"),
                 Route::Converter,
                 conv_icon,
-                Some(job_count)
+                Some(job_count),
+                false,
             ),
             nav_item(
                 self.route,
                 p,
-                "Image",
+                lang.pick("Image", "Ảnh"),
                 Route::Image,
                 img_icon,
-                None
+                None,
+                false,
             ),
             space::vertical().height(Length::Fill),
         ]
@@ -3740,6 +4214,23 @@ impl App {
             );
         }
 
+        col = col
+            .push(
+                container(space::horizontal())
+                    .height(1)
+                    .width(Length::Fill)
+                    .style(theme::divider_style(p)),
+            )
+            .push(nav_item(
+                self.route,
+                p,
+                lang.pick("Settings", "Cài đặt"),
+                Route::Settings,
+                settings_icon,
+                None,
+                self.update_available.is_some(),
+            ));
+
         container(col)
             .width(232)
             .height(Length::Fill)
@@ -3762,9 +4253,13 @@ impl App {
             .sum();
         let done_count = self.downloads.iter().filter(|d| d.status == "done").count();
 
+        let lang = self.lang;
         let input_bar = row![
             text_input(
-                "Paste any link and press Enter...",
+                lang.pick(
+                    "Paste any link and press Enter...",
+                    "Dán link bất kỳ rồi nhấn Enter...",
+                ),
                 &self.dl_url
             )
             .on_input(Message::DownloadUrlChanged)
@@ -3773,7 +4268,7 @@ impl App {
             .size(13.0)
             .width(Length::Fill)
             .style(theme::input_style(p)),
-            button(text("Paste").size(12.5))
+            button(text(lang.pick("Paste", "Dán")).size(12.5))
                 .on_press_maybe(
                     (!self.dl_inspecting && !self.dl_starting).then_some(Message::PasteDownloadUrl),
                 )
@@ -3781,9 +4276,9 @@ impl App {
                 .style(theme::secondary_btn_style(p)),
             button(
                 text(if self.dl_inspecting {
-                    "Checking..."
+                    lang.pick("Checking...", "Đang kiểm...")
                 } else {
-                    "Check"
+                    lang.pick("Check", "Kiểm tra")
                 })
                 .size(13.0),
             )
@@ -3878,21 +4373,21 @@ impl App {
         }
 
         let mut filters = row![
-            button(text(format!("All ({})", self.downloads.len())).size(12.0))
+            button(text(format!("{} ({})", lang.pick("All", "Tất cả"), self.downloads.len())).size(12.0))
                 .on_press(Message::SetDownloadFilter(DownloadFilter::All))
                 .padding(Padding::from([5, 11]))
                 .style(theme::filter_btn_style(
                     p,
                     self.dl_filter == DownloadFilter::All
                 )),
-            button(text(format!("Active ({})", active_tab_count)).size(12.0))
+            button(text(format!("{} ({})", lang.pick("Active", "Đang tải"), active_tab_count)).size(12.0))
                 .on_press(Message::SetDownloadFilter(DownloadFilter::Active))
                 .padding(Padding::from([5, 11]))
                 .style(theme::filter_btn_style(
                     p,
                     self.dl_filter == DownloadFilter::Active,
                 )),
-            button(text(format!("Completed ({})", done_count)).size(12.0))
+            button(text(format!("{} ({})", lang.pick("Completed", "Xong"), done_count)).size(12.0))
                 .on_press(Message::SetDownloadFilter(DownloadFilter::Completed))
                 .padding(Padding::from([5, 11]))
                 .style(theme::filter_btn_style(
@@ -3911,7 +4406,7 @@ impl App {
         }
         if active_count > 0 || self.downloads.iter().any(|d| d.status == "queued") {
             filters = filters.push(
-                button(text("Pause all").size(11.5))
+                button(text(lang.pick("Pause all", "Tạm dừng hết")).size(11.5))
                     .on_press(Message::PauseAllDownloads)
                     .padding(Padding::from([5, 9]))
                     .style(theme::ghost_btn_style(p)),
@@ -3919,7 +4414,7 @@ impl App {
         }
         if paused_count > 0 {
             filters = filters.push(
-                button(text("Resume all").size(11.5))
+                button(text(lang.pick("Resume all", "Tiếp tục hết")).size(11.5))
                     .on_press(Message::ResumeAllDownloads)
                     .padding(Padding::from([5, 9]))
                     .style(theme::ghost_btn_style(p)),
@@ -3927,14 +4422,14 @@ impl App {
         }
         if error_count > 0 {
             filters = filters.push(
-                button(text("Retry failed").size(11.5))
+                button(text(lang.pick("Retry failed", "Thử lại lỗi")).size(11.5))
                     .on_press(Message::RetryFailedDownloads)
                     .padding(Padding::from([5, 9]))
                     .style(theme::ghost_btn_style(p)),
             );
         }
         filters = filters.push(
-            button(text("Clear completed").size(12.0))
+            button(text(lang.pick("Clear completed", "Dọn đã xong")).size(12.0))
                 .on_press_maybe((done_count > 0).then_some(Message::ClearDoneDownloads))
                 .padding(Padding::from([5, 10]))
                 .style(theme::ghost_btn_style(p)),
@@ -3959,14 +4454,35 @@ impl App {
         if filtered.is_empty() {
             let (empty_title, empty_sub) = if self.downloads.is_empty() {
                 (
-                    "No downloads yet",
-                    "Paste a link above and press Enter to confirm format.",
+                    lang.pick("No downloads yet", "Chưa có lượt tải nào"),
+                    lang.pick(
+                        "Paste a link above and press Enter to confirm format.",
+                        "Dán link ở trên rồi nhấn Enter để chọn định dạng.",
+                    ),
                 )
             } else {
                 match self.dl_filter {
-                    DownloadFilter::Active => ("No active downloads", "All queued or failed items appear here."),
-                    DownloadFilter::Completed => ("No completed downloads", "Finished downloads appear here."),
-                    DownloadFilter::All => ("No downloads yet", "Paste a link above and press Enter to confirm format."),
+                    DownloadFilter::Active => (
+                        lang.pick("No active downloads", "Không có lượt đang tải"),
+                        lang.pick(
+                            "All queued or failed items appear here.",
+                            "Các mục đang chờ hoặc lỗi sẽ hiện ở đây.",
+                        ),
+                    ),
+                    DownloadFilter::Completed => (
+                        lang.pick("No completed downloads", "Chưa có tệp tải xong"),
+                        lang.pick(
+                            "Finished downloads appear here.",
+                            "Các tệp đã hoàn tất sẽ hiện ở đây.",
+                        ),
+                    ),
+                    DownloadFilter::All => (
+                        lang.pick("No downloads yet", "Chưa có lượt tải nào"),
+                        lang.pick(
+                            "Paste a link above and press Enter to confirm format.",
+                            "Dán link ở trên rồi nhấn Enter để chọn định dạng.",
+                        ),
+                    ),
                 }
             };
             let empty = container(
@@ -4477,11 +4993,20 @@ impl App {
                 }
                 if is_file {
                     actions = actions.push(icon_tooltip(
-                        button(text("Convert").size(11.0))
+                        button(text(self.lang.pick("Convert", "Chuyển")).size(11.0))
                             .on_press(Message::HandoffToConverter(item.file_path.clone()))
                             .padding(Padding::from([5, 8]))
                             .style(theme::secondary_btn_style(p)),
-                        "Send to Convert",
+                        self.lang.pick("Send to Convert", "Gửi sang Chuyển đổi"),
+                        p,
+                        tooltip::Position::Top,
+                    ));
+                    actions = actions.push(icon_tooltip(
+                        button(icons::external_link(13.5, p.text))
+                            .on_press(Message::OpenFile(item.file_path.clone()))
+                            .padding(Padding::from([6, 9]))
+                            .style(theme::secondary_btn_style(p)),
+                        self.lang.pick("Open file", "Mở tệp"),
                         p,
                         tooltip::Position::Top,
                     ));
@@ -4491,7 +5016,7 @@ impl App {
                         .on_press(Message::OpenPath(item.file_path.clone()))
                         .padding(Padding::from([6, 9]))
                         .style(theme::secondary_btn_style(p)),
-                    "Open file location",
+                    self.lang.pick("Open file location", "Mở thư mục"),
                     p,
                     tooltip::Position::Top,
                 ));
@@ -4657,12 +5182,13 @@ impl App {
     }
 
     fn view_converter(&self, p: theme::Palette, content_w: f32) -> Element<'_, Message> {
+        let lang = self.lang;
         let mut drop_col = column![
             icons::upload(20.0, if self.drag_hover { p.text } else { p.muted }),
             text(if self.drag_hover {
-                "Release to add files"
+                lang.pick("Release to add files", "Thả để thêm tệp")
             } else {
-                "Drop files here to convert locally"
+                lang.pick("Drop files here to convert locally", "Kéo thả tệp vào đây để chuyển đổi")
             })
             .size(14.0)
             .color(p.text),
@@ -4726,10 +5252,17 @@ impl App {
             .collect();
 
         let mut summary_bar = row![text(format!(
-            "{} file{} · {} ready",
+            "{} {} · {} {}",
             self.jobs.len(),
-            if self.jobs.len() == 1 { "" } else { "s" },
-            ready_count
+            if lang == Lang::Vi {
+                "tệp"
+            } else if self.jobs.len() == 1 {
+                "file"
+            } else {
+                "files"
+            },
+            ready_count,
+            lang.pick("ready", "sẵn sàng")
         ))
         .size(12.0)
         .color(p.muted)]
@@ -4781,7 +5314,7 @@ impl App {
         );
         if conv_active_count > 0 {
             summary_bar = summary_bar.push(
-                button(text("Cancel all").size(11.5))
+                button(text(lang.pick("Cancel all", "Hủy hết")).size(11.5))
                     .on_press(Message::CancelAllConverterJobs)
                     .padding(Padding::from([6, 9]))
                     .style(theme::ghost_btn_style(p)),
@@ -4789,7 +5322,7 @@ impl App {
         }
         if conv_error_count > 0 {
             summary_bar = summary_bar.push(
-                button(text("Retry failed").size(11.5))
+                button(text(lang.pick("Retry failed", "Thử lại lỗi")).size(11.5))
                     .on_press(Message::RetryFailedConverterJobs)
                     .padding(Padding::from([6, 9]))
                     .style(theme::ghost_btn_style(p)),
@@ -4797,19 +5330,19 @@ impl App {
         }
         summary_bar = summary_bar
             .push(
-                button(text("Clear done").size(12.0))
+                button(text(lang.pick("Clear done", "Dọn xong")).size(12.0))
                     .on_press_maybe((done_count > 0).then_some(Message::ClearDoneConverterJobs))
                     .padding(Padding::from([6, 10]))
                     .style(theme::ghost_btn_style(p)),
             )
             .push(
-                button(text("Clear all").size(11.5))
+                button(text(lang.pick("Clear all", "Xóa hết")).size(11.5))
                     .on_press_maybe((!self.jobs.is_empty()).then_some(Message::ClearAllConverterJobs))
                     .padding(Padding::from([6, 9]))
                     .style(theme::ghost_btn_style(p)),
             )
             .push(
-                button(text("Convert All").size(12.5))
+                button(text(lang.pick("Convert All", "Chuyển tất cả")).size(12.5))
                     .on_press_maybe((ready_count > 0).then_some(Message::ConvertAllJobs))
                     .padding(Padding::from([7, 14]))
                     .style(theme::primary_btn_style(p)),
@@ -4977,16 +5510,27 @@ impl App {
             .align_y(Alignment::Center)
             .into(),
             "done" if !job.output_path.is_empty() => {
-                let mut done_row = row![text("Done").size(12.0).color(p.success)]
+                let mut done_row = row![text(self.lang.pick("Done", "Xong")).size(12.0).color(p.success)]
                     .spacing(6)
                     .align_y(Alignment::Center);
                 if Self::is_image_handoff_path(&job.output_path) {
                     done_row = done_row.push(icon_tooltip(
-                        button(text("Edit").size(11.0))
+                        button(text(self.lang.pick("Edit", "Sửa")).size(11.0))
                             .on_press(Message::HandoffToImage(job.output_path.clone()))
                             .padding(Padding::from([5, 8]))
                             .style(theme::secondary_btn_style(p)),
-                        "Open in Image tools",
+                        self.lang.pick("Open in Image tools", "Mở trong mục Ảnh"),
+                        p,
+                        tooltip::Position::Top,
+                    ));
+                }
+                if std::path::Path::new(&job.output_path).is_file() {
+                    done_row = done_row.push(icon_tooltip(
+                        button(icons::external_link(13.5, p.text))
+                            .on_press(Message::OpenFile(job.output_path.clone()))
+                            .padding(Padding::from([6, 9]))
+                            .style(theme::secondary_btn_style(p)),
+                        self.lang.pick("Open file", "Mở tệp"),
                         p,
                         tooltip::Position::Top,
                     ));
@@ -4997,7 +5541,7 @@ impl App {
                             .on_press(Message::OpenPath(job.output_path.clone()))
                             .padding(Padding::from([6, 9]))
                             .style(theme::secondary_btn_style(p)),
-                        "Open file location",
+                        self.lang.pick("Open file location", "Mở thư mục"),
                         p,
                         tooltip::Position::Top,
                     ))

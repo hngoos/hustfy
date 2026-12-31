@@ -277,6 +277,82 @@ pub fn primary_work_area() -> Option<(f32, f32)> {
     None
 }
 
+#[cfg(windows)]
+pub fn system_prefers_dark() -> bool {
+    use std::ffi::c_void;
+    const HKEY_CURRENT_USER: isize = -2147483647; // 0x80000001
+    const KEY_READ: u32 = 0x20019;
+    const REG_DWORD: u32 = 4;
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegOpenKeyExW(
+            hkey: *mut c_void,
+            sub_key: *const u16,
+            options: u32,
+            sam_desired: u32,
+            result: *mut *mut c_void,
+        ) -> i32;
+        fn RegQueryValueExW(
+            hkey: *mut c_void,
+            value_name: *const u16,
+            reserved: *mut u32,
+            value_type: *mut u32,
+            data: *mut u8,
+            data_len: *mut u32,
+        ) -> i32;
+        fn RegCloseKey(hkey: *mut c_void) -> i32;
+    }
+
+    let sub_key: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize\0"
+        .encode_utf16()
+        .collect();
+    let val_name: Vec<u16> = "AppsUseLightTheme\0".encode_utf16().collect();
+    let mut hkey: *mut c_void = std::ptr::null_mut();
+    unsafe {
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER as *mut c_void,
+            sub_key.as_ptr(),
+            0,
+            KEY_READ,
+            &mut hkey,
+        ) != 0
+        {
+            return true;
+        }
+        let mut val_type: u32 = 0;
+        let mut data: u32 = 0;
+        let mut data_len: u32 = std::mem::size_of::<u32>() as u32;
+        let rc = RegQueryValueExW(
+            hkey,
+            val_name.as_ptr(),
+            std::ptr::null_mut(),
+            &mut val_type,
+            (&mut data as *mut u32).cast::<u8>(),
+            &mut data_len,
+        );
+        let _ = RegCloseKey(hkey);
+        if rc == 0 && val_type == REG_DWORD && data_len == 4 {
+            data == 0
+        } else {
+            true
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn system_prefers_dark() -> bool {
+    true
+}
+
+pub fn resolve_is_dark(theme_mode: &str) -> bool {
+    match theme_mode {
+        "light" => false,
+        "system" => system_prefers_dark(),
+        _ => true,
+    }
+}
+
 /// RAII guard tracking active `yt-dlp` subprocesses so the updater never swaps the exe mid-run.
 pub struct YtDlpUseGuard(Arc<AtomicUsize>);
 
@@ -760,7 +836,9 @@ pub fn bundled_tool_search_dirs(app_data_dir: Option<&Path>) -> Vec<PathBuf> {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     #[serde(default = "AppConfig::default_theme")]
-    pub theme: String,
+    pub theme: String, // "system" | "dark" | "light"
+    #[serde(default = "AppConfig::default_language")]
+    pub language: String, // "en" | "vi"
     #[serde(default = "AppConfig::default_download_dir")]
     pub download_dir: String,
     #[serde(default = "AppConfig::default_last_route")]
@@ -826,6 +904,10 @@ impl AppConfig {
         "dark".into()
     }
 
+    pub fn default_language() -> String {
+        "en".into()
+    }
+
     pub fn default_last_route() -> String {
         "downloads".into()
     }
@@ -854,8 +936,11 @@ impl AppConfig {
     }
 
     pub fn normalize(mut self) -> Self {
-        if self.theme != "light" && self.theme != "dark" {
+        if !matches!(self.theme.as_str(), "system" | "dark" | "light") {
             self.theme = Self::default_theme();
+        }
+        if !matches!(self.language.as_str(), "en" | "vi") {
+            self.language = Self::default_language();
         }
         self.last_route = match self.last_route.as_str() {
             "downloads" | "converter" | "image" => self.last_route,
@@ -908,6 +993,7 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             theme: Self::default_theme(),
+            language: Self::default_language(),
             download_dir: Self::default_download_dir(),
             last_route: Self::default_last_route(),
             dl_threads: 0,
@@ -1256,5 +1342,24 @@ mod tests {
         assert!(cfg.dl_embed_metadata);
         assert!(!cfg.dl_embed_subs);
         assert!(cfg.conv_hw_accel);
+        assert_eq!(cfg.language, "en");
+
+        let sys_cfg = AppConfig {
+            theme: "system".into(),
+            language: "vi".into(),
+            ..Default::default()
+        }
+        .normalize();
+        assert_eq!(sys_cfg.theme, "system");
+        assert_eq!(sys_cfg.language, "vi");
+
+        let bad_cfg = AppConfig {
+            theme: "neon".into(),
+            language: "jp".into(),
+            ..Default::default()
+        }
+        .normalize();
+        assert_eq!(bad_cfg.theme, "dark");
+        assert_eq!(bad_cfg.language, "en");
     }
 }
