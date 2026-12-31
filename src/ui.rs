@@ -131,10 +131,7 @@ pub enum Message {
     WindowOpened(window::Id),
     WindowOpenedSize(Size),
     WindowRawHandle(u64),
-    WindowResized(Size),
     WindowFocused,
-    WindowMaximizedChecked(bool, Size),
-    FlushWindowSize(u64),
     MissingFilesChecked {
         seq: u64,
         set: HashSet<String>,
@@ -301,12 +298,8 @@ pub struct App {
     main_window: Option<window::Id>,
     main_hwnd: u64,
     tray_ready: bool,
-    win_width: f32,
-    win_height: f32,
     viewport_width: f32,
     viewport_height: f32,
-    window_maximized: bool,
-    resize_save_seq: u64,
     route: Route,
     dark: bool,
 
@@ -409,25 +402,77 @@ fn load_window_icon() -> Option<window::Icon> {
     window::icon::from_rgba(img.into_raw(), w, h).ok()
 }
 
-fn clamp_to_work_area(width: f32, height: f32) -> (f32, f32) {
-    let (max_w, max_h) = hustfy_lib::state::primary_work_area()
-        .map(|(wa_w, wa_h)| (wa_w.max(820.0), wa_h.max(520.0)))
-        .unwrap_or((3840.0, 2160.0));
-    (width.clamp(820.0, max_w), height.clamp(520.0, max_h))
+const FIXED_WIN_WIDTH: f32 = 1040.0;
+const FIXED_WIN_HEIGHT: f32 = 680.0;
+
+fn fixed_window_size() -> (f32, f32) {
+    let Some((wa_w, wa_h)) = hustfy_lib::state::primary_work_area() else {
+        return (FIXED_WIN_WIDTH, FIXED_WIN_HEIGHT);
+    };
+    let scale = (wa_w / FIXED_WIN_WIDTH)
+        .min(wa_h / FIXED_WIN_HEIGHT)
+        .min(1.0);
+    if scale < 1.0 && scale > 0.0 {
+        (
+            (FIXED_WIN_WIDTH * scale).floor().max(640.0).min(wa_w.max(640.0)),
+            (FIXED_WIN_HEIGHT * scale).floor().max(420.0).min(wa_h.max(420.0)),
+        )
+    } else {
+        (FIXED_WIN_WIDTH, FIXED_WIN_HEIGHT)
+    }
 }
 
-fn open_main_window(width: f32, height: f32, maximized: bool) -> (window::Id, Task<Message>) {
-    let (w, h) = clamp_to_work_area(width, height);
+fn open_main_window() -> (window::Id, Task<Message>) {
+    let (w, h) = fixed_window_size();
     let settings = window::Settings {
         size: Size::new(w, h),
-        min_size: Some(Size::new(820.0, 520.0)),
-        maximized,
+        min_size: Some(Size::new(w, h)),
+        max_size: Some(Size::new(w, h)),
+        resizable: false,
+        maximized: false,
         exit_on_close_request: false,
         icon: load_window_icon(),
         ..Default::default()
     };
     let (id, task) = window::open(settings);
     (id, task.map(Message::WindowOpened))
+}
+
+fn format_update_notes_snippet(raw: &str) -> String {
+    let mut bullets = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed
+            .chars()
+            .all(|c| matches!(c, '-' | '*' | '_' | ' '))
+        {
+            continue;
+        }
+        let body = trimmed
+            .strip_prefix("- ")
+            .or_else(|| trimmed.strip_prefix("* "))
+            .or_else(|| trimmed.strip_prefix("• "))
+            .unwrap_or(trimmed);
+        let cleaned = body.replace("**", "").replace("__", "").replace('`', "");
+        let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+        if collapsed.is_empty() {
+            continue;
+        }
+        let short = if collapsed.chars().count() > 48 {
+            let cut: String = collapsed.chars().take(47).collect();
+            format!("{}…", cut.trim_end())
+        } else {
+            collapsed
+        };
+        bullets.push(format!("• {}", short));
+        if bullets.len() >= 3 {
+            break;
+        }
+    }
+    bullets.join("\n")
 }
 
 fn now_epoch_secs() -> u64 {
@@ -506,7 +551,7 @@ impl App {
         let tray_ready = INIT_TRAY_READY.load(Ordering::Acquire);
         let route = Route::from_str(&cfg.last_route);
 
-        let (init_w, init_h) = clamp_to_work_area(cfg.window_width, cfg.window_height);
+        let (init_w, init_h) = fixed_window_size();
 
         downloader::set_dl_speed_limit_kbs(cfg.dl_speed_limit_kbs);
         converter::sync_converter_settings(&cfg.conv_preset, cfg.conv_hw_accel);
@@ -516,12 +561,8 @@ impl App {
             main_window: None,
             main_hwnd: 0,
             tray_ready,
-            win_width: init_w,
-            win_height: init_h,
             viewport_width: init_w,
             viewport_height: init_h,
-            window_maximized: cfg.window_maximized,
-            resize_save_seq: 0,
             route,
             dark: cfg.theme != "light",
             download_dir: cfg.download_dir,
@@ -611,7 +652,7 @@ impl App {
         if start_hidden && tray_ready {
             tray::trim_working_set();
         } else {
-            let (id, open_task) = open_main_window(init_w, init_h, cfg.window_maximized);
+            let (id, open_task) = open_main_window();
             app.main_window = Some(id);
             tasks.push(open_task);
             if route == Route::Converter {
@@ -679,7 +720,6 @@ impl App {
 
     pub fn subscription(&self) -> Subscription<Message> {
         let close_sub = window::close_requests().map(Message::WindowCloseRequested);
-        let resize_sub = window::resize_events().map(|(_id, size)| Message::WindowResized(size));
         let win_events = window::events().filter_map(|(_id, event)| match event {
             window::Event::Opened { size, .. } => Some(Message::WindowOpenedSize(size)),
             window::Event::Focused => Some(Message::WindowFocused),
@@ -725,7 +765,7 @@ impl App {
             _ => None,
         });
         let core_sub = Subscription::run(core_event_stream).map(Message::Core);
-        Subscription::batch([close_sub, resize_sub, win_events, key_sub, core_sub])
+        Subscription::batch([close_sub, win_events, key_sub, core_sub])
     }
 
     fn save_config(&self) {
@@ -733,9 +773,9 @@ impl App {
         cfg.theme = if self.dark { "dark" } else { "light" }.into();
         cfg.last_route = self.route.as_str().into();
         cfg.dl_threads = self.dl_threads;
-        cfg.window_width = self.win_width;
-        cfg.window_height = self.win_height;
-        cfg.window_maximized = self.window_maximized;
+        cfg.window_width = FIXED_WIN_WIDTH;
+        cfg.window_height = FIXED_WIN_HEIGHT;
+        cfg.window_maximized = false;
         cfg.update_etag = self.update_etag.clone();
         cfg.ytdlp_etag = self.ytdlp_etag.clone();
         cfg.last_update_check_epoch = self.last_update_check_epoch;
@@ -1093,8 +1133,6 @@ impl App {
                     | Message::WindowOpened(_)
                     | Message::WindowOpenedSize(_)
                     | Message::WindowRawHandle(_)
-                    | Message::WindowResized(_)
-                    | Message::WindowMaximizedChecked(_, _)
                     | Message::WindowFocused
                     | Message::WindowCloseRequested(_)
                     | Message::SignInFinished(_)
@@ -1147,53 +1185,9 @@ impl App {
                 tray::apply_window_taskbar_icon(raw);
                 Task::none()
             }
-            Message::WindowResized(size) => {
-                if size.width < 320.0 || size.height < 200.0 {
-                    // Ignore SIZE_MINIMIZED (0, 0) so minimizing never clears window_maximized.
-                    return Task::none();
-                }
-                self.viewport_width = size.width;
-                self.viewport_height = size.height;
-                if let Some(id) = self.main_window {
-                    return window::is_maximized(id)
-                        .map(move |is_max| Message::WindowMaximizedChecked(is_max, size));
-                }
-                Task::none()
-            }
             Message::PortableUpdateFailure(msg) => {
                 if let Some(err) = msg {
                     self.update_error = Some(format!("Previous portable update failed: {}", err));
-                }
-                Task::none()
-            }
-            Message::WindowMaximizedChecked(is_max, size) => {
-                let mut dirty = self.window_maximized != is_max;
-                self.window_maximized = is_max;
-                if !is_max && size.width >= 820.0 && size.height >= 520.0 {
-                    let nw = size.width.min(3840.0);
-                    let nh = size.height.min(2160.0);
-                    if (self.win_width - nw).abs() > 1.0 || (self.win_height - nh).abs() > 1.0 {
-                        self.win_width = nw;
-                        self.win_height = nh;
-                        dirty = true;
-                    }
-                }
-                if dirty {
-                    self.resize_save_seq = self.resize_save_seq.wrapping_add(1);
-                    let seq = self.resize_save_seq;
-                    return Task::perform(
-                        async move {
-                            tokio::time::sleep(Duration::from_millis(500)).await;
-                            seq
-                        },
-                        Message::FlushWindowSize,
-                    );
-                }
-                Task::none()
-            }
-            Message::FlushWindowSize(seq) => {
-                if seq == self.resize_save_seq {
-                    self.save_config();
                 }
                 Task::none()
             }
@@ -1394,8 +1388,7 @@ impl App {
                     if let Some(id) = self.main_window {
                         window::minimize(id, false).chain(window::gain_focus(id))
                     } else {
-                        let (id, open_task) =
-                            open_main_window(self.win_width, self.win_height, self.window_maximized);
+                        let (id, open_task) = open_main_window();
                         self.main_window = Some(id);
                         open_task
                     }
@@ -3670,14 +3663,7 @@ impl App {
                 .width(Length::Fill),
             );
         } else if let Some(info) = &self.update_available {
-            let notes_snippet: String = info
-                .release_notes
-                .lines()
-                .map(str::trim)
-                .filter(|l| !l.is_empty() && !l.starts_with('#'))
-                .take(3)
-                .collect::<Vec<_>>()
-                .join("\n");
+            let notes_snippet = format_update_notes_snippet(&info.release_notes);
             let mut upd_card = Column::new().spacing(6).width(Length::Fill);
             upd_card = upd_card.push(
                 row![
@@ -3693,7 +3679,14 @@ impl App {
                 .align_y(Alignment::Center),
             );
             if !notes_snippet.is_empty() {
-                upd_card = upd_card.push(text(notes_snippet).size(10.5).color(p.muted));
+                upd_card = upd_card.push(
+                    container(
+                        scrollable(text(notes_snippet).size(10.5).color(p.muted))
+                            .direction(theme::hidden_scroll_dir())
+                            .style(theme::scroll_style(p)),
+                    )
+                    .max_height(96.0),
+                );
             }
             if self.update_confirm_active {
                 upd_card = upd_card
@@ -5234,7 +5227,7 @@ impl App {
 
 #[cfg(test)]
 mod tests {
-    use super::format_eta;
+    use super::{format_eta, format_update_notes_snippet};
 
     #[test]
     fn formats_download_eta_concisely() {
@@ -5245,5 +5238,25 @@ mod tests {
         assert_eq!(format_eta(120_000, 1000.0), Some("~2m".into()));
         assert_eq!(format_eta(125_000, 1000.0), Some("~2m 5s".into()));
         assert_eq!(format_eta(3_900_000, 1000.0), Some("~1h 5m".into()));
+    }
+
+    #[test]
+    fn formats_update_notes_concisely_without_markdown() {
+        let raw = "\
+## Hustfy v2.0.1
+---
+- **Fixed window** size `1040x680` (no resize)
+* Added   compact   update card with a very long trailing explanation that should be truncated cleanly
+• Third __clean__ bullet item
+- Fourth bullet must be dropped
+";
+        let out = format_update_notes_snippet(raw);
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0], "• Fixed window size 1040x680 (no resize)");
+        assert!(lines[1].starts_with("• Added compact update card "));
+        assert!(lines[1].ends_with('…'));
+        assert!(lines[1].chars().count() <= 50); // "• " + 47 + "…"
+        assert_eq!(lines[2], "• Third clean bullet item");
     }
 }
