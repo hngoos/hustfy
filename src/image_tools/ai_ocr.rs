@@ -522,10 +522,6 @@ pub fn rembg_paths_for(app_data_dir: &Path, model: RembgModel) -> (PathBuf, Path
     (dll, m)
 }
 
-pub fn rembg_paths(app_data_dir: &Path) -> (PathBuf, PathBuf) {
-    rembg_paths_for(app_data_dir, RembgModel::Fast)
-}
-
 pub fn is_rembg_ready(app_data_dir: &Path) -> bool {
     let (dll, model) = rembg_paths_for(app_data_dir, RembgModel::Fast);
     dll.is_file() && model.is_file()

@@ -275,7 +275,6 @@ pub fn compress_image(
     }
 
     let orig_bytes = fs::metadata(input).map(|m| m.len()).unwrap_or(0);
-    let _orient = read_exif_orientation(input).unwrap_or(Orientation::NoTransforms);
     let img = load_image_oriented(input)?;
     let target_ext = match explicit_fmt {
         Some(f) => f.to_ascii_lowercase(),

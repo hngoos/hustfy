@@ -139,11 +139,11 @@ pub fn dropzone_style(p: Palette, active: bool) -> impl Fn(&Theme) -> container:
     }
 }
 
-pub fn pill_style(p: Palette, ready: bool) -> impl Fn(&Theme) -> container::Style {
+pub fn pill_style(p: Palette) -> impl Fn(&Theme) -> container::Style {
     move |_| container::Style {
         background: Some(Background::Color(p.badge_bg)),
         border: Border {
-            color: if ready { p.border_strong } else { p.border },
+            color: p.border,
             width: 1.0,
             radius: 999.0.into(),
         },

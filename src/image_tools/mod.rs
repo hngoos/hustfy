@@ -156,7 +156,7 @@ pub fn blur_premultiplied_rgba(src: &image::RgbaImage, sigma: f32) -> image::Rgb
 use std::os::windows::process::CommandExt;
 
 #[cfg(windows)]
-pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+pub use crate::state::CREATE_NO_WINDOW;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ToolCategory {
@@ -195,41 +195,28 @@ impl ToolCategory {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ToolId {
-    // Optimize (5)
+    // Optimize (2)
     Compress,
-    JpgSizeReducer,
-    GifCompress,
-    SvgCompress,
     ExifMetadata,
-    // Resize & Crop (6)
+    // Resize & Crop (4)
     Resize,
     Crop,
-    RotateFlip,
-    Straighten,
-    SplitGrid,
+    RotateStraighten,
     Combine,
-    // Edit (7)
-    Watermark,
-    AddText,
-    DateStamp,
+    // Edit (4)
+    TextWatermark,
     ContrastDuotone,
     BlurRedact,
     ScreenshotBeautifier,
-    PixelArt,
-    // PDF & GIF (5)
+    // PDF & GIF (3)
     ImagesToPdf,
-    PdfToImages,
-    ExtractPdfImages,
-    GifMaker,
-    GifFrameExtractor,
-    // Utilities (7)
+    PdfImages,
+    GifStudio,
+    // Utilities (4)
     QrCode,
     Base64,
-    Favicon,
     ColorPicker,
     Compare,
-    ImageToSvg,
-    UrlToImage,
     // AI & OCR (3)
     Ocr,
     RemoveBg,
@@ -247,32 +234,11 @@ pub struct ToolMeta {
 
 pub fn all_tools() -> &'static [ToolMeta] {
     &[
-        // Optimize (5)
+        // Optimize (2)
         ToolMeta {
             id: ToolId::Compress,
-            title: "Compress Image",
-            subtitle: "Shrink JPG, PNG & WebP with quality slider",
-            category: ToolCategory::Optimize,
-            badge: Some("Batch"),
-        },
-        ToolMeta {
-            id: ToolId::JpgSizeReducer,
-            title: "JPG Size Reducer",
-            subtitle: "Hit an exact target KB for JPG, WebP & PNG",
-            category: ToolCategory::Optimize,
-            badge: Some("Batch"),
-        },
-        ToolMeta {
-            id: ToolId::GifCompress,
-            title: "GIF Compressor",
-            subtitle: "Reduce animated GIF colors & scale",
-            category: ToolCategory::Optimize,
-            badge: None,
-        },
-        ToolMeta {
-            id: ToolId::SvgCompress,
-            title: "SVG Compressor",
-            subtitle: "Minify SVG markup & drop editor bloat",
+            title: "Compress & Optimize",
+            subtitle: "Shrink JPG, PNG, WebP, GIF & SVG by quality or KB",
             category: ToolCategory::Optimize,
             badge: Some("Batch"),
         },
@@ -283,7 +249,7 @@ pub fn all_tools() -> &'static [ToolMeta] {
             category: ToolCategory::Optimize,
             badge: Some("Privacy"),
         },
-        // Resize & Crop (6)
+        // Resize & Crop (4)
         ToolMeta {
             id: ToolId::Resize,
             title: "Resize Image",
@@ -299,25 +265,11 @@ pub fn all_tools() -> &'static [ToolMeta] {
             badge: Some("Canvas"),
         },
         ToolMeta {
-            id: ToolId::RotateFlip,
-            title: "Rotate & Flip",
-            subtitle: "90° / 180° turns and mirror flips",
+            id: ToolId::RotateStraighten,
+            title: "Rotate & Straighten",
+            subtitle: "90° turns, flips and fine horizon leveling",
             category: ToolCategory::ResizeCrop,
             badge: Some("Batch"),
-        },
-        ToolMeta {
-            id: ToolId::Straighten,
-            title: "Straighten",
-            subtitle: "Level tilted scans with optional auto-crop",
-            category: ToolCategory::ResizeCrop,
-            badge: Some("Live"),
-        },
-        ToolMeta {
-            id: ToolId::SplitGrid,
-            title: "Image Splitter",
-            subtitle: "Slice into 1..6 × 1..6 grid tiles (ZIP)",
-            category: ToolCategory::ResizeCrop,
-            badge: Some("Canvas"),
         },
         ToolMeta {
             id: ToolId::Combine,
@@ -326,25 +278,11 @@ pub fn all_tools() -> &'static [ToolMeta] {
             category: ToolCategory::ResizeCrop,
             badge: Some("Multi"),
         },
-        // Edit (7)
+        // Edit (4)
         ToolMeta {
-            id: ToolId::Watermark,
-            title: "Watermark",
-            subtitle: "Stamp text or logo across images",
-            category: ToolCategory::Edit,
-            badge: Some("Batch"),
-        },
-        ToolMeta {
-            id: ToolId::AddText,
-            title: "Add Text",
-            subtitle: "Place styled text caption with backdrop",
-            category: ToolCategory::Edit,
-            badge: Some("Live"),
-        },
-        ToolMeta {
-            id: ToolId::DateStamp,
-            title: "Date Stamp",
-            subtitle: "90s film amber or clean EXIF timestamp",
+            id: ToolId::TextWatermark,
+            title: "Text & Watermark",
+            subtitle: "Text captions, logo stamp or 90s film date",
             category: ToolCategory::Edit,
             badge: Some("Batch"),
         },
@@ -369,50 +307,29 @@ pub fn all_tools() -> &'static [ToolMeta] {
             category: ToolCategory::Edit,
             badge: Some("Live"),
         },
-        ToolMeta {
-            id: ToolId::PixelArt,
-            title: "Pixel Art",
-            subtitle: "Retro block size & palette to PNG or SVG",
-            category: ToolCategory::Edit,
-            badge: Some("Live"),
-        },
-        // PDF & GIF (5)
+        // PDF & GIF (3)
         ToolMeta {
             id: ToolId::ImagesToPdf,
-            title: "Images to PDF",
-            subtitle: "Merge ordered images into one PDF",
+            title: "Merge Images to PDF",
+            subtitle: "Combine ordered images into one PDF",
             category: ToolCategory::PdfGif,
             badge: Some("Multi"),
         },
         ToolMeta {
-            id: ToolId::PdfToImages,
-            title: "PDF to Images",
-            subtitle: "Render PDF pages at 150–300 DPI offline",
+            id: ToolId::PdfImages,
+            title: "PDF Images",
+            subtitle: "Render pages at 150–300 DPI or extract embedded",
             category: ToolCategory::PdfGif,
             badge: Some("PDFium"),
         },
         ToolMeta {
-            id: ToolId::ExtractPdfImages,
-            title: "Extract PDF Images",
-            subtitle: "Pull original embedded photos to ZIP",
-            category: ToolCategory::PdfGif,
-            badge: None,
-        },
-        ToolMeta {
-            id: ToolId::GifMaker,
-            title: "GIF Maker",
-            subtitle: "Build animated GIF from images or video",
+            id: ToolId::GifStudio,
+            title: "GIF Studio",
+            subtitle: "Create GIF from images/video or extract frames",
             category: ToolCategory::PdfGif,
             badge: Some("Multi"),
         },
-        ToolMeta {
-            id: ToolId::GifFrameExtractor,
-            title: "GIF Frames",
-            subtitle: "Export every GIF frame into a ZIP",
-            category: ToolCategory::PdfGif,
-            badge: None,
-        },
-        // Utilities (7)
+        // Utilities (4)
         ToolMeta {
             id: ToolId::QrCode,
             title: "QR Code",
@@ -424,13 +341,6 @@ pub fn all_tools() -> &'static [ToolMeta] {
             id: ToolId::Base64,
             title: "Image ↔ Base64",
             subtitle: "Encode Data URL/HTML/CSS or decode back",
-            category: ToolCategory::Utilities,
-            badge: None,
-        },
-        ToolMeta {
-            id: ToolId::Favicon,
-            title: "Favicon / ICO",
-            subtitle: "Multi-size ICO & optional web icon pack",
             category: ToolCategory::Utilities,
             badge: None,
         },
@@ -447,20 +357,6 @@ pub fn all_tools() -> &'static [ToolMeta] {
             subtitle: "Split slider, overlay & diff heatmap",
             category: ToolCategory::Utilities,
             badge: Some("Canvas"),
-        },
-        ToolMeta {
-            id: ToolId::ImageToSvg,
-            title: "Image to SVG",
-            subtitle: "Trace raster graphics into vector SVG",
-            category: ToolCategory::Utilities,
-            badge: None,
-        },
-        ToolMeta {
-            id: ToolId::UrlToImage,
-            title: "URL to Image",
-            subtitle: "Capture public web page via local browser",
-            category: ToolCategory::Utilities,
-            badge: None,
         },
         // AI & OCR (3)
         ToolMeta {
@@ -543,12 +439,44 @@ pub fn make_preview(img: &DynamicImage, max_edge: u32) -> PreviewBitmap {
     }
 }
 
+pub fn sniff_special_image_ext(path: &Path) -> Option<&'static str> {
+    use std::io::Read;
+    let mut f = File::open(path).ok()?;
+    let mut buf = [0u8; 256];
+    let n = f.read(&mut buf).ok()?;
+    let head = &buf[..n];
+    if n >= 12 && &head[4..8] == b"ftyp" {
+        let brand = &head[8..12];
+        if matches!(brand, b"avif" | b"avis") {
+            return Some("avif");
+        }
+        if matches!(brand, b"heic" | b"heix" | b"hevc" | b"hevx" | b"mif1" | b"msf1") {
+            return Some("heic");
+        }
+    }
+    let trimmed = std::str::from_utf8(head)
+        .unwrap_or("")
+        .trim_start_matches('\u{feff}')
+        .trim_start();
+    if trimmed.starts_with("<svg") || (trimmed.starts_with("<?xml") && trimmed.contains("<svg")) {
+        return Some("svg");
+    }
+    None
+}
+
 pub fn load_image_oriented(path: &Path) -> Result<DynamicImage, String> {
-    let ext = path
+    let ext_raw = path
         .extension()
         .and_then(|s| s.to_str())
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_default();
+    let ext = if matches!(ext_raw.as_str(), "svg" | "heic" | "heif" | "avif") {
+        ext_raw
+    } else if let Some(sniffed) = sniff_special_image_ext(path) {
+        sniffed.to_string()
+    } else {
+        ext_raw
+    };
 
     if ext == "svg" {
         let bytes = fs::read(path).map_err(|e| format!("Failed to read SVG: {}", e))?;
@@ -834,20 +762,11 @@ pub fn save_image_hq(
 }
 
 pub fn image_output_path(dir: &Path, stem: &str, suffix: &str, ext: &str) -> PathBuf {
-    let clean_stem: String = stem
-        .chars()
-        .map(|c| {
-            if matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') {
-                '_'
-            } else {
-                c
-            }
-        })
-        .collect();
+    let clean_stem = crate::state::sanitize_windows_stem(stem, "image");
     let base = if suffix.is_empty() {
-        clean_stem.clone()
+        clean_stem
     } else {
-        format!("{}_{}", clean_stem, suffix)
+        crate::state::sanitize_windows_stem(&format!("{}_{}", clean_stem, suffix), "image")
     };
     let clean_ext = ext.trim_start_matches('.').to_ascii_lowercase();
     let mut candidate = dir.join(format!("{}.{}", base, clean_ext));
@@ -1262,13 +1181,6 @@ mod tests {
         let stri = image::open(&str_p).unwrap();
         assert!(stri.width() > 50 && stri.height() > 20);
 
-        let grid_zip = geometry::split_image_grid(&p1, &out, 2, 3, "png").unwrap();
-        let mut za = ZipArchive::new(File::open(&grid_zip).unwrap()).unwrap();
-        assert_eq!(za.len(), 6);
-        let mut buf = Vec::new();
-        za.by_index(0).unwrap().read_to_end(&mut buf).unwrap();
-        assert!(!buf.is_empty());
-
         let comb_h = geometry::combine_images(&[p1.clone(), p2.clone()], &out, geometry::CombineLayout::Horizontal, 10, [255, 255, 255, 255], "png").unwrap();
         let ch_img = image::open(&comb_h).unwrap();
         assert_eq!((ch_img.width(), ch_img.height()), (310, 100));
@@ -1342,11 +1254,6 @@ mod tests {
         let framed = edit::beautify_screenshot(&p, &out, 32, 12, true, true, edit::BeautifyBg::Ocean, "png").unwrap();
         let fi = image::open(&framed).unwrap();
         assert_eq!((fi.width(), fi.height()), (240 + 64, 180 + 34 + 64));
-
-        let px_png = edit::image_to_pixel_art(&p, &out, 12, 8, false).unwrap();
-        let px_svg = edit::image_to_pixel_art(&p, &out, 12, 8, true).unwrap();
-        assert!(px_png.is_file());
-        assert!(fs::read_to_string(&px_svg).unwrap().contains("<rect "));
     }
 
     #[test]
@@ -1405,54 +1312,6 @@ mod tests {
 
         let qr_bmp = utilities::render_qr_preview("hustfy-v113", "#111111", "#FFFFFF").unwrap();
         assert!(qr_bmp.width >= 300 && !qr_bmp.rgba.is_empty());
-
-        if utilities::find_chromium_browser().is_some() {
-            use std::io::Write;
-            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            let addr = listener.local_addr().unwrap();
-            std::thread::spawn(move || {
-                for stream in listener.incoming().flatten().take(8) {
-                    let mut stream = stream;
-                    let mut buf = [0u8; 2048];
-                    let n = std::io::Read::read(&mut stream, &mut buf).unwrap_or(0);
-                    let req = String::from_utf8_lossy(&buf[..n]);
-                    if req.starts_with("GET /favicon.ico") {
-                        let _ = stream.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n");
-                    } else {
-                        let html = "<!doctype html><html><body style='margin:0;min-height:1200px;background:#111;color:#fff'><h1>Hustfy</h1></body></html>";
-                        let resp = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                            html.len(),
-                            html
-                        );
-                        let _ = stream.write_all(resp.as_bytes());
-                    }
-                }
-            });
-            let url = format!("http://{}/", addr);
-            // Public capture API must block loopback & reserved SSRF targets.
-            for blocked in [
-                url.as_str(),
-                "http://localhost./",
-                "http://0.0.0.0/",
-                "http://192.0.0.1/",
-                "http://198.18.0.1/",
-                "http://[64:ff9b::1.2.3.4]/",
-            ] {
-                assert!(
-                    utilities::capture_url_to_image(blocked, &out, 320, 240, false, "png").is_err(),
-                    "expected SSRF rejection for {}",
-                    blocked
-                );
-            }
-            let shot = utilities::capture_url_to_image_for_test(&url, &out, 640, 480, true, "png").unwrap();
-            let si = image::open(&shot).unwrap();
-            assert_eq!(si.width(), 640, "expected viewport width 640");
-            assert!(si.height() >= 1000, "expected full-page height >= 1000, got {}", si.height());
-
-            let pdf = utilities::capture_url_to_image_for_test(&url, &out, 640, 480, false, "pdf").unwrap();
-            assert!(fs::read(&pdf).unwrap().starts_with(b"%PDF-"));
-        }
     }
 
     #[test]
@@ -1936,7 +1795,7 @@ mod tests {
         assert!((rw as u64) * (rh as u64) <= MAX_CANVAS_PIXELS, "got {}x{}", rw, rh);
         assert!(((rh as f64 / rw.max(1) as f64) - 2.0).abs() < 0.01, "aspect skewed: {}x{}", rw, rh);
 
-        // 4) apply_pixel_art_img & extract_dominant_palette on tiny 3x3 colorful image preserve color.
+        // 4) extract_dominant_palette on tiny 3x3 colorful image preserves color.
         let tiny_rgb = ImageBuffer::from_fn(3, 3, |x, y| {
             let palette = [
                 Rgba([255, 0, 0, 255]),
@@ -1946,12 +1805,6 @@ mod tests {
             palette[((x + y) % 3) as usize]
         });
         let tiny_dyn = DynamicImage::ImageRgba8(tiny_rgb);
-        let (px_out, pw, ph) = edit::apply_pixel_art_img(&tiny_dyn, 2, 8);
-        assert!(pw >= 1 && ph >= 1);
-        assert!(
-            px_out.pixels().any(|p| p[0] != p[1] || p[1] != p[2]),
-            "pixel art must not collapse to grayscale"
-        );
         let dom = utilities::extract_dominant_palette(&tiny_dyn, 4);
         assert!(!dom.is_empty());
         assert!(dom.iter().any(|c| c[0] != c[1] || c[1] != c[2]));
@@ -2273,10 +2126,7 @@ mod tests {
         let noup_p = geometry::resize_image_ex(&rect_p, &out, Some(500), Some(500), geometry::ResizeMode::Fit, None, true, Some("png"), None).unwrap();
         assert_eq!(image::image_dimensions(&noup_p).unwrap(), (200, 100));
 
-        // 9) Pixel Art Bayer dithering + RLE SVG + Tone exposure/warmth/sharpen/invert.
-        let px_svg = edit::image_to_pixel_art_ex(&rect_p, &out, 10, 8, true, true).unwrap();
-        let px_txt = fs::read_to_string(&px_svg).unwrap();
-        assert!(px_txt.contains("<rect "));
+        // 9) Tone exposure/warmth/sharpen/invert preserves alpha.
         let inv_im = edit::apply_contrast_duotone_img_ex(&trans_a, 0.0, 0.0, 0.0, 0.2, 0.3, 0.4, true, None).to_rgba8();
         assert_eq!(inv_im.get_pixel(0, 0).0[3], 0);
         assert_ne!(inv_im.get_pixel(20, 10).0[0], 100);
@@ -2298,14 +2148,6 @@ mod tests {
         assert!(red_png.output_path.is_file());
         let (rw, rh) = image::image_dimensions(&red_png.output_path).unwrap();
         assert!((rw as f32 / rh.max(1) as f32 - 2.0).abs() < 0.2, "aspect skewed: {}x{}", rw, rh);
-
-        // 12) Check SSRF helpers directly.
-        assert!(utilities::is_blocked_ip("0.0.0.0".parse().unwrap()));
-        assert!(utilities::is_blocked_ip("192.0.0.1".parse().unwrap()));
-        assert!(utilities::is_blocked_ip("198.18.0.1".parse().unwrap()));
-        assert!(utilities::is_blocked_ip("240.0.0.1".parse().unwrap()));
-        assert!(utilities::is_blocked_ip("64:ff9b::1.2.3.4".parse().unwrap()));
-        assert!(!utilities::is_blocked_ip("1.1.1.1".parse().unwrap()));
     }
 
     #[test]
@@ -2422,33 +2264,18 @@ mod tests {
             local_png.to_string_lossy().replace('\\', "/")
         );
         let opts = utilities::safe_usvg_options(false);
-        let mut pm_local = tiny_skia::Pixmap::new(8, 8).unwrap();
-        let tree_local = usvg::Tree::from_data(svg_local.as_bytes(), &opts).unwrap();
-        resvg::render(&tree_local, tiny_skia::Transform::default(), &mut pm_local.as_mut());
+        let mut pm_local = resvg::tiny_skia::Pixmap::new(8, 8).unwrap();
+        let tree_local = resvg::usvg::Tree::from_data(svg_local.as_bytes(), &opts).unwrap();
+        resvg::render(&tree_local, resvg::tiny_skia::Transform::default(), &mut pm_local.as_mut());
         assert!(pm_local.data().iter().all(|&b| b == 0), "local file image href was loaded!");
         let svg_data = format!(
             "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"4\" height=\"4\"><image href=\"data:image/png;base64,{}\" width=\"4\" height=\"4\"/></svg>",
             b64
         );
-        let mut pm_data = tiny_skia::Pixmap::new(4, 4).unwrap();
-        let tree_data = usvg::Tree::from_data(svg_data.as_bytes(), &opts).unwrap();
-        resvg::render(&tree_data, tiny_skia::Transform::default(), &mut pm_data.as_mut());
+        let mut pm_data = resvg::tiny_skia::Pixmap::new(4, 4).unwrap();
+        let tree_data = resvg::usvg::Tree::from_data(svg_data.as_bytes(), &opts).unwrap();
+        resvg::render(&tree_data, resvg::tiny_skia::Transform::default(), &mut pm_data.as_mut());
         assert!(pm_data.data().iter().any(|&b| b > 0), "embedded data URI image was blocked!");
-
-        // 9) is_blocked_ip rejects expanded IPv6 private/transition prefixes.
-        for bad in [
-            "64:ff9b:1::1",
-            "2002:7f00:0001::",
-            "2001::1",
-            "::127.0.0.1",
-            "fec0::1",
-        ] {
-            assert!(
-                utilities::is_blocked_ip(bad.parse().unwrap()),
-                "IPv6 {} should be blocked",
-                bad
-            );
-        }
 
         // 10) Bounded PDF filters: Flate bomb cap, PNG Avg predictor fix, LZW + /Indexed LUT, indirect /Resources.
         {
@@ -2581,7 +2408,7 @@ mod tests {
     fn v150_round2_audit_regressions() {
         use flate2::write::ZlibEncoder;
         use flate2::Compression;
-        use std::io::{Read as _, Write as _};
+        use std::io::Write as _;
 
         let dir = tempfile::tempdir().unwrap();
 
@@ -2709,29 +2536,6 @@ mod tests {
         );
         let bad_st = lopdf::Stream::new(bad_dict, b"\xFF\xD8\xFF\xE0".to_vec());
         assert!(pdf_gif::decode_pdf_stream_bounded(&doc, &bad_st, 1, 1, 3, 1024, 1024).is_err());
-
-        // 7) SsrSafeSocksProxy blocks loopback, IPv6 loopback, localhost, and metadata IP.
-        let proxy = utilities::SsrSafeSocksProxy::start().unwrap();
-        let paddr = std::net::SocketAddr::from(([127, 0, 0, 1], proxy.port()));
-        let check_blocked = |req: &[u8]| {
-            let mut s = std::net::TcpStream::connect_timeout(&paddr, std::time::Duration::from_secs(2)).unwrap();
-            s.set_read_timeout(Some(std::time::Duration::from_secs(2))).unwrap();
-            s.write_all(&[0x05, 0x01, 0x00]).unwrap();
-            let mut greet = [0u8; 2];
-            s.read_exact(&mut greet).unwrap();
-            assert_eq!(greet, [0x05, 0x00]);
-            s.write_all(req).unwrap();
-            let mut rep = [0u8; 10];
-            s.read_exact(&mut rep).unwrap();
-            assert_eq!(rep[1], 0x02, "expected REP=0x02 ruleset block, got {:?}", rep);
-        };
-        check_blocked(&[0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1, 0, 80]);
-        check_blocked(&[0x05, 0x01, 0x00, 0x01, 169, 254, 169, 254, 0, 80]);
-        check_blocked(&[0x05, 0x01, 0x00, 0x04, 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1, 0, 80]);
-        let mut lh = vec![0x05, 0x01, 0x00, 0x03, 9];
-        lh.extend_from_slice(b"localhost");
-        lh.extend_from_slice(&[0, 80]);
-        check_blocked(&lh);
     }
 
     #[test]
@@ -2752,52 +2556,6 @@ mod tests {
             1.0,
         );
         assert_eq!((out.width(), out.height()), (18, 18));
-
-        // 2) RFC 2765 IPv4-translated IPv6 address (::ffff:0:127.0.0.1) is blocked.
-        let rfc2765 = std::net::IpAddr::V6(std::net::Ipv6Addr::new(
-            0, 0, 0, 0, 0xffff, 0, 0x7f00, 1,
-        ));
-        assert!(utilities::is_blocked_ip(rfc2765));
-
-        // 3) TCP half-close relay forwards full response after client shuts down write side.
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let srv = std::thread::spawn(move || {
-            let (mut s, _) = listener.accept().unwrap();
-            let mut req = Vec::new();
-            s.read_to_end(&mut req).unwrap();
-            assert_eq!(req, b"PING");
-            s.write_all(b"PONG_FULL_RESPONSE").unwrap();
-        });
-        let (tx_c, rx_c) = std::sync::mpsc::channel();
-        let local_l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let local_addr = local_l.local_addr().unwrap();
-        let relay_t = std::thread::spawn(move || {
-            let (c, _) = local_l.accept().unwrap();
-            let r = std::net::TcpStream::connect(addr).unwrap();
-            c.set_read_timeout(Some(std::time::Duration::from_millis(200))).unwrap();
-            r.set_read_timeout(Some(std::time::Duration::from_millis(200))).unwrap();
-            let stop = Arc::new(AtomicBool::new(false));
-            let done = Arc::new(AtomicBool::new(false));
-            let c2 = c.try_clone().unwrap();
-            let r2 = r.try_clone().unwrap();
-            let stop2 = Arc::clone(&stop);
-            let done2 = Arc::clone(&done);
-            let bg = std::thread::spawn(move || utilities::relay_half(r2, c2, &stop2, &done2));
-            utilities::relay_half(c, r, &stop, &done);
-            bg.join().unwrap();
-            let _ = tx_c.send(());
-        });
-        let mut client = std::net::TcpStream::connect(local_addr).unwrap();
-        client.set_read_timeout(Some(std::time::Duration::from_secs(2))).unwrap();
-        client.write_all(b"PING").unwrap();
-        client.shutdown(std::net::Shutdown::Write).unwrap();
-        let mut resp = Vec::new();
-        client.read_to_end(&mut resp).unwrap();
-        assert_eq!(resp, b"PONG_FULL_RESPONSE");
-        rx_c.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
-        relay_t.join().unwrap();
-        srv.join().unwrap();
     }
 
     #[test]

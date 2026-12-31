@@ -1,5 +1,7 @@
 use crate::events::{CoreEvent, EventTx};
-use crate::state::{find_binary, AppCore};
+use crate::state::{find_binary, is_windows_reserved_name, AppCore};
+#[cfg(windows)]
+use crate::state::CREATE_NO_WINDOW;
 use futures_util::StreamExt;
 use reqwest::header::{
     ACCEPT_ENCODING, ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE,
@@ -20,15 +22,85 @@ use tokio::sync::watch;
 use url::Url;
 use uuid::Uuid;
 
-#[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
 const MIN_MULTIPART_BYTES: u64 = 1_048_576; // 1 MB
 
 static CANCEL_GEN: AtomicU64 = AtomicU64::new(1);
 static DL_ACTIVE_WORKERS: AtomicUsize = AtomicUsize::new(0);
+static DL_SPEED_LIMIT_KBS: AtomicU64 = AtomicU64::new(0);
+static DL_TOKEN_BUCKET: OnceLock<Mutex<(f64, Instant)>> = OnceLock::new();
 static SHUTDOWN_AUTO_RESUME_IDS: OnceLock<Mutex<HashMap<PathBuf, Vec<String>>>> = OnceLock::new();
 static PENDING_AUTO_RESUME_IDS: OnceLock<Mutex<HashMap<PathBuf, Vec<String>>>> = OnceLock::new();
+
+pub fn set_dl_speed_limit_kbs(kbs: u32) {
+    let prev = DL_SPEED_LIMIT_KBS.swap(kbs as u64, Ordering::AcqRel);
+    if prev != kbs as u64 {
+        if let Some(bucket) = DL_TOKEN_BUCKET.get() {
+            let mut guard = crate::state::lock_unpoison(bucket);
+            let burst = if kbs == 0 {
+                0.0
+            } else {
+                ((kbs as f64) * 1024.0).max(65_536.0)
+            };
+            *guard = (burst, Instant::now());
+        }
+    }
+}
+
+fn max_concurrent_downloads(core: &AppCore) -> usize {
+    let n = crate::state::lock_unpoison(&core.config).dl_max_concurrent;
+    (n as usize).clamp(1, 6)
+}
+
+async fn throttle_http_bytes(bytes: usize) {
+    let limit_kbs = DL_SPEED_LIMIT_KBS.load(Ordering::Acquire);
+    if limit_kbs == 0 || bytes == 0 {
+        return;
+    }
+    let rate_bps = (limit_kbs as f64) * 1024.0;
+    let sleep_dur = {
+        let bucket = DL_TOKEN_BUCKET.get_or_init(|| Mutex::new((rate_bps, Instant::now())));
+        let mut guard = crate::state::lock_unpoison(bucket);
+        let now = Instant::now();
+        let elapsed = now.duration_since(guard.1).as_secs_f64();
+        guard.1 = now;
+        let max_burst = rate_bps.max(65_536.0);
+        guard.0 = (guard.0 + elapsed * rate_bps).min(max_burst) - (bytes as f64);
+        if guard.0 < 0.0 {
+            let wait_secs = -guard.0 / rate_bps;
+            Duration::from_secs_f64(wait_secs)
+        } else {
+            Duration::ZERO
+        }
+    };
+    if !sleep_dur.is_zero() {
+        tokio::time::sleep(sleep_dur).await;
+    }
+}
+
+#[cfg(windows)]
+fn send_wm_close_to_pid(pid: u32) {
+    use std::ffi::c_void;
+    type EnumProc = unsafe extern "system" fn(isize, isize) -> i32;
+    const WM_CLOSE: u32 = 0x0010;
+    #[link(name = "user32")]
+    extern "system" {
+        fn EnumWindows(cb: EnumProc, lparam: isize) -> i32;
+        fn GetWindowThreadProcessId(hwnd: isize, lpdw_process_id: *mut u32) -> u32;
+        fn PostMessageW(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> i32;
+    }
+    unsafe extern "system" fn enum_cb(hwnd: isize, target_pid: isize) -> i32 {
+        let mut wpid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, &mut wpid);
+        if wpid == target_pid as u32 {
+            let _ = PostMessageW(hwnd, WM_CLOSE, 0, 0);
+        }
+        let _ = std::ptr::null::<c_void>();
+        1
+    }
+    unsafe {
+        let _ = EnumWindows(enum_cb, pid as isize);
+    }
+}
 
 struct ActiveDlGuard;
 
@@ -291,7 +363,6 @@ const MIN_CHUNK_BYTES: u64 = 262_144; // 256 KB
 const MIN_STEAL_BYTES: u64 = 2 * 1024 * 1024; // 2 MB
 const WRITE_CHUNK_BYTES: usize = 65_536; // 64 KB
 const FILE_BUFFER_BYTES: usize = 512 * 1024; // 512 KB
-const MAX_CONCURRENT_DOWNLOADS: usize = 3;
 const MAX_RETRIES: u32 = 4;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1377,10 +1448,24 @@ pub fn detect_dl_tools_sync() -> Vec<DlToolStatus> {
     ]
 }
 
-pub async fn detect_dl_tools() -> Result<Vec<DlToolStatus>, String> {
-    tokio::task::spawn_blocking(detect_dl_tools_sync)
-        .await
-        .map_err(|e| e.to_string())
+pub fn extract_all_url_tokens(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for tok in raw.split_whitespace() {
+        let cleaned = tok
+            .trim_matches(|c: char| matches!(c, ',' | ';' | '"' | '\'' | '(' | ')' | '[' | ']' | '<' | '>'));
+        if !(cleaned.starts_with("http://") || cleaned.starts_with("https://")) {
+            continue;
+        }
+        let candidate: String = cleaned.chars().take(2048).collect();
+        if Url::parse(&candidate).is_ok() && seen.insert(candidate.clone()) {
+            out.push(candidate);
+            if out.len() >= 50 {
+                break;
+            }
+        }
+    }
+    out
 }
 
 pub fn extract_first_url_token(raw: &str) -> String {
@@ -1782,13 +1867,36 @@ pub fn bucket_video_height(eff_height: u64) -> Option<u32> {
 }
 
 pub fn build_video_quality_labels(entries: &[(u64, f64)]) -> Vec<String> {
-    let mut tiers: std::collections::BTreeMap<u32, f64> = std::collections::BTreeMap::new();
-    for &(eff_h, fps) in entries {
+    let expanded: Vec<(u64, f64, u64)> = entries.iter().map(|&(h, fps)| (h, fps, 0)).collect();
+    build_video_quality_labels_with_sizes(&expanded)
+}
+
+fn format_approx_size(bytes: u64) -> String {
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("~{:.2} GB", b / GB)
+    } else if b >= MB {
+        format!("~{:.0} MB", b / MB)
+    } else if b >= 1024.0 {
+        format!("~{:.0} KB", b / 1024.0)
+    } else {
+        format!("~{} B", bytes)
+    }
+}
+
+pub fn build_video_quality_labels_with_sizes(entries: &[(u64, f64, u64)]) -> Vec<String> {
+    let mut tiers: std::collections::BTreeMap<u32, (f64, u64)> = std::collections::BTreeMap::new();
+    for &(eff_h, fps, est_bytes) in entries {
         if let Some(tier) = bucket_video_height(eff_h) {
             let safe_fps = if fps.is_finite() && fps > 0.0 { fps } else { 0.0 };
-            let slot = tiers.entry(tier).or_insert(0.0);
-            if safe_fps > *slot {
-                *slot = safe_fps;
+            let slot = tiers.entry(tier).or_insert((0.0, 0));
+            if safe_fps > slot.0 {
+                slot.0 = safe_fps;
+            }
+            if est_bytes > slot.1 {
+                slot.1 = est_bytes;
             }
         }
     }
@@ -1798,11 +1906,16 @@ pub fn build_video_quality_labels(entries: &[(u64, f64)]) -> Vec<String> {
     tiers
         .into_iter()
         .rev()
-        .map(|(tier, fps)| {
-            if fps >= 48.0 {
+        .map(|(tier, (fps, est_bytes))| {
+            let base = if fps >= 48.0 {
                 format!("{}p{}", tier, fps.round() as u32)
             } else {
                 format!("{}p", tier)
+            };
+            if est_bytes > 0 {
+                format!("{} ({})", base, format_approx_size(est_bytes))
+            } else {
+                base
             }
         })
         .collect()
@@ -1949,8 +2062,23 @@ pub enum ParsedMediaFormat {
     },
 }
 
+fn strip_parenthetical_notes(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut depth = 0usize;
+    for ch in s.chars() {
+        match ch {
+            '(' => depth += 1,
+            ')' if depth > 0 => depth -= 1,
+            _ if depth == 0 => out.push(ch),
+            _ => {}
+        }
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 pub fn parse_media_format(fmt: &str) -> ParsedMediaFormat {
-    let upper = fmt.to_ascii_uppercase();
+    let stripped = strip_parenthetical_notes(fmt);
+    let upper = stripped.to_ascii_uppercase();
     if upper.starts_with("AUDIO") {
         if upper.contains("FLAC") {
             return ParsedMediaFormat::Audio {
@@ -2002,7 +2130,7 @@ pub fn parse_media_format(fmt: &str) -> ParsedMediaFormat {
         "mp4"
     };
     ParsedMediaFormat::Video {
-        height: parse_target_video_height(fmt),
+        height: parse_target_video_height(&stripped),
         out_ext,
     }
 }
@@ -2046,27 +2174,25 @@ pub fn parse_ugoira_format(fmt: &str) -> (&'static str, bool) {
 }
 
 pub fn parse_target_video_height(format: &str) -> Option<u32> {
-    if format.contains("4320") || format.contains("8K") {
-        Some(4320)
-    } else if format.contains("2160") || format.contains("4K") {
-        Some(2160)
-    } else if format.contains("1440") {
-        Some(1440)
-    } else if format.contains("1080") {
-        Some(1080)
-    } else if format.contains("720") {
-        Some(720)
-    } else if format.contains("480") {
-        Some(480)
-    } else if format.contains("360") {
-        Some(360)
-    } else if format.contains("240") {
-        Some(240)
-    } else if format.contains("144") {
-        Some(144)
-    } else {
-        None
+    let clean = strip_parenthetical_notes(format).to_ascii_uppercase();
+    for (needle, h) in [
+        ("4320", 4320),
+        ("8K", 4320),
+        ("2160", 2160),
+        ("4K", 2160),
+        ("1440", 1440),
+        ("1080", 1080),
+        ("720", 720),
+        ("480", 480),
+        ("360", 360),
+        ("240", 240),
+        ("144", 144),
+    ] {
+        if clean.contains(needle) {
+            return Some(h);
+        }
     }
+    None
 }
 
 async fn resolve_gdrive_direct(
@@ -3162,9 +3288,31 @@ pub async fn inspect_download_url(
         .and_then(|v| v.as_f64())
         .map(|d| d.max(0.0) as u64);
 
+    let json_size_bytes = |v: &serde_json::Value| -> u64 {
+        v.get("filesize")
+            .and_then(|x| x.as_u64().or_else(|| x.as_f64().map(|f| f.max(0.0) as u64)))
+            .or_else(|| {
+                v.get("filesize_approx")
+                    .and_then(|x| x.as_u64().or_else(|| x.as_f64().map(|f| f.max(0.0) as u64)))
+            })
+            .unwrap_or(0)
+    };
     let is_playlist_type = json_val.get("_type").and_then(|v| v.as_str()) == Some("playlist");
-    let mut all_video_entries: Vec<(u64, f64)> = Vec::new();
-    let mut per_ext_entries: HashMap<&'static str, Vec<(u64, f64)>> = HashMap::new();
+    let mut best_audio_bytes: u64 = 0;
+    if let Some(arr) = json_val.get("formats").and_then(|v| v.as_array()) {
+        for f in arr {
+            let vcodec = f.get("vcodec").and_then(|v| v.as_str());
+            let acodec = f.get("acodec").and_then(|v| v.as_str());
+            if vcodec == Some("none") && acodec.is_some() && acodec != Some("none") {
+                let sz = json_size_bytes(f);
+                if sz > best_audio_bytes {
+                    best_audio_bytes = sz;
+                }
+            }
+        }
+    }
+    let mut all_video_entries: Vec<(u64, f64, u64)> = Vec::new();
+    let mut per_ext_entries: HashMap<&'static str, Vec<(u64, f64, u64)>> = HashMap::new();
     let mut has_video = false;
     let mut is_playlist_default = false;
     if let Some(arr) = json_val.get("formats").and_then(|v| v.as_array()) {
@@ -3190,11 +3338,18 @@ pub async fn inspect_download_url(
                 continue;
             }
             has_video = true;
+            let raw_sz = json_size_bytes(f);
+            let acodec_opt = f.get("acodec").and_then(|v| v.as_str());
+            let est_bytes = if raw_sz > 0 && acodec_opt == Some("none") {
+                raw_sz.saturating_add(best_audio_bytes)
+            } else {
+                raw_sz
+            };
             // Use short edge so vertical 1080×1920 Shorts/Reels classify as 1080p.
             let eff = if w > 0 && h > 0 { w.min(h) } else { h.max(w) };
             let fps = f.get("fps").and_then(|v| v.as_f64()).unwrap_or(0.0);
             if eff > 0 {
-                all_video_entries.push((eff, fps));
+                all_video_entries.push((eff, fps, est_bytes));
             }
             let container = match ext_lower.as_str() {
                 "mp4" | "m4v" => Some("MP4"),
@@ -3206,7 +3361,7 @@ pub async fn inspect_download_url(
             if let Some(c) = container {
                 let bucket = per_ext_entries.entry(c).or_default();
                 if eff > 0 {
-                    bucket.push((eff, fps));
+                    bucket.push((eff, fps, est_bytes));
                 }
             }
         }
@@ -3215,8 +3370,9 @@ pub async fn inspect_download_url(
         let w = json_val.get("width").and_then(|v| v.as_u64()).unwrap_or(0);
         let eff = if w > 0 { w.min(h) } else { h };
         let fps = json_val.get("fps").and_then(|v| v.as_f64()).unwrap_or(0.0);
-        all_video_entries.push((eff, fps));
-        per_ext_entries.entry("MP4").or_default().push((eff, fps));
+        let est_bytes = json_size_bytes(&json_val);
+        all_video_entries.push((eff, fps, est_bytes));
+        per_ext_entries.entry("MP4").or_default().push((eff, fps, est_bytes));
     } else if is_playlist_type {
         has_video = true;
         is_playlist_default = true;
@@ -3242,7 +3398,7 @@ pub async fn inspect_download_url(
             if video_formats.is_empty() {
                 video_formats.push("MP4".into());
             }
-            let all_labels = build_video_quality_labels(&all_video_entries);
+            let all_labels = build_video_quality_labels_with_sizes(&all_video_entries);
             qualities_by_format.insert("ALL".into(), all_labels.clone());
             for c in &video_formats {
                 if c == "MP4" {
@@ -3251,7 +3407,7 @@ pub async fn inspect_download_url(
                     let labels = per_ext_entries
                         .get(c.as_str())
                         .filter(|v| !v.is_empty())
-                        .map(|v| build_video_quality_labels(v))
+                        .map(|v| build_video_quality_labels_with_sizes(v))
                         .unwrap_or_else(|| all_labels.clone());
                     qualities_by_format.insert(c.clone(), labels);
                 }
@@ -3394,7 +3550,7 @@ pub async fn start_download_from_preview(
             return Err("This link is already downloading.".into());
         }
         let can_start = guard.iter().filter(|d| d.status == "active").count()
-            < MAX_CONCURRENT_DOWNLOADS;
+            < max_concurrent_downloads(&core);
         let item = DownloadItem {
             id: id.clone(),
             title: initial_title,
@@ -3471,6 +3627,7 @@ pub async fn start_download_from_preview(
                     .await;
                 }
                 _ if engine == "Rust HTTP" => {
+                    set_dl_speed_limit_kbs(crate::state::lock_unpoison(&core_clone.config).dl_speed_limit_kbs);
                     run_http_download(
                         core_clone.events.clone(),
                         core_clone.download_client.clone(),
@@ -3625,16 +3782,6 @@ pub fn choose_http_conns(total_bytes: u64, requested_threads: u8) -> usize {
         }
     };
     target.min(max_by_size).max(1)
-}
-
-fn is_windows_reserved_name(stem: &str) -> bool {
-    let base = stem.split('.').next().unwrap_or(stem).trim();
-    matches!(
-        base.to_ascii_uppercase().as_str(),
-        "CON" | "PRN" | "AUX" | "NUL"
-            | "COM1" | "COM2" | "COM3" | "COM4" | "COM5" | "COM6" | "COM7" | "COM8" | "COM9"
-            | "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7" | "LPT8" | "LPT9"
-    )
 }
 
 pub fn sanitize_filename(name: &str) -> String {
@@ -3913,17 +4060,18 @@ pub fn list_downloads(core: &Arc<AppCore>) -> Vec<DownloadItem> {
     crate::state::lock_unpoison(&core.downloads).clone()
 }
 
-fn pump_download_queue(core: &Arc<AppCore>) {
+pub fn pump_download_queue(core: &Arc<AppCore>) {
     let to_start: Vec<(DownloadItem, u64, watch::Receiver<bool>)> = {
         let mut started = Vec::new();
         let mut guard = crate::state::lock_unpoison(&core.downloads);
+        let max_conc = max_concurrent_downloads(core);
         let mut active = guard.iter().filter(|d| d.status == "active").count();
-        if active >= MAX_CONCURRENT_DOWNLOADS {
+        if active >= max_conc {
             return;
         }
         // New items are inserted at index 0, so scan in reverse for FIFO order.
         for item in guard.iter_mut().rev() {
-            if active >= MAX_CONCURRENT_DOWNLOADS {
+            if active >= max_conc {
                 break;
             }
             if item.status == "queued" {
@@ -3957,85 +4105,83 @@ fn pump_download_queue(core: &Arc<AppCore>) {
     }
 }
 
-pub async fn start_download(
-    core: Arc<AppCore>,
-    url: String,
-    format: String,
-    playlist: bool,
-    threads: u8,
-) -> Result<DownloadItem, String> {
-    let normalized = normalize_download_url(&url)?;
-    if has_active_download_for_url(&core, &normalized) {
-        return Err("This link is already downloading.".into());
-    }
-    let parsed = Url::parse(&normalized).map_err(|_| "Enter a valid URL (http/https)".to_string())?;
-    let dl_dir = PathBuf::from(crate::state::lock_unpoison(&core.config).download_dir.clone());
-    fs::create_dir_all(&dl_dir).map_err(|e| format!("Failed to create download folder: {}", e))?;
-
-    let initial_engine = if format == "Direct HTTP" {
-        "Rust HTTP"
-    } else if playlist || format.starts_with("Video") || format.starts_with("Audio") {
-        "yt-dlp"
-    } else {
-        "Auto"
-    };
-
-    let id = Uuid::new_v4().to_string();
-    let (item, cancel_rx_opt) = {
+pub fn pause_all_downloads(core: &Arc<AppCore>) {
+    let (to_pause, txs) = {
         let mut guard = crate::state::lock_unpoison(&core.downloads);
-        if guard
-            .iter()
-            .any(|d| d.url == normalized && matches!(d.status.as_str(), "active" | "queued"))
-        {
-            return Err("This link is already downloading.".into());
+        let mut paused = Vec::new();
+        for item in guard.iter_mut() {
+            if item.status == "active" || item.status == "queued" {
+                item.status = "paused".into();
+                item.speed_bps = 0.0;
+                item.stage = None;
+                paused.push(item.clone());
+            }
         }
-        let can_start = guard.iter().filter(|d| d.status == "active").count()
-            < MAX_CONCURRENT_DOWNLOADS;
-        let item = DownloadItem {
-            id: id.clone(),
-            title: format!("Preparing {}", parsed.host_str().unwrap_or("link")),
-            url: normalized,
-            engine: initial_engine.into(),
-            format,
-            status: if can_start { "active" } else { "queued" }.into(),
-            downloaded_bytes: 0,
-            total_bytes: 0,
-            progress: 0.0,
-            speed_bps: 0.0,
-            file_path: String::new(),
-            error: None,
-            playlist,
-            threads: match threads {
-                8 | 16 | 32 => threads,
-                _ => 0,
-            },
-            stage: None,
-        };
-        let rx = if can_start {
-            Some(insert_cancel_entry(&core.dl_cancels, id.clone()))
-        } else {
-            None
-        };
-        guard.insert(0, item.clone());
-        (item, rx)
+        let txs: Vec<_> = crate::state::lock_unpoison(&core.dl_cancels)
+            .values()
+            .map(|(_, tx)| tx.clone())
+            .collect();
+        (paused, txs)
     };
-    emit_update(&core.events, &item);
-    persist_downloads(&core);
-
-    if let Some((run_gen, cancel_rx)) = cancel_rx_opt {
-        let active_guard = ActiveDlGuard::enter();
-        let core_clone = Arc::clone(&core);
-        tokio::spawn(run_download_dispatch(
-            core_clone,
-            item.clone(),
-            false,
-            run_gen,
-            cancel_rx,
-            active_guard,
-        ));
+    for tx in txs {
+        let _ = tx.send(true);
     }
+    for item in &to_pause {
+        remove_shutdown_auto_resume_id(&core.app_data_dir, &item.id);
+        emit_update(&core.events, item);
+    }
+    if !to_pause.is_empty() {
+        persist_downloads(core);
+    }
+}
 
-    Ok(item)
+pub fn resume_all_downloads(core: &Arc<AppCore>) {
+    let changed = {
+        let mut guard = crate::state::lock_unpoison(&core.downloads);
+        let mut items = Vec::new();
+        for item in guard.iter_mut() {
+            if item.status == "paused" {
+                item.status = "queued".into();
+                item.error = None;
+                item.speed_bps = 0.0;
+                item.stage = None;
+                items.push(item.clone());
+            }
+        }
+        items
+    };
+    for item in &changed {
+        remove_shutdown_auto_resume_id(&core.app_data_dir, &item.id);
+        emit_update(&core.events, item);
+    }
+    if !changed.is_empty() {
+        persist_downloads(core);
+        pump_download_queue(core);
+    }
+}
+
+pub fn retry_failed_downloads(core: &Arc<AppCore>) {
+    let changed = {
+        let mut guard = crate::state::lock_unpoison(&core.downloads);
+        let mut items = Vec::new();
+        for item in guard.iter_mut() {
+            if item.status == "error" {
+                item.status = "queued".into();
+                item.error = None;
+                item.speed_bps = 0.0;
+                item.stage = None;
+                items.push(item.clone());
+            }
+        }
+        items
+    };
+    for item in &changed {
+        emit_update(&core.events, item);
+    }
+    if !changed.is_empty() {
+        persist_downloads(core);
+        pump_download_queue(core);
+    }
 }
 
 pub fn pause_download(core: &Arc<AppCore>, id: &str) -> Result<(), String> {
@@ -4155,7 +4301,7 @@ pub async fn resume_download(core: Arc<AppCore>, id: String) -> Result<(), Strin
     let (item, is_resume, cancel_rx_opt) = {
         let mut guard = crate::state::lock_unpoison(&core.downloads);
         let can_start = guard.iter().filter(|d| d.status == "active").count()
-            < MAX_CONCURRENT_DOWNLOADS;
+            < max_concurrent_downloads(&core);
         let Some(found) = guard.iter_mut().find(|d| d.id == id) else {
             return Err("Download item not found".into());
         };
@@ -4315,33 +4461,6 @@ pub fn cancel_all_downloads(core: &Arc<AppCore>) {
     persist_downloads(core);
 }
 
-pub async fn pick_cookies_file(core: Arc<AppCore>) -> Result<Option<(String, usize)>, String> {
-    let picked = tokio::task::spawn_blocking(|| {
-        let file = rfd::FileDialog::new()
-            .set_title("Select cookies.txt (Netscape format)")
-            .add_filter("Cookies file", &["txt"])
-            .pick_file();
-        let Some(f) = file else {
-            return Ok(None);
-        };
-        let count = validate_cookies_file(&f)?;
-        Ok::<Option<(PathBuf, usize)>, String>(Some((f, count)))
-    })
-    .await
-    .map_err(|e| e.to_string())??;
-
-    let Some((file, count)) = picked else {
-        return Ok(None);
-    };
-    let path_str = file.to_string_lossy().to_string();
-    let mut cfg = crate::state::lock_unpoison(&core.config);
-    cfg.cookies_file = Some(path_str.clone());
-    core.save_config(&cfg)?;
-    drop(cfg);
-    set_active_cookies_path(Some(file));
-    Ok(Some((path_str, count)))
-}
-
 pub fn session_cookies_path(core: &AppCore) -> PathBuf {
     core.app_data_dir.join("session_cookies.txt")
 }
@@ -4353,7 +4472,6 @@ pub fn webview_profile_dir(core: &AppCore) -> PathBuf {
 #[derive(Debug, Clone)]
 pub enum SignInOutcome {
     Saved { path: String, count: usize },
-    SignedOut,
     Closed,
 }
 
@@ -4406,7 +4524,16 @@ pub async fn launch_signin_window(
         res = child.wait() => Some(res),
         _ = cancel_rx.changed() => {
             if *cancel_rx.borrow() {
-                let _ = child.kill().await;
+                #[cfg(windows)]
+                if let Some(pid) = child.id() {
+                    send_wm_close_to_pid(pid);
+                }
+                if tokio::time::timeout(Duration::from_millis(1500), child.wait())
+                    .await
+                    .is_err()
+                {
+                    let _ = child.kill().await;
+                }
                 if let Some(t) = stderr_task {
                     t.abort();
                 }
@@ -4432,7 +4559,7 @@ pub async fn launch_signin_window(
     match status.code() {
         Some(2) => {
             sign_out_session(&core);
-            return Ok(SignInOutcome::SignedOut);
+            return Ok(SignInOutcome::Closed);
         }
         Some(3) => {
             return Ok(SignInOutcome::Closed);
@@ -4885,6 +5012,7 @@ async fn run_download_dispatch(
                 d.format = item.format.clone();
             });
         }
+        set_dl_speed_limit_kbs(crate::state::lock_unpoison(&core.config).dl_speed_limit_kbs);
         run_http_download(
             core.events.clone(),
             core.download_client.clone(),
@@ -4912,7 +5040,18 @@ async fn run_ytdlp_download(
     item: DownloadItem,
     dl_dir: PathBuf,
     run_gen: u64,
+    cancel_rx: watch::Receiver<bool>,
+) {
+    run_ytdlp_download_inner(core, item, dl_dir, run_gen, cancel_rx, true).await;
+}
+
+async fn run_ytdlp_download_inner(
+    core: &Arc<AppCore>,
+    item: DownloadItem,
+    dl_dir: PathBuf,
+    run_gen: u64,
     mut cancel_rx: watch::Receiver<bool>,
+    allow_subs: bool,
 ) {
     let app = &core.events;
     let downloads = &core.downloads;
@@ -4971,6 +5110,15 @@ async fn run_ytdlp_download(
     });
     persist_downloads(core);
 
+    let (speed_limit_kbs, embed_meta, embed_subs) = {
+        let cfg = crate::state::lock_unpoison(&core.config);
+        (
+            cfg.dl_speed_limit_kbs,
+            cfg.dl_embed_metadata,
+            cfg.dl_embed_subs,
+        )
+    };
+    set_dl_speed_limit_kbs(speed_limit_kbs);
     let cookies_file = configured_cookies_path(core);
     let mut cmd = Command::new(&ytdlp_path);
     #[cfg(windows)]
@@ -5001,6 +5149,37 @@ async fn run_ytdlp_download(
         .arg("extractor:exp=1:15")
         .arg("-P")
         .arg(&dl_dir);
+    if speed_limit_kbs > 0 {
+        cmd.arg("--limit-rate").arg(format!("{}K", speed_limit_kbs));
+    }
+    if ffmpeg_path.is_some() && embed_meta {
+        cmd.arg("--embed-metadata");
+        let thumb_ok = match parsed_fmt {
+            ParsedMediaFormat::Audio { ext, .. } => matches!(ext, "mp3" | "m4a" | "flac"),
+            ParsedMediaFormat::Video { out_ext, .. } => matches!(out_ext, "mp4" | "mkv"),
+        };
+        if thumb_ok {
+            cmd.arg("--embed-thumbnail");
+        }
+    }
+    let subs_requested = ffmpeg_path.is_some()
+        && embed_subs
+        && allow_subs
+        && matches!(
+            parsed_fmt,
+            ParsedMediaFormat::Video {
+                out_ext: "mp4" | "mkv" | "webm",
+                ..
+            }
+        );
+    if subs_requested {
+        cmd.args([
+            "--write-subs",
+            "--sub-langs",
+            "en,vi",
+            "--embed-subs",
+        ]);
+    }
     if let Some(ref ck) = cookies_file {
         cmd.arg("--cookies").arg(ck);
     }
@@ -5603,17 +5782,33 @@ async fn run_ytdlp_download(
             persist_downloads(core);
         }
         _ => {
-            if !remove_cancel_if_gen(cancels, &item.id, run_gen)
-                || !is_download_present(downloads, &item.id)
-            {
-                return;
-            }
             let pref = crate::state::lock_unpoison(&last_err_line).clone();
             let raw_err = if !pref.is_empty() {
                 pref
             } else {
                 crate::state::lock_unpoison(&last_err).clone()
             };
+            let raw_lower = raw_err.to_ascii_lowercase();
+            let sub_failed = subs_requested
+                && (raw_lower.contains("subtitle")
+                    || raw_lower.contains("timedtext")
+                    || (raw_lower.contains("429") && raw_lower.contains("sub")));
+            if sub_failed {
+                return Box::pin(run_ytdlp_download_inner(
+                    core,
+                    item,
+                    dl_dir,
+                    run_gen,
+                    cancel_rx,
+                    false,
+                ))
+                .await;
+            }
+            if !remove_cancel_if_gen(cancels, &item.id, run_gen)
+                || !is_download_present(downloads, &item.id)
+            {
+                return;
+            }
             let has_domain_ck = cookies_file
                 .as_deref()
                 .is_some_and(|ck| has_auth_cookie_for_url(ck, &item.url));
@@ -5735,7 +5930,7 @@ fn encode_ugoira_zip_to_file(
             let q = if high_quality { "90" } else { "75" };
             cmd.args([
                 "-c:v",
-                "libwebp",
+                "libwebp_anim",
                 "-lossless",
                 "0",
                 "-quality",
@@ -6067,6 +6262,7 @@ async fn run_gallery_download(
                 next = tokio::time::timeout(Duration::from_secs(30), stream.next()) => {
                     match next {
                         Ok(Some(Ok(bytes))) => {
+                            throttle_http_bytes(bytes.len()).await;
                             if let Err(e) = writer.write_all(&bytes) {
                                 stream_err = Some(e.to_string());
                                 break;
@@ -6530,6 +6726,7 @@ async fn run_ugoira_download(
                     d.status = "error".into();
                     d.speed_bps = 0.0;
                     d.error = Some(e);
+                    d.stage = None;
                 });
                 return;
             }
@@ -6566,6 +6763,7 @@ async fn run_ugoira_download(
         d.total_bytes = final_size;
         d.progress = 100.0;
         d.speed_bps = 0.0;
+        d.stage = None;
         d.engine = "Pixiv Ugoira".into();
     });
 }
@@ -6896,6 +7094,7 @@ async fn download_range_sequential(
                 next = tokio::time::timeout(Duration::from_secs(30), stream.next()) => {
                     match next {
                         Ok(Some(Ok(bytes))) => {
+                            throttle_http_bytes(bytes.len()).await;
                             for piece in bytes.chunks(WRITE_CHUNK_BYTES) {
                                 if chunk.current > end {
                                     break;
@@ -7651,6 +7850,7 @@ async fn run_http_download(
                                 next = tokio::time::timeout(Duration::from_secs(30), stream.next()) => {
                                     match next {
                                         Ok(Some(Ok(bytes))) => {
+                                            throttle_http_bytes(bytes.len()).await;
                                             for piece in bytes.chunks(WRITE_CHUNK_BYTES) {
                                                 let limit = slot.end.load(Ordering::Acquire);
                                                 if offset > limit {
@@ -8339,6 +8539,7 @@ async fn run_http_download(
                 next = tokio::time::timeout(Duration::from_secs(30), stream.next()) => {
                     match next {
                         Ok(Some(Ok(bytes))) => {
+                            throttle_http_bytes(bytes.len()).await;
                             if let Err(e) = writer.write_all(&bytes) {
                                 last_err = Some(e.to_string());
                                 let _ = writer.flush();
@@ -11399,5 +11600,59 @@ mod tests {
         assert!(eof_res.is_err(), "expected error on clean truncated 206 EOF, got {:?}", eof_res);
         assert!(eof_start.elapsed() < Duration::from_secs(15));
         eof_task.abort();
+    }
+
+    #[test]
+    fn v200_extract_all_urls_and_size_label_parsing() {
+        let raw = "check https://example.com/a.mp4, (https://example.com/b.png) https://example.com/a.mp4 ftp://ignored http://127.0.0.1:8080/c";
+        let got = extract_all_url_tokens(raw);
+        assert_eq!(
+            got,
+            vec![
+                "https://example.com/a.mp4",
+                "https://example.com/b.png",
+                "http://127.0.0.1:8080/c",
+            ]
+        );
+        let many = (0..60)
+            .map(|i| format!("https://example.com/f{}", i))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(extract_all_url_tokens(&many).len(), 50);
+
+        assert_eq!(
+            parse_media_format("Video · 1080p · MP4 (~84 MB)"),
+            ParsedMediaFormat::Video {
+                height: Some(1080),
+                out_ext: "mp4"
+            }
+        );
+        assert_eq!(
+            parse_media_format("Video · 720p60 · WebM (~42 MB)"),
+            ParsedMediaFormat::Video {
+                height: Some(720),
+                out_ext: "webm"
+            }
+        );
+        // Middle (~size) must NOT be misparsed as video height.
+        assert_eq!(
+            parse_media_format("Video · Best (~480 MB) · MP4"),
+            ParsedMediaFormat::Video {
+                height: None,
+                out_ext: "mp4"
+            }
+        );
+        assert_eq!(
+            parse_media_format("Video · 360p (~720 MB) · MP4"),
+            ParsedMediaFormat::Video {
+                height: Some(360),
+                out_ext: "mp4"
+            }
+        );
+        let labels = build_video_quality_labels_with_sizes(&[
+            (1080, 60.0, 84 * 1024 * 1024),
+            (720, 30.0, 0),
+        ]);
+        assert_eq!(labels, vec!["1080p60 (~84 MB)", "720p"]);
     }
 }

@@ -17,10 +17,6 @@ pub enum CanvasMode {
     Redact {
         boxes: Vec<[f32; 4]>,
     },
-    SplitGrid {
-        rows: u32,
-        cols: u32,
-    },
     ColorPick {
         point: Option<[f32; 2]>,
     },
@@ -43,7 +39,8 @@ pub enum CanvasEvent {
     ColorPicked([f32; 2]),
     PointMoved([f32; 2]),
     CompareSplitChanged(f32),
-    PanDelta([f32; 2]),
+    PanSet([f32; 2]),
+    WheelZoom(f32),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,12 +59,49 @@ enum CropHandle {
 
 #[derive(Default)]
 pub struct InteractiveState {
+    mode_tag: u8,
     dragging: bool,
+    panning: bool,
     crop_handle: Option<CropHandle>,
     drag_start: Option<[f32; 2]>,
     drag_curr: Option<[f32; 2]>,
     last_pan_pos: Option<Point>,
     orig_rect: [f32; 4],
+}
+
+impl InteractiveState {
+    fn reset_drag(&mut self) {
+        self.dragging = false;
+        self.panning = false;
+        self.crop_handle = None;
+        self.drag_start = None;
+        self.drag_curr = None;
+        self.last_pan_pos = None;
+    }
+}
+
+fn mode_tag(mode: &CanvasMode) -> u8 {
+    match mode {
+        CanvasMode::Preview => 0,
+        CanvasMode::Crop { .. } => 1,
+        CanvasMode::Straighten => 2,
+        CanvasMode::Redact { .. } => 3,
+        CanvasMode::ColorPick { .. } => 4,
+        CanvasMode::DragPoint { .. } => 5,
+        CanvasMode::Compare {
+            split_active: true,
+            overlay_opacity: None,
+            ..
+        } => 6,
+        CanvasMode::Compare { .. } => 7,
+    }
+}
+
+fn max_pan_for(bounds: Rectangle, fitted: Rectangle) -> [f32; 2] {
+    let margin = 16.0_f32;
+    let mx = ((fitted.width - bounds.width) * 0.5 + margin).max(0.0);
+    let my = ((fitted.height - bounds.height) * 0.5 + margin).max(0.0);
+    [mx, my]
 }
 
 fn fit_rect_zoom(
@@ -106,67 +140,81 @@ fn safe_clamp(v: f32, lo: f32, hi: f32) -> f32 {
     v.clamp(lo, hi.max(lo))
 }
 
+/// Exact aspect-locked `(w, h)` in normalized space fitting within `avail_w × avail_h`.
+fn fit_aspect_size(
+    avail_w: f32,
+    avail_h: f32,
+    target_w: f32,
+    ratio: f32,
+    iw: f32,
+    ih: f32,
+    min_norm: f32,
+) -> (f32, f32) {
+    let aw = avail_w.max(0.0001);
+    let ah = avail_h.max(0.0001);
+    let k = iw / (ratio * ih); // h = w * k
+    let max_w = aw.min(ah / k);
+    let min_w = min_norm.max(min_norm / k).min(max_w);
+    let w = safe_clamp(target_w, min_w, max_w);
+    let h = w * k;
+    (w, h.min(ah))
+}
+
 fn normalize_box(a: [f32; 2], b: [f32; 2], aspect: Option<f32>, img_w: u32, img_h: u32) -> [f32; 4] {
     let min_s = 0.02_f32;
-    let Some(target_ratio) = aspect else {
-        let x0 = a[0].min(b[0]).clamp(0.0, 1.0);
-        let y0 = a[1].min(b[1]).clamp(0.0, 1.0);
-        let w = safe_clamp((b[0] - a[0]).abs(), min_s.min(1.0 - x0), 1.0 - x0);
-        let h = safe_clamp((b[1] - a[1]).abs(), min_s.min(1.0 - y0), 1.0 - y0);
-        return [x0, y0, w, h];
+    let valid_aspect = aspect.filter(|r| r.is_finite() && *r > 0.0);
+    let Some(target_ratio) = valid_aspect else {
+        let mut x0 = a[0].min(b[0]).clamp(0.0, 1.0);
+        let mut y0 = a[1].min(b[1]).clamp(0.0, 1.0);
+        let w = safe_clamp((b[0] - a[0]).abs(), min_s, 1.0);
+        let h = safe_clamp((b[1] - a[1]).abs(), min_s, 1.0);
+        if x0 + w > 1.0 {
+            x0 = (1.0 - w).max(0.0);
+        }
+        if y0 + h > 1.0 {
+            y0 = (1.0 - h).max(0.0);
+        }
+        return [x0, y0, w.min(1.0 - x0), h.min(1.0 - y0)];
     };
 
     let drag_left = b[0] < a[0];
     let drag_up = b[1] < a[1];
-    let avail_w = if drag_left { a[0] } else { 1.0 - a[0] }.max(0.001);
-    let avail_h = if drag_up { a[1] } else { 1.0 - a[1] }.max(0.001);
+    let avail_w = if drag_left { a[0] } else { 1.0 - a[0] }.max(0.0001);
+    let avail_h = if drag_up { a[1] } else { 1.0 - a[1] }.max(0.0001);
 
     let iw = img_w.max(1) as f32;
     let ih = img_h.max(1) as f32;
     let dx = (b[0] - a[0]).abs();
     let dy_as_w = ((b[1] - a[1]).abs() * ih * target_ratio) / iw;
-    let mut w = safe_clamp(dx.max(dy_as_w), min_s.min(avail_w), avail_w);
-    let mut h = (w * iw) / (target_ratio * ih);
-    if h > avail_h {
-        h = avail_h;
-        w = safe_clamp((h * ih * target_ratio) / iw, min_s.min(avail_w), avail_w);
-    } else if h < min_s.min(avail_h) {
-        h = min_s.min(avail_h);
-        w = safe_clamp((h * ih * target_ratio) / iw, min_s.min(avail_w), avail_w);
+    let (w, h) = fit_aspect_size(avail_w, avail_h, dx.max(dy_as_w), target_ratio, iw, ih, min_s);
+    let x0 = if drag_left {
+        (a[0] - w).max(0.0)
+    } else {
+        a[0].min(1.0 - w)
     }
-    let x0 = if drag_left { (a[0] - w).max(0.0) } else { a[0].min(1.0 - w) }.max(0.0);
-    let y0 = if drag_up { (a[1] - h).max(0.0) } else { a[1].min(1.0 - h) }.max(0.0);
+    .max(0.0);
+    let y0 = if drag_up {
+        (a[1] - h).max(0.0)
+    } else {
+        a[1].min(1.0 - h)
+    }
+    .max(0.0);
     [x0, y0, w.min(1.0 - x0), h.min(1.0 - y0)]
 }
 
 /// Adjusts an existing normalized crop rect to match `aspect` (`pixel_w / pixel_h`), keeping its center.
 pub fn snap_crop_to_aspect(rect: [f32; 4], aspect: f32, img_w: u32, img_h: u32) -> [f32; 4] {
-    let iw = img_w.max(1) as f32;
-    let ih = img_h.max(1) as f32;
+    if !aspect.is_finite() || aspect <= 0.0 || img_w == 0 || img_h == 0 {
+        return rect;
+    }
+    let iw = img_w as f32;
+    let ih = img_h as f32;
     let cx = (rect[0] + rect[2] * 0.5).clamp(0.0, 1.0);
     let cy = (rect[1] + rect[3] * 0.5).clamp(0.0, 1.0);
 
-    let mut px_w = (rect[2] * iw).max(8.0);
-    let mut px_h = (rect[3] * ih).max(8.0);
-    let cur_ratio = px_w / px_h.max(1.0);
-    if cur_ratio > aspect {
-        px_w = px_h * aspect;
-    } else {
-        px_h = px_w / aspect;
-    }
-    if px_w > iw {
-        let s = iw / px_w;
-        px_w *= s;
-        px_h *= s;
-    }
-    if px_h > ih {
-        let s = ih / px_h;
-        px_w *= s;
-        px_h *= s;
-    }
-
-    let nw = safe_clamp(px_w / iw, 0.02, 1.0);
-    let nh = safe_clamp(px_h / ih, 0.02, 1.0);
+    let k = iw / (aspect * ih);
+    let target_w = rect[2].max(8.0 / iw).min((rect[3].max(8.0 / ih)) / k);
+    let (nw, nh) = fit_aspect_size(1.0, 1.0, target_w, aspect, iw, ih, 0.02);
     let nx = safe_clamp(cx - nw * 0.5, 0.0, 1.0 - nw);
     let ny = safe_clamp(cy - nh * 0.5, 0.0, 1.0 - nh);
     [nx, ny, nw, nh]
@@ -237,35 +285,37 @@ fn apply_crop_drag(
     let mut r = orig[0] + orig[2];
     let mut b = orig[1] + orig[3];
     let min_s = 0.03_f32;
+    let dx = curr[0] - start[0];
+    let dy = curr[1] - start[1];
 
     match handle {
         CropHandle::NW => {
-            l = safe_clamp(curr[0], 0.0, r - min_s);
-            t = safe_clamp(curr[1], 0.0, b - min_s);
+            l = safe_clamp(orig[0] + dx, 0.0, r - min_s);
+            t = safe_clamp(orig[1] + dy, 0.0, b - min_s);
         }
         CropHandle::NE => {
-            r = safe_clamp(curr[0], l + min_s, 1.0);
-            t = safe_clamp(curr[1], 0.0, b - min_s);
+            r = safe_clamp(orig[0] + orig[2] + dx, l + min_s, 1.0);
+            t = safe_clamp(orig[1] + dy, 0.0, b - min_s);
         }
         CropHandle::SW => {
-            l = safe_clamp(curr[0], 0.0, r - min_s);
-            b = safe_clamp(curr[1], t + min_s, 1.0);
+            l = safe_clamp(orig[0] + dx, 0.0, r - min_s);
+            b = safe_clamp(orig[1] + orig[3] + dy, t + min_s, 1.0);
         }
         CropHandle::SE => {
-            r = safe_clamp(curr[0], l + min_s, 1.0);
-            b = safe_clamp(curr[1], t + min_s, 1.0);
+            r = safe_clamp(orig[0] + orig[2] + dx, l + min_s, 1.0);
+            b = safe_clamp(orig[1] + orig[3] + dy, t + min_s, 1.0);
         }
         CropHandle::N => {
-            t = safe_clamp(curr[1], 0.0, b - min_s);
+            t = safe_clamp(orig[1] + dy, 0.0, b - min_s);
         }
         CropHandle::S => {
-            b = safe_clamp(curr[1], t + min_s, 1.0);
+            b = safe_clamp(orig[1] + orig[3] + dy, t + min_s, 1.0);
         }
         CropHandle::W => {
-            l = safe_clamp(curr[0], 0.0, r - min_s);
+            l = safe_clamp(orig[0] + dx, 0.0, r - min_s);
         }
         CropHandle::E => {
-            r = safe_clamp(curr[0], l + min_s, 1.0);
+            r = safe_clamp(orig[0] + orig[2] + dx, l + min_s, 1.0);
         }
         CropHandle::Move | CropHandle::NewBox => {}
     }
@@ -273,29 +323,28 @@ fn apply_crop_drag(
     let mut w = (r - l).max(min_s);
     let mut h = (b - t).max(min_s);
 
-    if let Some(ratio) = aspect {
+    if let Some(ratio) = aspect.filter(|x| x.is_finite() && *x > 0.0) {
         let iw = img_w.max(1) as f32;
         let ih = img_h.max(1) as f32;
+        let k = iw / (ratio * ih);
         match handle {
             CropHandle::N | CropHandle::S => {
-                let desired_w = (h * ih * ratio) / iw;
                 let mid_x = (l + r) * 0.5;
                 let avail_h = if handle == CropHandle::N { b } else { 1.0 - t };
-                w = safe_clamp(desired_w, min_s.min(1.0), 1.0);
-                h = ((w * iw) / (ratio * ih)).min(avail_h);
-                w = safe_clamp((h * ih * ratio) / iw, min_s.min(1.0), 1.0);
+                let (nw, nh) = fit_aspect_size(1.0, avail_h, h / k, ratio, iw, ih, min_s);
+                w = nw;
+                h = nh;
                 l = safe_clamp(mid_x - w * 0.5, 0.0, 1.0 - w);
                 if handle == CropHandle::N {
                     t = (b - h).max(0.0);
                 }
             }
             CropHandle::W | CropHandle::E => {
-                let desired_h = (w * iw) / (ratio * ih);
                 let mid_y = (t + b) * 0.5;
                 let avail_w = if handle == CropHandle::W { r } else { 1.0 - l };
-                h = safe_clamp(desired_h, min_s.min(1.0), 1.0);
-                w = ((h * ih * ratio) / iw).min(avail_w);
-                h = safe_clamp((w * iw) / (ratio * ih), min_s.min(1.0), 1.0);
+                let (nw, nh) = fit_aspect_size(avail_w, 1.0, w, ratio, iw, ih, min_s);
+                w = nw;
+                h = nh;
                 t = safe_clamp(mid_y - h * 0.5, 0.0, 1.0 - h);
                 if handle == CropHandle::W {
                     l = (r - w).max(0.0);
@@ -305,51 +354,45 @@ fn apply_crop_drag(
                 let avail_w = if matches!(handle, CropHandle::NW | CropHandle::SW) {
                     r
                 } else {
-                    1.0 - l
+                    1.0 - orig[0]
                 };
                 let avail_h = if matches!(handle, CropHandle::NW | CropHandle::NE) {
                     b
                 } else {
-                    1.0 - t
+                    1.0 - orig[1]
                 };
                 let dw_norm = (w - orig[2]).abs() / orig[2].max(min_s);
                 let dh_norm = (h - orig[3]).abs() / orig[3].max(min_s);
-                if dw_norm >= dh_norm {
-                    let desired_h = (w * iw) / (ratio * ih);
-                    if desired_h <= avail_h {
-                        h = desired_h.max(min_s.min(avail_h));
-                    } else {
-                        h = avail_h.max(0.001);
-                        w = safe_clamp((h * ih * ratio) / iw, min_s.min(avail_w), avail_w);
-                    }
-                } else {
-                    let desired_w = (h * ih * ratio) / iw;
-                    if desired_w <= avail_w {
-                        w = desired_w.max(min_s.min(avail_w));
-                    } else {
-                        w = avail_w.max(0.001);
-                        h = safe_clamp((w * iw) / (ratio * ih), min_s.min(avail_h), avail_h);
-                    }
-                }
+                let target_w = if dw_norm >= dh_norm { w } else { h / k };
+                let (nw, nh) = fit_aspect_size(avail_w, avail_h, target_w, ratio, iw, ih, min_s);
+                w = nw;
+                h = nh;
                 if matches!(handle, CropHandle::NW | CropHandle::SW) {
                     l = (r - w).max(0.0);
+                } else {
+                    l = orig[0].min(1.0 - w).max(0.0);
                 }
                 if matches!(handle, CropHandle::NW | CropHandle::NE) {
                     t = (b - h).max(0.0);
+                } else {
+                    t = orig[1].min(1.0 - h).max(0.0);
                 }
             }
             CropHandle::Move | CropHandle::NewBox => {}
         }
+        return [
+            safe_clamp(l, 0.0, 1.0 - w),
+            safe_clamp(t, 0.0, 1.0 - h),
+            w.min(1.0),
+            h.min(1.0),
+        ];
     }
 
-    let l_c = safe_clamp(l, 0.0, 0.98);
-    let t_c = safe_clamp(t, 0.0, 0.98);
-    [
-        l_c,
-        t_c,
-        safe_clamp(w, min_s.min(1.0 - l_c), 1.0 - l_c),
-        safe_clamp(h, min_s.min(1.0 - t_c), 1.0 - t_c),
-    ]
+    let w_c = safe_clamp(w, min_s, 1.0);
+    let h_c = safe_clamp(h, min_s, 1.0);
+    let l_c = safe_clamp(l, 0.0, 1.0 - w_c);
+    let t_c = safe_clamp(t, 0.0, 1.0 - h_c);
+    [l_c, t_c, w_c, h_c]
 }
 
 /* ---------- Layer 0: Base image + batched checkerboard + GPU-clipped compare ---------- */
@@ -433,11 +476,11 @@ impl canvas::Program<CanvasEvent> for BaseImageProgram {
                         canvas::Image::new(other_h.clone()).opacity(op.clamp(0.0, 1.0)),
                     );
                 } else if let Some(split) = self.compare_split {
-                    let sx = fitted.x + split.clamp(0.0, 1.0) * fitted.width;
+                    let sx_c = (fitted.x + split.clamp(0.0, 1.0) * fitted.width).clamp(0.0, bounds.width);
                     let left_clip = Rectangle {
                         x: 0.0,
                         y: 0.0,
-                        width: sx.max(0.0),
+                        width: sx_c,
                         height: bounds.height,
                     };
                     // Clip Before image to the left half so transparent After regions reveal the checkerboard.
@@ -447,9 +490,9 @@ impl canvas::Program<CanvasEvent> for BaseImageProgram {
                         });
                     }
                     let right_clip = Rectangle {
-                        x: sx,
+                        x: sx_c,
                         y: 0.0,
-                        width: (bounds.width - sx).max(0.0),
+                        width: (bounds.width - sx_c).max(0.0),
                         height: bounds.height,
                     };
                     if right_clip.width > 0.0 {
@@ -489,25 +532,87 @@ impl canvas::Program<CanvasEvent> for OverlayProgram {
         bounds: Rectangle,
         cursor: mouse::Cursor,
     ) -> Option<canvas::Action<CanvasEvent>> {
+        let cur_tag = mode_tag(&self.mode);
+        if state.mode_tag != cur_tag {
+            state.mode_tag = cur_tag;
+            if state.dragging || state.panning {
+                state.reset_drag();
+            }
+        }
+
         // Always release stale drag state if the OS window loses focus mid-drag.
         if matches!(event, Event::Window(window::Event::Unfocused)) {
-            if state.dragging {
-                state.dragging = false;
-                state.crop_handle = None;
-                state.drag_start = None;
-                state.drag_curr = None;
-                state.last_pan_pos = None;
+            if state.dragging || state.panning {
+                state.reset_drag();
                 return Some(canvas::Action::request_redraw());
             }
             return None;
         }
 
+        // Mouse-wheel zoom over the canvas.
+        if let Event::Mouse(mouse::Event::WheelScrolled { delta }) = event {
+            if cursor.position_in(bounds).is_some() {
+                let dy = match delta {
+                    mouse::ScrollDelta::Lines { y, .. } => *y,
+                    mouse::ScrollDelta::Pixels { y, .. } => *y / 60.0,
+                };
+                if dy.abs() > 0.01 {
+                    return Some(canvas::Action::publish(CanvasEvent::WheelZoom(dy)));
+                }
+            }
+        }
+
         let fitted = fit_rect_zoom(bounds, self.img_w, self.img_h, self.zoom, self.pan);
 
-        match &self.mode {
-            CanvasMode::Preview | CanvasMode::SplitGrid { .. } | CanvasMode::Straighten => {
+        // Middle/right-button drag pans in any mode when zoomed beyond Fit.
+        if self.zoom > 1.01 {
+            match event {
+                Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Middle | mouse::Button::Right)) => {
+                    if let Some(pos) = cursor.position_in(bounds) {
+                        state.panning = true;
+                        state.last_pan_pos = Some(pos);
+                        return Some(canvas::Action::capture());
+                    }
+                }
+                Event::Mouse(mouse::Event::CursorMoved { .. }) if state.panning => {
+                    let pos = cursor.position()?;
+                    let local = Point::new(pos.x - bounds.x, pos.y - bounds.y);
+                    if let Some(prev) = state.last_pan_pos {
+                        state.last_pan_pos = Some(local);
+                        let dx = local.x - prev.x;
+                        let dy = local.y - prev.y;
+                        let [mx, my] = max_pan_for(bounds, fitted);
+                        let next = [
+                            (self.pan[0] + dx).clamp(-mx, mx),
+                            (self.pan[1] + dy).clamp(-my, my),
+                        ];
+                        if (next[0] - self.pan[0]).abs() > 0.1 || (next[1] - self.pan[1]).abs() > 0.1 {
+                            return Some(canvas::Action::publish(CanvasEvent::PanSet(next)));
+                        }
+                    }
+                    return None;
+                }
+                Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Middle | mouse::Button::Right))
+                    if state.panning =>
+                {
+                    state.panning = false;
+                    state.last_pan_pos = None;
+                    return Some(canvas::Action::capture());
+                }
+                _ => {}
+            }
+        } else if state.panning {
+            state.panning = false;
+            state.last_pan_pos = None;
+        }
+
+        let res = match &self.mode {
+            CanvasMode::Preview | CanvasMode::Straighten => {
                 // Allow click-drag panning whenever zoomed beyond Fit.
                 if self.zoom <= 1.01 {
+                    if state.dragging {
+                        state.reset_drag();
+                    }
                     return None;
                 }
                 match event {
@@ -524,8 +629,13 @@ impl canvas::Program<CanvasEvent> for OverlayProgram {
                             state.last_pan_pos = Some(local);
                             let dx = local.x - prev.x;
                             let dy = local.y - prev.y;
-                            if dx.abs() > 0.1 || dy.abs() > 0.1 {
-                                return Some(canvas::Action::publish(CanvasEvent::PanDelta([dx, dy])));
+                            let [mx, my] = max_pan_for(bounds, fitted);
+                            let next = [
+                                (self.pan[0] + dx).clamp(-mx, mx),
+                                (self.pan[1] + dy).clamp(-my, my),
+                            ];
+                            if (next[0] - self.pan[0]).abs() > 0.1 || (next[1] - self.pan[1]).abs() > 0.1 {
+                                return Some(canvas::Action::publish(CanvasEvent::PanSet(next)));
                             }
                         }
                         None
@@ -578,33 +688,71 @@ impl canvas::Program<CanvasEvent> for OverlayProgram {
                 ..
             } => {
                 if !*split_active || overlay_opacity.is_some() {
-                    return None;
-                }
-                match event {
-                    Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
-                        let pos = cursor.position_in(bounds)?;
-                        let split_x = fitted.x + split.clamp(0.0, 1.0) * fitted.width;
-                        let near_line = (pos.x - split_x).abs() <= 14.0
-                            && pos.y >= fitted.y - 14.0
-                            && pos.y <= fitted.y + fitted.height + 14.0;
-                        if fitted.contains(pos) || near_line {
-                            state.dragging = true;
-                            let n = to_norm(pos, fitted);
-                            return Some(canvas::Action::publish(CanvasEvent::CompareSplitChanged(n[0])));
+                    if self.zoom <= 1.01 {
+                        if state.dragging {
+                            state.reset_drag();
                         }
-                        None
+                        return None;
                     }
-                    Event::Mouse(mouse::Event::CursorMoved { .. }) if state.dragging => {
-                        let pos = cursor.position()?;
-                        let local = Point::new(pos.x - bounds.x, pos.y - bounds.y);
-                        let n = to_norm(local, fitted);
-                        Some(canvas::Action::publish(CanvasEvent::CompareSplitChanged(n[0])))
+                    match event {
+                        Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
+                            let pos = cursor.position_in(bounds)?;
+                            state.dragging = true;
+                            state.last_pan_pos = Some(pos);
+                            Some(canvas::Action::capture())
+                        }
+                        Event::Mouse(mouse::Event::CursorMoved { .. }) if state.dragging => {
+                            let pos = cursor.position()?;
+                            let local = Point::new(pos.x - bounds.x, pos.y - bounds.y);
+                            if let Some(prev) = state.last_pan_pos {
+                                state.last_pan_pos = Some(local);
+                                let dx = local.x - prev.x;
+                                let dy = local.y - prev.y;
+                                let [mx, my] = max_pan_for(bounds, fitted);
+                                let next = [
+                                    (self.pan[0] + dx).clamp(-mx, mx),
+                                    (self.pan[1] + dy).clamp(-my, my),
+                                ];
+                                if (next[0] - self.pan[0]).abs() > 0.1 || (next[1] - self.pan[1]).abs() > 0.1 {
+                                    return Some(canvas::Action::publish(CanvasEvent::PanSet(next)));
+                                }
+                            }
+                            None
+                        }
+                        Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) if state.dragging => {
+                            state.dragging = false;
+                            state.last_pan_pos = None;
+                            Some(canvas::Action::capture())
+                        }
+                        _ => None,
                     }
-                    Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) if state.dragging => {
-                        state.dragging = false;
-                        Some(canvas::Action::capture())
+                } else {
+                    match event {
+                        Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
+                            let pos = cursor.position_in(bounds)?;
+                            let split_x = fitted.x + split.clamp(0.0, 1.0) * fitted.width;
+                            let near_line = (pos.x - split_x).abs() <= 14.0
+                                && pos.y >= fitted.y - 14.0
+                                && pos.y <= fitted.y + fitted.height + 14.0;
+                            if fitted.contains(pos) || near_line {
+                                state.dragging = true;
+                                let n = to_norm(pos, fitted);
+                                return Some(canvas::Action::publish(CanvasEvent::CompareSplitChanged(n[0])));
+                            }
+                            None
+                        }
+                        Event::Mouse(mouse::Event::CursorMoved { .. }) if state.dragging => {
+                            let pos = cursor.position()?;
+                            let local = Point::new(pos.x - bounds.x, pos.y - bounds.y);
+                            let n = to_norm(local, fitted);
+                            Some(canvas::Action::publish(CanvasEvent::CompareSplitChanged(n[0])))
+                        }
+                        Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) if state.dragging => {
+                            state.dragging = false;
+                            Some(canvas::Action::capture())
+                        }
+                        _ => None,
                     }
-                    _ => None,
                 }
             }
             CanvasMode::Crop { rect, aspect, .. } => match event {
@@ -691,7 +839,9 @@ impl canvas::Program<CanvasEvent> for OverlayProgram {
                 Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) if state.dragging => {
                     state.dragging = false;
                     let out = state.drag_start.zip(state.drag_curr).map(|(s, c)| {
-                        if (c[0] - s[0]).abs() < 0.015 && (c[1] - s[1]).abs() < 0.015 {
+                        let dx = (c[0] - s[0]).abs();
+                        let dy = (c[1] - s[1]).abs();
+                        if dx < 0.015 || dy < 0.015 {
                             CanvasEvent::RedactTooSmall
                         } else {
                             let b = normalize_box(s, c, None, self.img_w, self.img_h);
@@ -705,7 +855,14 @@ impl canvas::Program<CanvasEvent> for OverlayProgram {
                 }
                 _ => None,
             },
+        };
+        if res.is_none()
+            && state.dragging
+            && matches!(event, Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)))
+        {
+            state.reset_drag();
         }
+        res
     }
 
     fn draw(
@@ -911,50 +1068,24 @@ impl canvas::Program<CanvasEvent> for OverlayProgram {
                     }
                     if state.dragging {
                         if let (Some(s), Some(c)) = (state.drag_start, state.drag_curr) {
-                            let b = normalize_box(s, c, None, self.img_w, self.img_h);
-                            let rx = fitted.x + b[0] * fitted.width;
-                            let ry = fitted.y + b[1] * fitted.height;
-                            let rw = b[2] * fitted.width;
-                            let rh = b[3] * fitted.height;
-                            frame.fill_rectangle(
-                                Point::new(rx, ry),
-                                Size::new(rw, rh),
-                                Color::from_rgba(0.94, 0.27, 0.27, 0.24),
-                            );
-                            frame.stroke_rectangle(
-                                Point::new(rx, ry),
-                                Size::new(rw, rh),
-                                Stroke::default().with_color(Color::WHITE).with_width(1.5),
-                            );
+                            if (c[0] - s[0]).abs() >= 0.008 && (c[1] - s[1]).abs() >= 0.008 {
+                                let b = normalize_box(s, c, None, self.img_w, self.img_h);
+                                let rx = fitted.x + b[0] * fitted.width;
+                                let ry = fitted.y + b[1] * fitted.height;
+                                let rw = b[2] * fitted.width;
+                                let rh = b[3] * fitted.height;
+                                frame.fill_rectangle(
+                                    Point::new(rx, ry),
+                                    Size::new(rw, rh),
+                                    Color::from_rgba(0.94, 0.27, 0.27, 0.24),
+                                );
+                                frame.stroke_rectangle(
+                                    Point::new(rx, ry),
+                                    Size::new(rw, rh),
+                                    Stroke::default().with_color(Color::WHITE).with_width(1.5),
+                                );
+                            }
                         }
-                    }
-                }
-                CanvasMode::SplitGrid { rows, cols } => {
-                    let r = (*rows).clamp(1, 6);
-                    let c = (*cols).clamp(1, 6);
-                    let stroke = Stroke::default()
-                        .with_color(Color::from_rgba(1.0, 1.0, 1.0, 0.92))
-                        .with_width(1.6);
-                    let shadow = Stroke::default()
-                        .with_color(Color::from_rgba(0.0, 0.0, 0.0, 0.55))
-                        .with_width(2.8);
-                    for i in 1..c {
-                        let x = fitted.x + (i as f32 / c as f32) * fitted.width;
-                        let p = Path::line(
-                            Point::new(x, fitted.y),
-                            Point::new(x, fitted.y + fitted.height),
-                        );
-                        frame.stroke(&p, shadow);
-                        frame.stroke(&p, stroke);
-                    }
-                    for j in 1..r {
-                        let y = fitted.y + (j as f32 / r as f32) * fitted.height;
-                        let p = Path::line(
-                            Point::new(fitted.x, y),
-                            Point::new(fitted.x + fitted.width, y),
-                        );
-                        frame.stroke(&p, shadow);
-                        frame.stroke(&p, stroke);
                     }
                 }
                 CanvasMode::ColorPick { point } => {
@@ -1045,6 +1176,9 @@ impl canvas::Program<CanvasEvent> for OverlayProgram {
         bounds: Rectangle,
         cursor: mouse::Cursor,
     ) -> mouse::Interaction {
+        if state.panning {
+            return mouse::Interaction::Grabbing;
+        }
         if state.dragging {
             return match state.crop_handle {
                 Some(CropHandle::Move) => mouse::Interaction::Grabbing,
@@ -1053,8 +1187,12 @@ impl canvas::Program<CanvasEvent> for OverlayProgram {
                 Some(CropHandle::N | CropHandle::S) => mouse::Interaction::ResizingVertically,
                 Some(CropHandle::W | CropHandle::E) => mouse::Interaction::ResizingHorizontally,
                 _ => match self.mode {
-                    CanvasMode::Compare { .. } => mouse::Interaction::ResizingHorizontally,
-                    CanvasMode::Preview | CanvasMode::SplitGrid { .. } | CanvasMode::Straighten => {
+                    CanvasMode::Compare {
+                        split_active: true,
+                        overlay_opacity: None,
+                        ..
+                    } => mouse::Interaction::ResizingHorizontally,
+                    CanvasMode::Preview | CanvasMode::Straighten | CanvasMode::DragPoint { .. } | CanvasMode::Compare { .. } => {
                         mouse::Interaction::Grabbing
                     }
                     _ => mouse::Interaction::Crosshair,
@@ -1079,11 +1217,17 @@ impl canvas::Program<CanvasEvent> for OverlayProgram {
                 mouse::Interaction::Crosshair
             }
             CanvasMode::DragPoint { .. } if fitted.contains(pos) => mouse::Interaction::Grab,
-            CanvasMode::Preview | CanvasMode::SplitGrid { .. } | CanvasMode::Straighten
-                if self.zoom > 1.01 =>
-            {
+            CanvasMode::Preview | CanvasMode::Straighten if self.zoom > 1.01 => {
                 mouse::Interaction::Grab
             }
+            CanvasMode::Compare {
+                split_active: false,
+                ..
+            }
+            | CanvasMode::Compare {
+                overlay_opacity: Some(_),
+                ..
+            } if self.zoom > 1.01 => mouse::Interaction::Grab,
             CanvasMode::Compare {
                 split,
                 split_active: true,
@@ -1160,7 +1304,9 @@ pub fn interactive_canvas_ex<'a>(
 
 #[cfg(test)]
 mod tests {
-    use super::{hit_test_crop_handle, normalize_box, snap_crop_to_aspect, CropHandle};
+    use super::{
+        apply_crop_drag, hit_test_crop_handle, normalize_box, snap_crop_to_aspect, CropHandle,
+    };
     use iced::{Point, Rectangle};
 
     #[test]
@@ -1188,5 +1334,51 @@ mod tests {
         let tiny = [0.2, 0.2, 0.05, 0.05]; // 20x20 px box
         let center = Point::new(0.225 * 400.0, 0.225 * 400.0);
         assert_eq!(hit_test_crop_handle(center, fitted, tiny), CropHandle::Move);
+    }
+
+    #[test]
+    fn v200_aspect_crop_stays_exact_and_guards_nan_and_zero_width() {
+        // 1) 1000x2000 portrait with 16:9 corner drag keeps 16:9 ratio.
+        let r = apply_crop_drag(
+            CropHandle::SE,
+            [0.2, 0.2, 0.5, 0.140625],
+            [0.7, 0.340625],
+            [0.25, 0.34],
+            Some(16.0 / 9.0),
+            1000,
+            2000,
+        );
+        let ratio = (r[2] * 1000.0) / (r[3] * 2000.0);
+        assert!((ratio - 16.0 / 9.0).abs() < 0.02, "corner ratio={ratio} r={r:?}");
+
+        // 2) 3000x1000 landscape with 9:16 edge drag keeps 9:16 ratio.
+        let e = apply_crop_drag(
+            CropHandle::S,
+            [0.4, 0.9, 0.05, 0.08],
+            [0.425, 0.98],
+            [0.425, 1.0],
+            Some(9.0 / 16.0),
+            3000,
+            1000,
+        );
+        let eratio = (e[2] * 3000.0) / (e[3] * 1000.0);
+        assert!((eratio - 9.0 / 16.0).abs() < 0.02, "edge ratio={eratio} e={e:?}");
+
+        // 3) 1:1 circle NewBox near bottom edge stays 1:1.
+        let c = normalize_box([0.5, 0.995], [0.8, 1.0], Some(1.0), 1000, 1000);
+        assert!((c[2] - c[3]).abs() < 0.001, "circle rect={c:?}");
+
+        // 4) 1920x1080 small rect snapped to 9:16 keeps 9:16.
+        let s = snap_crop_to_aspect([0.4, 0.4, 0.03, 0.03], 9.0 / 16.0, 1920, 1080);
+        let sratio = (s[2] * 1920.0) / (s[3] * 1080.0);
+        assert!((sratio - 9.0 / 16.0).abs() < 0.02, "snap ratio={sratio} s={s:?}");
+
+        // 5) NaN aspect returns input unchanged without panic.
+        let orig = [0.1, 0.1, 0.5, 0.5];
+        assert_eq!(snap_crop_to_aspect(orig, f32::NAN, 1000, 1000), orig);
+
+        // 6) Right-edge free box keeps non-zero width.
+        let free = normalize_box([1.0, 0.2], [1.0, 0.5], None, 1000, 1000);
+        assert!(free[2] >= 0.019 && free[0] + free[2] <= 1.0001, "free={free:?}");
     }
 }

@@ -101,10 +101,57 @@ impl ScopedJob {
 }
 
 #[cfg(windows)]
-impl Default for ScopedJob {
-    fn default() -> Self {
-        Self::new().unwrap_or(Self(0))
+pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+pub fn is_windows_reserved_name(stem: &str) -> bool {
+    let base = stem.split('.').next().unwrap_or(stem).trim_end();
+    let upper = base.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+pub fn sanitize_windows_stem(raw: &str, fallback: &str) -> String {
+    let mut s: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    s = s.trim_matches([' ', '.']).to_string();
+    if s.is_empty() || s.chars().all(|c| c == '_') {
+        s = fallback.to_string();
     }
+    if is_windows_reserved_name(&s) {
+        s = format!("_{}", s);
+    }
+    s
 }
 
 #[cfg(windows)]
@@ -464,30 +511,10 @@ fn find_in_winget_packages(exe_name: &str, needle: &str, depth: u8) -> Option<Pa
     if !pkg_root.is_dir() {
         return None;
     }
-    fn walk(dir: &Path, exe_name: &str, depth: u8) -> Option<PathBuf> {
-        if depth == 0 {
-            return None;
-        }
-        for entry in fs::read_dir(dir).ok()?.flatten() {
-            let p = entry.path();
-            if p.is_file() {
-                if let Some(n) = p.file_name().and_then(|s| s.to_str()) {
-                    if n.eq_ignore_ascii_case(exe_name) {
-                        return Some(p);
-                    }
-                }
-            } else if p.is_dir() {
-                if let Some(found) = walk(&p, exe_name, depth - 1) {
-                    return Some(found);
-                }
-            }
-        }
-        None
-    }
     for entry in fs::read_dir(&pkg_root).ok()?.flatten() {
         let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
         if name.contains(needle) {
-            if let Some(found) = walk(&entry.path(), exe_name, depth) {
+            if let Some(found) = walk_for_file(&entry.path(), exe_name, depth) {
                 return Some(found);
             }
         }
@@ -754,9 +781,47 @@ pub struct AppConfig {
     pub last_update_check_epoch: u64,
     #[serde(default)]
     pub cookies_file: Option<String>,
+    #[serde(default = "AppConfig::default_true")]
+    pub save_next_to_source: bool,
+    #[serde(default = "AppConfig::default_true")]
+    pub close_to_tray: bool,
+    #[serde(default)]
+    pub dl_speed_limit_kbs: u32, // 0 = Unlimited, 1024, 5120, 10240, 25600
+    #[serde(default = "AppConfig::default_dl_max_concurrent")]
+    pub dl_max_concurrent: u8,
+    #[serde(default = "AppConfig::default_conv_max_concurrent")]
+    pub conv_max_concurrent: u8,
+    #[serde(default = "AppConfig::default_true")]
+    pub dl_embed_metadata: bool,
+    #[serde(default)]
+    pub dl_embed_subs: bool,
+    #[serde(default)]
+    pub dl_last_media_format: Option<String>,
+    #[serde(default)]
+    pub dl_last_media_quality: Option<String>,
+    #[serde(default = "AppConfig::default_conv_preset")]
+    pub conv_preset: String, // "lossless" | "balanced" | "small"
+    #[serde(default = "AppConfig::default_true")]
+    pub conv_hw_accel: bool,
 }
 
 impl AppConfig {
+    pub fn default_true() -> bool {
+        true
+    }
+
+    pub fn default_dl_max_concurrent() -> u8 {
+        3
+    }
+
+    pub fn default_conv_max_concurrent() -> u8 {
+        2
+    }
+
+    pub fn default_conv_preset() -> String {
+        "lossless".into()
+    }
+
     pub fn default_theme() -> String {
         "dark".into()
     }
@@ -817,6 +882,24 @@ impl AppConfig {
             .cookies_file
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
+        self.dl_speed_limit_kbs = match self.dl_speed_limit_kbs {
+            0 | 1024 | 5120 | 10240 | 25600 => self.dl_speed_limit_kbs,
+            _ => 0,
+        };
+        self.dl_max_concurrent = self.dl_max_concurrent.clamp(1, 6);
+        self.conv_max_concurrent = self.conv_max_concurrent.clamp(1, 4);
+        self.conv_preset = match self.conv_preset.as_str() {
+            "lossless" | "balanced" | "small" => self.conv_preset,
+            _ => Self::default_conv_preset(),
+        };
+        self.dl_last_media_format = self
+            .dl_last_media_format
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        self.dl_last_media_quality = self
+            .dl_last_media_quality
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         self
     }
 }
@@ -835,6 +918,17 @@ impl Default for AppConfig {
             ytdlp_etag: None,
             last_update_check_epoch: 0,
             cookies_file: None,
+            save_next_to_source: true,
+            close_to_tray: true,
+            dl_speed_limit_kbs: 0,
+            dl_max_concurrent: Self::default_dl_max_concurrent(),
+            conv_max_concurrent: Self::default_conv_max_concurrent(),
+            dl_embed_metadata: true,
+            dl_embed_subs: false,
+            dl_last_media_format: None,
+            dl_last_media_quality: None,
+            conv_preset: Self::default_conv_preset(),
+            conv_hw_accel: true,
         }
     }
 }
@@ -869,19 +963,32 @@ pub fn replace_file_atomic(tmp: &Path, dst: &Path) -> Result<(), String> {
         const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
         let src_w: Vec<u16> = tmp.as_os_str().encode_wide().chain(Some(0)).collect();
         let dst_w: Vec<u16> = dst.as_os_str().encode_wide().chain(Some(0)).collect();
-        let ok = unsafe {
-            MoveFileExW(
-                src_w.as_ptr(),
-                dst_w.as_ptr(),
-                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-            )
-        };
-        if ok == 0 {
+        let backoffs_ms = [40u64, 80, 140, 220, 350];
+        let mut last_err = None;
+        for attempt in 0..=backoffs_ms.len() {
+            let ok = unsafe {
+                MoveFileExW(
+                    src_w.as_ptr(),
+                    dst_w.as_ptr(),
+                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+                )
+            };
+            if ok != 0 {
+                return Ok(());
+            }
             let err = io::Error::last_os_error();
-            let _ = fs::remove_file(tmp);
-            return Err(format!("Atomic replace failed: {}", err));
+            let transient = matches!(err.raw_os_error(), Some(5 | 32));
+            last_err = Some(err);
+            if !transient || attempt == backoffs_ms.len() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(backoffs_ms[attempt]));
         }
-        Ok(())
+        let _ = fs::remove_file(tmp);
+        Err(format!(
+            "Atomic replace failed: {}",
+            last_err.map(|e| e.to_string()).unwrap_or_else(|| "unknown error".into())
+        ))
     }
     #[cfg(not(windows))]
     {
@@ -1104,5 +1211,50 @@ mod tests {
         write_file_atomic(&target, b"{\"v\":2}").unwrap();
         assert_eq!(fs::read_to_string(&target).unwrap(), "{\"v\":2}");
         assert!(!PathBuf::from(format!("{}.tmp", target.display())).exists());
+    }
+
+    #[test]
+    fn v200_sanitize_stem_tool_roots_and_config_defaults() {
+        assert_eq!(sanitize_windows_stem("NUL", "out"), "_NUL");
+        assert_eq!(sanitize_windows_stem("con.txt", "out"), "_con.txt");
+        assert_eq!(sanitize_windows_stem("a:b*?c.. ", "out"), "a_b__c");
+        assert_eq!(sanitize_windows_stem("...\x07 ", "fallback"), "fallback");
+
+        assert!(is_dev_target_dir(Path::new(r"D:\repo\target\debug")));
+        assert!(is_dev_target_dir(Path::new(r"D:\repo\target\release")));
+        assert!(!is_dev_target_dir(Path::new(r"C:\Program Files\Hustfy")));
+
+        let root_a = tempfile::tempdir().unwrap();
+        let root_b = tempfile::tempdir().unwrap();
+        let ff_a = root_a.path().join("ffmpeg").join("ffmpeg.exe");
+        let ff_b = root_b.path().join("ffmpeg").join("ffmpeg.exe");
+        fs::create_dir_all(ff_a.parent().unwrap()).unwrap();
+        fs::create_dir_all(ff_b.parent().unwrap()).unwrap();
+        fs::write(&ff_a, b"A").unwrap();
+        fs::write(&ff_b, b"B").unwrap();
+        assert_eq!(
+            find_binary_in_roots("ffmpeg", &[root_a.path().to_path_buf(), root_b.path().to_path_buf()]),
+            Some(ff_a)
+        );
+        let search = bundled_tool_search_dirs(Some(root_a.path()));
+        assert!(search.contains(&root_a.path().join("tools")));
+
+        let cfg = AppConfig {
+            dl_speed_limit_kbs: 999,
+            dl_max_concurrent: 99,
+            conv_max_concurrent: 0,
+            conv_preset: "ultra".into(),
+            ..Default::default()
+        }
+        .normalize();
+        assert!(cfg.save_next_to_source);
+        assert!(cfg.close_to_tray);
+        assert_eq!(cfg.dl_speed_limit_kbs, 0);
+        assert_eq!(cfg.dl_max_concurrent, 6);
+        assert_eq!(cfg.conv_max_concurrent, 1);
+        assert_eq!(cfg.conv_preset, "lossless");
+        assert!(cfg.dl_embed_metadata);
+        assert!(!cfg.dl_embed_subs);
+        assert!(cfg.conv_hw_accel);
     }
 }

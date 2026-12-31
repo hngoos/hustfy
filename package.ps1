@@ -129,9 +129,6 @@ if (-not $SkipDownloads) {
     } else {
         Write-Host 'Using cached yt-dlp.exe'
     }
-    $ytdlpDir = Join-Path $toolsDir 'yt-dlp'
-    New-Item -ItemType Directory -Path $ytdlpDir -Force | Out-Null
-    Copy-Item -Path $cachedYtdlp -Destination (Join-Path $ytdlpDir 'yt-dlp.exe') -Force
 
     $cachedFfmpeg = Join-Path $cacheDir 'ffmpeg.exe'
     $cachedFfprobe = Join-Path $cacheDir 'ffprobe.exe'
@@ -165,7 +162,8 @@ if (-not $SkipDownloads) {
             if (-not $entryFf) {
                 throw 'ffmpeg.exe not found inside FFmpeg archive'
             }
-            [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entryFf, $cachedFfmpeg, $true)
+            [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entryFf, "$cachedFfmpeg.tmp", $true)
+            Move-Item -LiteralPath "$cachedFfmpeg.tmp" -Destination $cachedFfmpeg -Force
 
             $entryFp = $archive.Entries | Where-Object {
                 $_.FullName.Replace('\', '/').ToLowerInvariant().EndsWith('/bin/ffprobe.exe') -or
@@ -174,7 +172,8 @@ if (-not $SkipDownloads) {
             if (-not $entryFp) {
                 throw 'ffprobe.exe not found inside FFmpeg archive'
             }
-            [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entryFp, $cachedFfprobe, $true)
+            [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entryFp, "$cachedFfprobe.tmp", $true)
+            Move-Item -LiteralPath "$cachedFfprobe.tmp" -Destination $cachedFfprobe -Force
         } finally {
             $archive.Dispose()
         }
@@ -182,10 +181,6 @@ if (-not $SkipDownloads) {
     } else {
         Write-Host 'Using cached ffmpeg.exe + ffprobe.exe'
     }
-    $ffmpegDir = Join-Path $toolsDir 'ffmpeg'
-    New-Item -ItemType Directory -Path $ffmpegDir -Force | Out-Null
-    Copy-Item -Path $cachedFfmpeg -Destination (Join-Path $ffmpegDir 'ffmpeg.exe') -Force
-    Copy-Item -Path $cachedFfprobe -Destination (Join-Path $ffmpegDir 'ffprobe.exe') -Force
 
     $cachedPdfium = Join-Path $cacheDir 'pdfium.dll'
     if ($RefreshTools -or -not (Test-Path $cachedPdfium) -or (Get-Item $cachedPdfium).Length -lt 1000000) {
@@ -226,9 +221,23 @@ if (-not $SkipDownloads) {
     } else {
         Write-Host 'Using cached pdfium.dll'
     }
-    $pdfiumDir = Join-Path $toolsDir 'pdfium'
-    New-Item -ItemType Directory -Path $pdfiumDir -Force | Out-Null
-    Copy-Item -Path $cachedPdfium -Destination (Join-Path $pdfiumDir 'pdfium.dll') -Force
+}
+
+# Always stage bundled cached tools into staging (even with -SkipDownloads).
+$stageTools = @(
+    @{ Sub = 'yt-dlp'; File = 'yt-dlp.exe' },
+    @{ Sub = 'ffmpeg'; File = 'ffmpeg.exe' },
+    @{ Sub = 'ffmpeg'; File = 'ffprobe.exe' },
+    @{ Sub = 'pdfium'; File = 'pdfium.dll' }
+)
+foreach ($t in $stageTools) {
+    $src = Join-Path $cacheDir $t.File
+    if (-not (Test-Path -LiteralPath $src)) {
+        throw "Missing cached tool '$src'. Run package.ps1 without -SkipDownloads first."
+    }
+    $dstDir = Join-Path $toolsDir $t.Sub
+    New-Item -ItemType Directory -Path $dstDir -Force | Out-Null
+    Copy-Item -LiteralPath $src -Destination (Join-Path $dstDir $t.File) -Force
 }
 
 # Always bundle WebView2Loader.dll for the built-in Sign-in subprocess (even with -SkipDownloads).

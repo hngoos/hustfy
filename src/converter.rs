@@ -1,15 +1,18 @@
 use crate::events::{CoreEvent, EventTx};
-use crate::state::AppCore;
+use crate::image_tools::flatten_to_rgb;
+use crate::image_tools::utilities::{build_multi_res_ico, RasterSvgPreset};
+use crate::state::{is_windows_reserved_name, AppCore};
+#[cfg(windows)]
+use crate::state::CREATE_NO_WINDOW;
 use calamine::{open_workbook_auto, Reader};
 use flate2::read::MultiGzDecoder;
 use flate2::write::GzEncoder;
 use flate2::Compression;
 use image::codecs::jpeg::JpegEncoder;
-use image::codecs::png::PngEncoder;
 use image::codecs::webp::WebPEncoder;
 use image::{
-    imageops::FilterType, metadata::Orientation, AnimationDecoder, DynamicImage,
-    ExtendedColorType, ImageDecoder, ImageEncoder, ImageFormat, ImageReader, Rgb, RgbImage,
+    metadata::Orientation, AnimationDecoder, DynamicImage,
+    ExtendedColorType, ImageDecoder, ImageFormat, ImageReader,
 };
 use krilla::color::rgb;
 use krilla::geom::Point;
@@ -35,8 +38,54 @@ use zip::{ZipArchive, ZipWriter};
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 
-#[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+static CONV_PRESET: OnceLock<Mutex<String>> = OnceLock::new();
+static CONV_HW_ACCEL: AtomicBool = AtomicBool::new(false);
+static HW_H264_ENCODER: OnceLock<Option<&'static str>> = OnceLock::new();
+
+pub fn sync_converter_settings(preset: &str, hw_accel: bool) {
+    let norm = match preset {
+        "balanced" | "small" => preset,
+        _ => "lossless",
+    };
+    let slot = CONV_PRESET.get_or_init(|| Mutex::new("lossless".into()));
+    *crate::state::lock_unpoison(slot) = norm.to_string();
+    CONV_HW_ACCEL.store(hw_accel, Ordering::Release);
+}
+
+fn current_conv_preset() -> String {
+    CONV_PRESET
+        .get()
+        .map(|m| crate::state::lock_unpoison(m).clone())
+        .unwrap_or_else(|| "lossless".into())
+}
+
+fn preset_params(preset: &str) -> (&'static str, &'static str, &'static str, u8) {
+    match preset {
+        "small" => ("26", "fast", "128k", 75),
+        "balanced" => ("22", "medium", "192k", 86),
+        _ => ("18", "medium", "320k", 95),
+    }
+}
+
+fn probe_hw_h264_encoder(bin: &Path) -> Option<&'static str> {
+    *HW_H264_ENCODER.get_or_init(|| {
+        let mut cmd = std::process::Command::new(bin);
+        #[cfg(windows)]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        cmd.args(["-hide_banner", "-encoders"]);
+        let out = crate::state::run_command_with_timeout_cancel(
+            &mut cmd,
+            Duration::from_secs(5),
+            "FFmpeg encoders probe",
+            None,
+        )
+        .ok()?;
+        let txt = String::from_utf8_lossy(&out.stdout);
+        ["h264_nvenc", "h264_qsv", "h264_amf"]
+            .into_iter()
+            .find(|&candidate| txt.contains(candidate))
+    })
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EngineStatus {
@@ -86,6 +135,12 @@ pub struct ConverterJob {
     pub quality_note: Option<String>,
     #[serde(default)]
     pub progress: Option<f32>,
+    #[serde(default)]
+    pub svg_preset: Option<String>,
+    #[serde(default)]
+    pub svg_detail: Option<u8>,
+    #[serde(default)]
+    pub ico_web_pack: bool,
 }
 
 static OFFICE_COM_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
@@ -138,10 +193,6 @@ pub fn office_ready_for_ext(office: &OfficeApps, from_ext: &str) -> bool {
         "xls" | "xlsx" | "ods" => office.excel.is_some(),
         _ => office.word.is_some(),
     }
-}
-
-pub fn detect_engines_sync() -> Vec<EngineStatus> {
-    detect_engines_with_office().0
 }
 
 fn detect_engines_with_office() -> (Vec<EngineStatus>, OfficeApps) {
@@ -320,12 +371,6 @@ fn detect_engines_cached_pair() -> (Vec<EngineStatus>, OfficeApps) {
 
 pub fn detect_engines_cached_sync() -> Vec<EngineStatus> {
     detect_engines_cached_pair().0
-}
-
-pub async fn detect_engines() -> Result<Vec<EngineStatus>, String> {
-    tokio::task::spawn_blocking(detect_engines_cached_sync)
-        .await
-        .map_err(|e| e.to_string())
 }
 
 pub async fn detect_engines_and_sync(
@@ -1111,6 +1156,9 @@ fn build_job(path: &Path, statuses: &[EngineStatus], office: &OfficeApps) -> Opt
         error: None,
         quality_note: None,
         progress: None,
+        svg_preset: None,
+        svg_detail: None,
+        ico_web_pack: false,
     })
 }
 
@@ -1130,7 +1178,7 @@ fn normalized_path_key(raw: &str) -> String {
     }
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 fn same_file_path(a: &str, b: &str) -> bool {
     normalized_path_key(a) == normalized_path_key(b)
 }
@@ -1199,16 +1247,7 @@ fn collect_supported_files(root: &Path, depth: u8, out: &mut Vec<PathBuf>, limit
     collect_supported_files_report(root, depth, out, limit, &mut skipped, &mut cap);
 }
 
-pub async fn list_converter_jobs(core: Arc<AppCore>) -> Result<Vec<ConverterJob>, String> {
-    let (statuses, office) = tokio::task::spawn_blocking(detect_engines_cached_pair)
-        .await
-        .map_err(|e| e.to_string())?;
-    let mut guard = crate::state::lock_unpoison(&core.converter_jobs);
-    for job in guard.iter_mut() {
-        job.engine_ready = job_engine_ready(&job.engine, &job.from_ext, &statuses, &office);
-    }
-    Ok(guard.clone())
-}
+pub const MAX_DROP_FILES: usize = 200;
 
 pub async fn pick_converter_files(core: Arc<AppCore>) -> Result<AddFilesReport, String> {
     let files = tokio::task::spawn_blocking(|| {
@@ -1245,7 +1284,6 @@ pub async fn add_converter_files(
     core: Arc<AppCore>,
     paths: Vec<String>,
 ) -> Result<AddFilesReport, String> {
-    const MAX_DROP_FILES: usize = 200;
     let existing_paths: Vec<String> = crate::state::lock_unpoison(&core.converter_jobs)
         .iter()
         .map(|j| j.input_path.clone())
@@ -1395,7 +1433,6 @@ pub async fn set_all_converter_targets(
     Ok(updated)
 }
 
-pub const MAX_CONCURRENT_CONVERSIONS: usize = 2;
 
 pub fn cancel_convert_job(core: &Arc<AppCore>, id: &str) {
     if let Some(flag) = crate::state::lock_unpoison(&core.conv_cancels).get(id) {
@@ -1424,18 +1461,80 @@ pub fn cancel_all_conversions(core: &Arc<AppCore>) {
     for flag in crate::state::lock_unpoison(&core.conv_cancels).values() {
         flag.store(true, Ordering::Release);
     }
-    let mut guard = crate::state::lock_unpoison(&core.converter_jobs);
-    for job in guard.iter_mut() {
-        if job.status == "queued" {
-            job.status = "ready".into();
-            job.progress = None;
+    let reset_jobs: Vec<ConverterJob> = {
+        let mut guard = crate::state::lock_unpoison(&core.converter_jobs);
+        let mut out = Vec::new();
+        for job in guard.iter_mut() {
+            if job.status == "queued" {
+                job.status = "ready".into();
+                job.progress = None;
+                out.push(job.clone());
+            }
         }
+        out
+    };
+    for j in &reset_jobs {
+        emit_job(&core.events, j);
     }
 }
 
 pub fn remove_converter_job(core: &Arc<AppCore>, id: &str) {
     cancel_convert_job(core, id);
     crate::state::lock_unpoison(&core.converter_jobs).retain(|j| j.id != id);
+}
+
+pub fn set_converter_job_options(
+    core: &Arc<AppCore>,
+    id: &str,
+    svg_preset: Option<String>,
+    svg_detail: Option<u8>,
+    ico_web_pack: bool,
+) -> Option<ConverterJob> {
+    let mut guard = crate::state::lock_unpoison(&core.converter_jobs);
+    let job = guard.iter_mut().find(|j| j.id == id)?;
+    if matches!(job.status.as_str(), "converting" | "queued") {
+        return None;
+    }
+    job.svg_preset = svg_preset;
+    job.svg_detail = svg_detail.map(|d| d.clamp(1, 10));
+    job.ico_web_pack = ico_web_pack;
+    Some(job.clone())
+}
+
+pub fn clear_all_converter_jobs(core: &Arc<AppCore>) {
+    cancel_all_conversions(core);
+    crate::state::lock_unpoison(&core.converter_jobs).clear();
+}
+
+pub async fn retry_failed_converter_jobs(core: Arc<AppCore>) -> Result<usize, String> {
+    let (statuses, office) = tokio::task::spawn_blocking(detect_engines_cached_pair)
+        .await
+        .map_err(|e| e.to_string())?;
+    let queued: Vec<ConverterJob> = {
+        let mut guard = crate::state::lock_unpoison(&core.converter_jobs);
+        let mut list = Vec::new();
+        for job in guard.iter_mut() {
+            if job.status == "error"
+                && job_engine_ready(&job.engine, &job.from_ext, &statuses, &office)
+            {
+                job.engine_ready = true;
+                job.status = "queued".into();
+                job.error = None;
+                job.quality_note = None;
+                job.progress = None;
+                list.push(job.clone());
+            }
+        }
+        list
+    };
+    for j in &queued {
+        emit_job(&core.events, j);
+    }
+    let count = queued.len();
+    if count > 0 {
+        pump_converter_queue(&core);
+    }
+    Ok(count)
 }
 
 pub fn clear_done_converter_jobs(core: &Arc<AppCore>) {
@@ -1447,21 +1546,59 @@ fn emit_job(app: &EventTx, job: &ConverterJob) {
     let _ = app.send(CoreEvent::ConverterUpdated(job.clone()));
 }
 
-fn pump_converter_queue(core: &Arc<AppCore>) {
-    let mut to_spawn: Vec<(ConverterJob, Arc<AtomicBool>)> = Vec::new();
-    let output_dir = Some(PathBuf::from(
-        crate::state::lock_unpoison(&core.config).download_dir.clone(),
-    ));
+fn is_dir_writable_conv(dir: &Path) -> bool {
+    if !dir.is_dir() {
+        return false;
+    }
+    let probe = dir.join(format!(".hustfy-cprobe-{}", Uuid::new_v4()));
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
     {
+        Ok(_) => {
+            let _ = fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+fn is_temp_dir_conv(dir: &Path) -> bool {
+    let norm = |p: &Path| {
+        p.canonicalize()
+            .unwrap_or_else(|_| p.to_path_buf())
+            .to_string_lossy()
+            .to_ascii_lowercase()
+    };
+    let d = norm(dir);
+    let t = norm(&std::env::temp_dir());
+    d == t || d.starts_with(&format!("{}\\", t.trim_end_matches('\\')))
+        || d.starts_with(&format!("{}/", t.trim_end_matches('/')))
+}
+
+pub fn pump_converter_queue(core: &Arc<AppCore>) {
+    let mut to_spawn: Vec<(ConverterJob, Arc<AtomicBool>, Option<PathBuf>)> = Vec::new();
+    let (default_out, save_next, max_conc) = {
+        let cfg = crate::state::lock_unpoison(&core.config);
+        sync_converter_settings(&cfg.conv_preset, cfg.conv_hw_accel);
+        (
+            PathBuf::from(cfg.download_dir.clone()),
+            cfg.save_next_to_source,
+            (cfg.conv_max_concurrent as usize).clamp(1, 4),
+        )
+    };
+    let candidates: Vec<(ConverterJob, Arc<AtomicBool>)> = {
         let mut guard = crate::state::lock_unpoison(&core.converter_jobs);
         let mut cancels = crate::state::lock_unpoison(&core.conv_cancels);
         let mut active = CONV_ACTIVE_WORKERS.load(Ordering::Acquire);
-        if active >= MAX_CONCURRENT_CONVERSIONS {
+        if active >= max_conc {
             return;
         }
+        let mut picked = Vec::new();
         // New jobs are inserted at index 0, so iterate in reverse for FIFO launch order.
         for job in guard.iter_mut().rev() {
-            if active >= MAX_CONCURRENT_CONVERSIONS {
+            if active >= max_conc {
                 break;
             }
             if job.status == "queued" {
@@ -1472,13 +1609,27 @@ fn pump_converter_queue(core: &Arc<AppCore>) {
                 job.quality_note = None;
                 job.progress = None;
                 CONV_ACTIVE_WORKERS.fetch_add(1, Ordering::AcqRel);
-                to_spawn.push((job.clone(), flag));
+                picked.push((job.clone(), flag));
                 active += 1;
             }
         }
+        picked
+    };
+    // Perform filesystem writability probe outside mutex locks.
+    for (snapshot, flag) in candidates {
+        let out_dir = if save_next {
+            Path::new(&snapshot.input_path)
+                .parent()
+                .filter(|p| !is_temp_dir_conv(p) && is_dir_writable_conv(p))
+                .map(PathBuf::from)
+                .unwrap_or_else(|| default_out.clone())
+        } else {
+            default_out.clone()
+        };
+        to_spawn.push((snapshot, flag, Some(out_dir)));
     }
-    for (snapshot, cancel_flag) in to_spawn {
-        spawn_job_inner(Arc::clone(core), output_dir.clone(), snapshot, cancel_flag);
+    for (snapshot, cancel_flag, out_dir) in to_spawn {
+        spawn_job_inner(Arc::clone(core), out_dir, snapshot, cancel_flag);
     }
 }
 
@@ -1662,6 +1813,60 @@ pub async fn convert_all_jobs(core: Arc<AppCore>) -> Result<usize, String> {
     Ok(count)
 }
 
+fn parse_svg_preset_opt(label: Option<&str>) -> RasterSvgPreset {
+    label
+        .and_then(|s| RasterSvgPreset::ALL.iter().copied().find(|p| p.label() == s))
+        .unwrap_or(RasterSvgPreset::Poster)
+}
+
+fn write_lossless_webp(img: &DynamicImage, dst: &Path) -> Result<(), String> {
+    let rgba = img.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    let file = File::create(dst).map_err(|e| e.to_string())?;
+    let mut bw = BufWriter::new(file);
+    let enc = WebPEncoder::new_lossless(&mut bw);
+    enc.encode(rgba.as_raw(), w, h, ExtendedColorType::Rgba8)
+        .map_err(|e| e.to_string())?;
+    bw.flush().map_err(|e| e.to_string())
+}
+
+fn convert_raster_svg_job(src: &Path, dst: &Path, job: &ConverterJob) -> Result<String, String> {
+    let tmp_svg_dir = std::env::temp_dir().join(format!("hustfy-svg-{}", Uuid::new_v4()));
+    fs::create_dir_all(&tmp_svg_dir).map_err(|e| e.to_string())?;
+    let _svg_guard = TempDirGuard(tmp_svg_dir.clone());
+    let preset = parse_svg_preset_opt(job.svg_preset.as_deref());
+    let detail = job.svg_detail.unwrap_or(6).clamp(1, 10);
+    let built =
+        crate::image_tools::utilities::raster_to_svg_preset(src, &tmp_svg_dir, preset, detail)?;
+    fs::copy(&built, dst).map_err(|e| format!("Failed to stage SVG output: {}", e))?;
+    Ok(format!("{} → SVG ({})", job.from_ext.to_ascii_uppercase(), preset.label()))
+}
+
+fn convert_ico_job(src: &Path, dst: &Path, ico_web_pack: bool) -> Result<(PathBuf, String), String> {
+    if ico_web_pack {
+        let tmp_ico_dir = std::env::temp_dir().join(format!("hustfy-ico-{}", Uuid::new_v4()));
+        fs::create_dir_all(&tmp_ico_dir).map_err(|e| e.to_string())?;
+        let _ico_guard = TempDirGuard(tmp_ico_dir.clone());
+        let built = crate::image_tools::utilities::generate_favicon_ico_ex(
+            src,
+            &tmp_ico_dir,
+            true,
+            [255, 255, 255],
+        )?;
+        let zip_dst = dst.with_extension("zip");
+        let tmp_zip = sibling_tmp_path(&zip_dst);
+        let mut tmp_zip_guard = TempFileGuard::new(tmp_zip.clone());
+        fs::copy(&built, &tmp_zip).map_err(|e| e.to_string())?;
+        crate::state::replace_file_atomic(&tmp_zip, &zip_dst)?;
+        tmp_zip_guard.disarm();
+        return Ok((zip_dst, "Web icon pack ZIP".into()));
+    }
+    let img = crate::image_tools::load_image_oriented(src)?;
+    let bytes = build_multi_res_ico(&img, &[16, 32, 48, 256])?;
+    crate::state::write_file_atomic(dst, &bytes)?;
+    Ok((dst.to_path_buf(), "ICO (16/32/48/256)".into()))
+}
+
 fn execute_conversion(
     job: &ConverterJob,
     output_dir: Option<&Path>,
@@ -1691,7 +1896,7 @@ fn execute_conversion(
             &src,
             150,
             &job.to_ext,
-            Some(cancel.as_ref()),
+            Some(cancel),
             |page_num, total, encoded| {
                 let page_stem = if total <= 1 {
                     stem.clone()
@@ -1733,6 +1938,24 @@ fn execute_conversion(
         return Ok((first, extras, note));
     }
 
+    if job.category == "Image" && job.to_ext == "ico" && job.ico_web_pack {
+        if cancel.load(Ordering::Acquire) {
+            return Err("Cancelled".into());
+        }
+        let (zip_dst, _resv) = reserve_output_path(&src, Some(&out_dir_buf), &job.from_ext, "zip");
+        let zip_src = if matches!(job.from_ext.as_str(), "heic" | "heif" | "avif") {
+            let bin = find_binary("ffmpeg").ok_or("FFmpeg not installed locally")?;
+            let tmp_png = std::env::temp_dir().join(format!("hustfy-heic-{}.png", Uuid::new_v4()));
+            let _png_guard = TempFileGuard::new(tmp_png.clone());
+            convert_ffmpeg(&bin, &src, &tmp_png, "png", cancel, on_progress)?;
+            let (final_zip, note) = convert_ico_job(&tmp_png, &zip_dst, true)?;
+            return Ok((final_zip, Vec::new(), format!("{} → {}", job.from_ext.to_ascii_uppercase(), note)));
+        } else {
+            src
+        };
+        let (final_zip, note) = convert_ico_job(&zip_src, &zip_dst, true)?;
+        return Ok((final_zip, Vec::new(), note));
+    }
     let (dst, _reservation) = reserve_output_path(&src, Some(&out_dir_buf), &job.from_ext, &job.to_ext);
     let tmp = sibling_tmp_path(&dst);
     let mut tmp_guard = TempFileGuard::new(tmp.clone());
@@ -1744,18 +1967,7 @@ fn execute_conversion(
                     if cancel.load(Ordering::Acquire) {
                         return Err("Cancelled".into());
                     }
-                    let tmp_svg_dir =
-                        std::env::temp_dir().join(format!("hustfy-svg-{}", Uuid::new_v4()));
-                    fs::create_dir_all(&tmp_svg_dir).map_err(|e| e.to_string())?;
-                    let _svg_guard = TempDirGuard(tmp_svg_dir.clone());
-                    let built =
-                        crate::image_tools::utilities::raster_to_svg(&src, &tmp_svg_dir, true, 6)?;
-                    if cancel.load(Ordering::Acquire) {
-                        return Err("Cancelled".into());
-                    }
-                    fs::copy(&built, &tmp)
-                        .map_err(|e| format!("Failed to stage SVG output: {}", e))?;
-                    Ok("Vector SVG".into())
+                    convert_raster_svg_job(&src, &tmp, job)
                 } else {
                     convert_image_native_cancel(&src, &tmp, &job.to_ext, Some(cancel))
                 }
@@ -1864,14 +2076,7 @@ fn execute_conversion(
                 let _png_guard = TempFileGuard::new(tmp_png.clone());
                 let note = convert_ffmpeg(&bin, &src, &tmp_png, "png", cancel, on_progress)?;
                 if job.to_ext == "svg" {
-                    let tmp_svg_dir =
-                        std::env::temp_dir().join(format!("hustfy-svg-{}", Uuid::new_v4()));
-                    fs::create_dir_all(&tmp_svg_dir).map_err(|e| e.to_string())?;
-                    let _svg_guard = TempDirGuard(tmp_svg_dir.clone());
-                    let built =
-                        crate::image_tools::utilities::raster_to_svg(&tmp_png, &tmp_svg_dir, true, 6)?;
-                    fs::copy(&built, &tmp).map_err(|e| e.to_string())?;
-                    Ok("HEIC → SVG".into())
+                    convert_raster_svg_job(&tmp_png, &tmp, job)
                 } else {
                     convert_image_native_cancel(&tmp_png, &tmp, &job.to_ext, Some(cancel))
                         .map(|n| format!("{} → {}", note, n))
@@ -1893,65 +2098,6 @@ fn execute_conversion(
 }
 
 /* ---------- Pure-Rust Image Converter ---------- */
-fn flatten_to_rgb(img: &DynamicImage) -> RgbImage {
-    let rgba = img.to_rgba8();
-    let (w, h) = rgba.dimensions();
-    let mut rgb = RgbImage::new(w, h);
-    for (x, y, px) in rgba.enumerate_pixels() {
-        let a = px[3] as f32 / 255.0;
-        let inv = 1.0 - a;
-        let r = (px[0] as f32 * a + 255.0 * inv).round().clamp(0.0, 255.0) as u8;
-        let g = (px[1] as f32 * a + 255.0 * inv).round().clamp(0.0, 255.0) as u8;
-        let b = (px[2] as f32 * a + 255.0 * inv).round().clamp(0.0, 255.0) as u8;
-        rgb.put_pixel(x, y, Rgb([r, g, b]));
-    }
-    rgb
-}
-
-fn write_multi_size_ico(img: &DynamicImage, dst: &Path) -> Result<(), String> {
-    if img.width() == 0 || img.height() == 0 {
-        return Err("Image has zero dimensions".into());
-    }
-    const SIZES: [u32; 4] = [16, 32, 48, 256];
-    let mut frames: Vec<(u32, Vec<u8>)> = Vec::with_capacity(SIZES.len());
-    for size in SIZES {
-        let rgba = img.resize(size, size, FilterType::Lanczos3).to_rgba8();
-        let mut canvas = image::RgbaImage::new(size, size);
-        let x = (size.saturating_sub(rgba.width()) / 2) as i64;
-        let y = (size.saturating_sub(rgba.height()) / 2) as i64;
-        image::imageops::overlay(&mut canvas, &rgba, x, y);
-        let mut png_bytes = Vec::new();
-        PngEncoder::new(&mut png_bytes)
-            .write_image(canvas.as_raw(), size, size, ExtendedColorType::Rgba8)
-            .map_err(|e| e.to_string())?;
-        frames.push((size, png_bytes));
-    }
-    let file = File::create(dst).map_err(|e| e.to_string())?;
-    let mut bw = BufWriter::new(file);
-    let count = frames.len() as u16;
-    bw.write_all(&[0, 0, 1, 0]).map_err(|e| e.to_string())?;
-    bw.write_all(&count.to_le_bytes()).map_err(|e| e.to_string())?;
-    let mut offset: u32 = 6 + (frames.len() as u32) * 16;
-    for (size, png_bytes) in &frames {
-        let dim = if *size >= 256 { 0u8 } else { *size as u8 };
-        let len = u32::try_from(png_bytes.len())
-            .map_err(|_| "ICO frame exceeds 4 GB limit".to_string())?;
-        bw.write_all(&[dim, dim, 0, 0]).map_err(|e| e.to_string())?;
-        bw.write_all(&1u16.to_le_bytes()).map_err(|e| e.to_string())?;
-        bw.write_all(&32u16.to_le_bytes()).map_err(|e| e.to_string())?;
-        bw.write_all(&len.to_le_bytes()).map_err(|e| e.to_string())?;
-        bw.write_all(&offset.to_le_bytes()).map_err(|e| e.to_string())?;
-        offset = offset
-            .checked_add(len)
-            .ok_or_else(|| "ICO file exceeds 4 GB limit".to_string())?;
-    }
-    for (_, png_bytes) in &frames {
-        bw.write_all(png_bytes).map_err(|e| e.to_string())?;
-    }
-    bw.flush().map_err(|e| e.to_string())?;
-    Ok(())
-}
-
 pub fn convert_image_native(src: &Path, dst: &Path, target_ext: &str) -> Result<String, String> {
     convert_image_native_cancel(src, dst, target_ext, None)
 }
@@ -1992,9 +2138,9 @@ fn convert_image_native_cancel(
             .into_decoder()
             .map_err(|e| format!("Failed to decode image: {}", e))?;
         let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
-        let mut predecoded: Option<DynamicImage> = None;
         if target_ext == "webp" && detected_fmt == Some(ImageFormat::Jpeg) {
             if let Some(ff) = find_binary("ffmpeg") {
+                let mut predecoded: Option<DynamicImage> = None;
                 let (input_for_ff, _tmp_guard) = if orientation == Orientation::NoTransforms {
                     (src.to_path_buf(), None)
                 } else {
@@ -2013,28 +2159,24 @@ fn convert_image_native_cancel(
                         (tmp_path.clone(), Some(TempFileGuard::new(tmp_path)))
                     } else {
                         let _ = fs::remove_file(&tmp_path);
-                        let rgba = predecoded.as_ref().unwrap().to_rgba8();
-                        let (w, h) = rgba.dimensions();
-                        let file = File::create(dst).map_err(|e| e.to_string())?;
-                        let mut bw = BufWriter::new(file);
-                        let enc = WebPEncoder::new_lossless(&mut bw);
-                        enc.encode(rgba.as_raw(), w, h, ExtendedColorType::Rgba8)
-                            .map_err(|e| e.to_string())?;
-                        bw.flush().map_err(|e| e.to_string())?;
+                        write_lossless_webp(predecoded.as_ref().unwrap(), dst)?;
                         return Ok("Lossless WebP".into());
                     }
                 };
+                let preset_name = current_conv_preset();
+                let (_, _, _, q_num) = preset_params(&preset_name);
+                let q_str = q_num.min(90).to_string();
                 let mut cmd = std::process::Command::new(&ff);
                 #[cfg(windows)]
                 cmd.creation_flags(CREATE_NO_WINDOW);
                 cmd.args(["-y", "-i"])
                     .arg(&input_for_ff)
-                    .args(["-frames:v", "1", "-c:v", "libwebp", "-lossless", "0", "-quality", "90"])
+                    .args(["-frames:v", "1", "-c:v", "libwebp", "-lossless", "0", "-quality", &q_str])
                     .arg(dst);
                 let out_res = crate::state::run_command_with_timeout_cancel(
                     &mut cmd,
                     Duration::from_secs(60),
-                    "FFmpeg WebP Q90",
+                    "FFmpeg WebP",
                     cancel,
                 );
                 match out_res {
@@ -2043,21 +2185,14 @@ fn convert_image_native_cancel(
                         return Err(e);
                     }
                     Ok(o) if o.status.success() && file_non_empty(dst) => {
-                        return Ok("WebP Q90 (photo)".into());
+                        return Ok(format!("WebP Q{} (photo)", q_str));
                     }
                     _ => {
                         let _ = fs::remove_file(dst);
                     }
                 }
                 if let Some(decoded) = predecoded {
-                    let rgba = decoded.to_rgba8();
-                    let (w, h) = rgba.dimensions();
-                    let file = File::create(dst).map_err(|e| e.to_string())?;
-                    let mut bw = BufWriter::new(file);
-                    let enc = WebPEncoder::new_lossless(&mut bw);
-                    enc.encode(rgba.as_raw(), w, h, ExtendedColorType::Rgba8)
-                        .map_err(|e| e.to_string())?;
-                    bw.flush().map_err(|e| e.to_string())?;
+                    write_lossless_webp(&decoded, dst)?;
                     return Ok("Lossless WebP".into());
                 }
                 // Re-open decoder after direct-src FFmpeg attempt failed because `decoder` was kept only on NoTransforms.
@@ -2072,30 +2207,16 @@ fn convert_image_native_cancel(
                 let mut img = DynamicImage::from_decoder(retry_dec)
                     .map_err(|e| format!("Failed to decode image: {}", e))?;
                 img.apply_orientation(retry_orient);
-                let rgba = img.to_rgba8();
-                let (w, h) = rgba.dimensions();
-                let file = File::create(dst).map_err(|e| e.to_string())?;
-                let mut bw = BufWriter::new(file);
-                let enc = WebPEncoder::new_lossless(&mut bw);
-                enc.encode(rgba.as_raw(), w, h, ExtendedColorType::Rgba8)
-                    .map_err(|e| e.to_string())?;
-                bw.flush().map_err(|e| e.to_string())?;
+                write_lossless_webp(&img, dst)?;
                 return Ok("Lossless WebP".into());
             }
         }
-        let mut img = match predecoded {
-            Some(d) => d,
-            None => {
-                let mut d = DynamicImage::from_decoder(decoder)
-                    .map_err(|e| format!("Failed to decode image: {}", e))?;
-                d.apply_orientation(orientation);
-                d
-            }
-        };
+        let mut img = DynamicImage::from_decoder(decoder)
+            .map_err(|e| format!("Failed to decode image: {}", e))?;
+        img.apply_orientation(orientation);
         if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
             return Err("Cancelled".into());
         }
-        let _ = &mut img;
         img
     };
     if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
@@ -2103,15 +2224,21 @@ fn convert_image_native_cancel(
     }
     let note = match target_ext {
         "jpg" | "jpeg" => {
+            let preset_name = current_conv_preset();
+            let (_, _, _, jpg_q) = preset_params(&preset_name);
             let rgb = flatten_to_rgb(&img);
             let (w, h) = rgb.dimensions();
             let file = File::create(dst).map_err(|e| e.to_string())?;
             let mut bw = BufWriter::new(file);
-            let mut enc = JpegEncoder::new_with_quality(&mut bw, 95);
+            let mut enc = JpegEncoder::new_with_quality(&mut bw, jpg_q);
             enc.encode(rgb.as_raw(), w, h, ExtendedColorType::Rgb8)
                 .map_err(|e| e.to_string())?;
             bw.flush().map_err(|e| e.to_string())?;
-            "JPEG Q95"
+            match jpg_q {
+                75 => "JPEG Q75",
+                86 => "JPEG Q86",
+                _ => "JPEG Q95",
+            }
         }
         "bmp" => {
             flatten_to_rgb(&img)
@@ -2120,7 +2247,8 @@ fn convert_image_native_cancel(
             "Lossless"
         }
         "ico" => {
-            write_multi_size_ico(&img, dst)?;
+            let bytes = build_multi_res_ico(&img, &[16, 32, 48, 256])?;
+            crate::state::write_file_atomic(dst, &bytes)?;
             "ICO (16/32/48/256)"
         }
         "png" => {
@@ -2168,14 +2296,7 @@ fn convert_image_native_cancel(
                     }
                 }
             }
-            let rgba = img.to_rgba8();
-            let (w, h) = rgba.dimensions();
-            let file = File::create(dst).map_err(|e| e.to_string())?;
-            let mut bw = BufWriter::new(file);
-            let enc = WebPEncoder::new_lossless(&mut bw);
-            enc.encode(rgba.as_raw(), w, h, ExtendedColorType::Rgba8)
-                .map_err(|e| e.to_string())?;
-            bw.flush().map_err(|e| e.to_string())?;
+            write_lossless_webp(&img, dst)?;
             anim_fallback_note.unwrap_or("Lossless WebP")
         }
         "gif" => {
@@ -3982,35 +4103,6 @@ pub fn convert_spreadsheet_native(src: &Path, dst: &Path, to_ext: &str) -> Resul
 }
 
 /* ---------- Pure-Rust Archive Converter (with Zip-Slip + Win Reserved Protection) ---------- */
-fn is_windows_reserved_name(name: &str) -> bool {
-    let trimmed = name.trim_end_matches(['.', ' ']);
-    let stem = trimmed.split('.').next().unwrap_or(trimmed).to_ascii_uppercase();
-    matches!(
-        stem.as_str(),
-        "CON"
-            | "PRN"
-            | "AUX"
-            | "NUL"
-            | "COM1"
-            | "COM2"
-            | "COM3"
-            | "COM4"
-            | "COM5"
-            | "COM6"
-            | "COM7"
-            | "COM8"
-            | "COM9"
-            | "LPT1"
-            | "LPT2"
-            | "LPT3"
-            | "LPT4"
-            | "LPT5"
-            | "LPT6"
-            | "LPT7"
-            | "LPT8"
-            | "LPT9"
-    )
-}
 
 fn is_safe_win_component(name: &str) -> bool {
     if name.is_empty() || name.contains(':') || name.ends_with('.') || name.ends_with(' ') {
@@ -5501,8 +5593,15 @@ pub fn convert_ffmpeg(
             }
 
             let scale_vf = scale_vf_with_color(&probe);
+            let preset_name = current_conv_preset();
+            let (crf_val, enc_preset, aac_br, _) = preset_params(&preset_name);
+            let hw_enc = if CONV_HW_ACCEL.load(Ordering::Acquire) && !is_hdr_10 {
+                probe_hw_h264_encoder(bin)
+            } else {
+                None
+            };
             if matches!(target_ext, "mp4" | "mov" | "m4v") {
-                let build_mp4 = |with_subs: bool| {
+                let build_mp4 = |with_subs: bool, use_hw: Option<&'static str>| {
                     let mut c = std::process::Command::new(bin);
                     c.arg("-y")
                         .arg("-i")
@@ -5518,21 +5617,43 @@ pub fn convert_ffmpeg(
                             "-c:v",
                             "libx265",
                             "-crf",
-                            "18",
+                            crf_val,
                             "-preset",
-                            "medium",
+                            enc_preset,
                             "-pix_fmt",
                             "yuv420p10le",
                             "-tag:v",
                             "hvc1",
                         ]);
                         push_color_metadata(&mut c, &probe);
-                        c.args(["-c:a", "aac", "-b:a", "320k", "-movflags", "+faststart"]);
-                        if with_subs || probe.text_sub_indices.is_empty() {
-                            "HQ 10-bit HEVC (CRF 18)"
-                        } else {
-                            "HQ 10-bit HEVC (CRF 18, no subs)"
-                        }
+                        c.args(["-c:a", "aac", "-b:a", aac_br, "-movflags", "+faststart"]);
+                        format!(
+                            "HQ 10-bit HEVC (CRF {}{})",
+                            crf_val,
+                            if with_subs || probe.text_sub_indices.is_empty() { "" } else { ", no subs" }
+                        )
+                    } else if let Some(hw) = use_hw {
+                        c.args([
+                            "-vf",
+                            scale_vf.as_str(),
+                            "-c:v",
+                            hw,
+                            "-pix_fmt",
+                            "yuv420p",
+                        ]);
+                        match hw {
+                            "h264_nvenc" => c.args(["-cq", crf_val, "-preset", "p4"]),
+                            "h264_qsv" => c.args(["-global_quality", crf_val]),
+                            _ => c.args(["-qp_i", crf_val, "-qp_p", crf_val]),
+                        };
+                        push_color_metadata(&mut c, &probe);
+                        c.args(["-c:a", "aac", "-b:a", aac_br, "-movflags", "+faststart"]);
+                        format!(
+                            "HW {} (Q{}{})",
+                            hw,
+                            crf_val,
+                            if with_subs || probe.text_sub_indices.is_empty() { "" } else { ", no subs" }
+                        )
                     } else {
                         c.args([
                             "-vf",
@@ -5540,31 +5661,41 @@ pub fn convert_ffmpeg(
                             "-c:v",
                             "libx264",
                             "-crf",
-                            "18",
+                            crf_val,
                             "-preset",
-                            "medium",
+                            enc_preset,
                             "-pix_fmt",
                             "yuv420p",
                         ]);
                         push_color_metadata(&mut c, &probe);
-                        c.args(["-c:a", "aac", "-b:a", "320k", "-movflags", "+faststart"]);
-                        if with_subs || probe.text_sub_indices.is_empty() {
-                            "HQ re-encode (CRF 18)"
-                        } else {
-                            "HQ re-encode (CRF 18, no subs)"
-                        }
+                        c.args(["-c:a", "aac", "-b:a", aac_br, "-movflags", "+faststart"]);
+                        format!(
+                            "Re-encode (CRF {}{})",
+                            crf_val,
+                            if with_subs || probe.text_sub_indices.is_empty() { "" } else { ", no subs" }
+                        )
                     };
                     c.arg(dst);
                     (c, label)
                 };
                 let has_subs = !probe.text_sub_indices.is_empty();
-                let (cmd_sub, note_sub) = build_mp4(has_subs);
+                if let Some(hw) = hw_enc {
+                    let (cmd_hw, note_hw) = build_mp4(has_subs, Some(hw));
+                    match run_ffmpeg_with_progress(cmd_hw, dst, duration_secs, cancel, on_progress) {
+                        Ok(()) => return Ok(note_hw),
+                        Err(e) if e == "Cancelled" => return Err(e),
+                        Err(_) => {
+                            let _ = fs::remove_file(dst);
+                        }
+                    }
+                }
+                let (cmd_sub, note_sub) = build_mp4(has_subs, None);
                 match run_ffmpeg_with_progress(cmd_sub, dst, duration_secs, cancel, on_progress) {
-                    Ok(()) => return Ok(note_sub.into()),
+                    Ok(()) => return Ok(note_sub),
                     Err(e) if e == "Cancelled" || !has_subs => return Err(e),
                     Err(_) => {
                         let _ = fs::remove_file(dst);
-                        let (cmd_no_sub, note_no_sub) = build_mp4(false);
+                        let (cmd_no_sub, note_no_sub) = build_mp4(false, None);
                         run_ffmpeg_with_progress(
                             cmd_no_sub,
                             dst,
@@ -5572,7 +5703,7 @@ pub fn convert_ffmpeg(
                             cancel,
                             on_progress,
                         )?;
-                        return Ok(note_no_sub.into());
+                        return Ok(note_no_sub);
                     }
                 }
             }
@@ -5606,9 +5737,9 @@ pub fn convert_ffmpeg(
                                 "-c:v",
                                 "libx265",
                                 "-crf",
-                                "18",
+                                crf_val,
                                 "-preset",
-                                "medium",
+                                enc_preset,
                                 "-pix_fmt",
                                 "yuv420p10le",
                             ]);
@@ -5617,9 +5748,9 @@ pub fn convert_ffmpeg(
                                 "-c:v",
                                 "libx264",
                                 "-crf",
-                                "18",
+                                crf_val,
                                 "-preset",
-                                "medium",
+                                enc_preset,
                                 "-pix_fmt",
                                 "yuv420p",
                             ]);
@@ -5628,7 +5759,7 @@ pub fn convert_ffmpeg(
                         if copy_audio {
                             c.args(["-c:a", "copy"]);
                         } else {
-                            c.args(["-c:a", "aac", "-b:a", "320k"]);
+                            c.args(["-c:a", "aac", "-b:a", aac_br]);
                         }
                         match sub_mode {
                             MkvSubMode::Copy => {
@@ -5652,14 +5783,14 @@ pub fn convert_ffmpeg(
                     };
                     let has_any_subs = !probe.subtitle_codecs.is_empty() || !probed_ok;
                     let mkv_note = if is_hdr_10 {
-                        "HQ 10-bit HEVC (CRF 18)"
+                        format!("HQ 10-bit HEVC (CRF {})", crf_val)
                     } else {
-                        "HQ re-encode (CRF 18)"
+                        format!("Re-encode (CRF {})", crf_val)
                     };
                     let mkv_nosub_note = if is_hdr_10 {
-                        "HQ 10-bit HEVC (CRF 18, no subs)"
+                        format!("HQ 10-bit HEVC (CRF {}, no subs)", crf_val)
                     } else {
-                        "HQ re-encode (CRF 18, no subs)"
+                        format!("Re-encode (CRF {}, no subs)", crf_val)
                     };
                     match run_ffmpeg_with_progress(
                         build_mkv(true, sub_mode),
@@ -5668,7 +5799,7 @@ pub fn convert_ffmpeg(
                         cancel,
                         on_progress,
                     ) {
-                        Ok(()) => return Ok(mkv_note.into()),
+                        Ok(()) => return Ok(mkv_note),
                         Err(e) if e == "Cancelled" => return Err(e),
                         Err(_) => {
                             let _ = fs::remove_file(dst);
@@ -5681,7 +5812,7 @@ pub fn convert_ffmpeg(
                         cancel,
                         on_progress,
                     ) {
-                        Ok(()) => return Ok(mkv_note.into()),
+                        Ok(()) => return Ok(mkv_note),
                         Err(e) if e == "Cancelled" || !has_any_subs => return Err(e),
                         Err(_) => {
                             let _ = fs::remove_file(dst);
@@ -5692,7 +5823,7 @@ pub fn convert_ffmpeg(
                                 cancel,
                                 on_progress,
                             )?;
-                            return Ok(mkv_nosub_note.into());
+                            return Ok(mkv_nosub_note);
                         }
                     }
                 }
@@ -5823,6 +5954,8 @@ pub fn convert_ffmpeg(
             Ok("Lossless FLAC".into())
         }
         "m4a" | "aac" => {
+            let preset_name = current_conv_preset();
+            let (_, _, aac_br, _) = preset_params(&preset_name);
             let can_copy = !probed_ok || probe.remux_compatible(target_ext);
             if can_copy {
                 if target_ext == "m4a"
@@ -5864,25 +5997,25 @@ pub fn convert_ffmpeg(
                     src,
                     dst,
                     duration_secs,
-                    &["-c:a", "aac", "-b:a", "320k", "-movflags", "+faststart"],
+                    &["-c:a", "aac", "-b:a", aac_br, "-movflags", "+faststart"],
                     false,
                     cancel,
                     on_progress,
                 )?
             {
-                return Ok("AAC 320k (cover art)".into());
+                return Ok(format!("AAC {} (cover art)", aac_br));
             }
             let mut cmd = std::process::Command::new(bin);
             cmd.arg("-y")
                 .arg("-i")
                 .arg(src)
-                .args(["-vn", "-map_metadata", "0", "-c:a", "aac", "-b:a", "320k"]);
+                .args(["-vn", "-map_metadata", "0", "-c:a", "aac", "-b:a", aac_br]);
             if target_ext == "m4a" {
                 cmd.args(["-movflags", "+faststart"]);
             }
             cmd.arg(dst);
             run_ffmpeg_with_progress(cmd, dst, duration_secs, cancel, on_progress)?;
-            Ok("AAC 320k".into())
+            Ok(format!("AAC {}", aac_br))
         }
         "mp3" => {
             if audio_has_cover
@@ -6555,6 +6688,9 @@ mod tests {
             error: None,
             quality_note: None,
             progress: None,
+            svg_preset: None,
+            svg_detail: None,
+            ico_web_pack: false,
         };
         crate::state::lock_unpoison(&core.converter_jobs).push(job);
         cancel_convert_job(&core, "q-test-1");
@@ -6773,6 +6909,9 @@ mod tests {
             error: None,
             quality_note: None,
             progress: None,
+            svg_preset: None,
+            svg_detail: None,
+            ico_web_pack: false,
         };
         let job_deleted = ConverterJob {
             id: "deleted".into(),
@@ -7009,6 +7148,9 @@ mod tests {
                 error: None,
                 quality_note: None,
                 progress: None,
+                svg_preset: None,
+                svg_detail: None,
+                ico_web_pack: false,
             };
             let mut noop = |_p: f32| {};
             let (first_png, extra_pngs, note) = execute_conversion(&job, Some(dir.path()), &cancel, &mut noop).unwrap();
@@ -7086,8 +7228,8 @@ mod tests {
         }
         let dyn_img = DynamicImage::ImageRgba8(rgba);
         let ico_path = dir.path().join("app.ico");
-        write_multi_size_ico(&dyn_img, &ico_path).unwrap();
-        let ico = fs::read(&ico_path).unwrap();
+        let ico = build_multi_res_ico(&dyn_img, &[16, 32, 48, 256]).unwrap();
+        fs::write(&ico_path, &ico).unwrap();
         assert_eq!(&ico[0..4], &[0, 0, 1, 0]);
         assert_eq!(u16::from_le_bytes([ico[4], ico[5]]), 4);
         let expected_dims = [16u8, 32, 48, 0];
@@ -7135,9 +7277,9 @@ mod tests {
         let dst_jpg_webp = dir.path().join("photo.webp");
         let src_png = dir.path().join("graphic.png");
         let dst_png_webp = dir.path().join("graphic.webp");
-        let mut rgb = RgbImage::new(64, 64);
+        let mut rgb = image::RgbImage::new(64, 64);
         for (x, y, px) in rgb.enumerate_pixels_mut() {
-            *px = Rgb([(x * 4) as u8, (y * 4) as u8, 128u8]);
+            *px = image::Rgb([(x * 4) as u8, (y * 4) as u8, 128u8]);
         }
         DynamicImage::ImageRgb8(rgb.clone()).save_with_format(&src_jpg, ImageFormat::Jpeg).unwrap();
         DynamicImage::ImageRgb8(rgb).save_with_format(&src_png, ImageFormat::Png).unwrap();
@@ -7259,5 +7401,47 @@ mod tests {
         assert_eq!(sp.subtitle_codecs, vec!["mov_text".to_string()]);
         assert_eq!(sp.text_sub_indices, vec![0]);
         assert!(sp.has_mkv_incompatible_subs());
+    }
+
+    #[test]
+    fn v200_converter_options_and_preset_params() {
+        assert_eq!(MAX_DROP_FILES, 200);
+        assert_eq!(preset_params("lossless"), ("18", "medium", "320k", 95));
+        assert_eq!(preset_params("balanced"), ("22", "medium", "192k", 86));
+        assert_eq!(preset_params("small"), ("26", "fast", "128k", 75));
+
+        let dir = tempdir().unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let core = Arc::new(AppCore::load(tx));
+        let jid = format!("v200-{}", Uuid::new_v4());
+        let job = ConverterJob {
+            id: jid.clone(),
+            name: "a.png".into(),
+            input_path: dir.path().join("a.png").to_string_lossy().to_string(),
+            size_bytes: 100,
+            from_ext: "png".into(),
+            to_ext: "svg".into(),
+            category: "Image".into(),
+            targets: vec!["svg".into(), "ico".into()],
+            engine: "Rust Native".into(),
+            engine_ready: true,
+            status: "ready".into(),
+            output_path: String::new(),
+            error: None,
+            quality_note: None,
+            progress: None,
+            svg_preset: None,
+            svg_detail: None,
+            ico_web_pack: false,
+        };
+        core.converter_jobs.lock().unwrap().push(job);
+        let updated = set_converter_job_options(&core, &jid, Some("Line Art".into()), Some(15), true)
+            .expect("job updated");
+        assert_eq!(updated.svg_preset.as_deref(), Some("Line Art"));
+        assert_eq!(updated.svg_detail, Some(10));
+        assert!(updated.ico_web_pack);
+
+        clear_all_converter_jobs(&core);
+        assert!(core.converter_jobs.lock().unwrap().is_empty());
     }
 }

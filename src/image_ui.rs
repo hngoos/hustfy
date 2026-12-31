@@ -11,7 +11,7 @@ use hustfy_lib::image_tools::geometry::{self, CombineLayout, ResizeMode};
 use hustfy_lib::image_tools::optimize;
 use hustfy_lib::image_tools::pdf_gif::{self, PdfPageMode};
 use hustfy_lib::image_tools::utilities::{
-    self, Base64Format, CompareReport, QrEcLevel, RasterSvgPreset, SampledColor,
+    self, Base64Format, CompareReport, QrEcLevel, SampledColor,
 };
 use hustfy_lib::image_tools::{
     self, all_tools, make_preview, tool_meta, PreviewBitmap, ToolCategory, ToolId,
@@ -186,6 +186,9 @@ pub enum ImageMessage {
     CategorySelected(ToolCategory),
     OpenTool(ToolId),
     BackToHub,
+    ClearStagedFiles,
+    SelectPreviewFile(usize),
+    ChainResultToTool { path: String, tool: ToolId },
 
     // Files & Clipboard
     PickFiles,
@@ -246,6 +249,7 @@ pub enum ImageMessage {
     Canvas(CanvasEvent),
 
     // Optimize controls
+    CompressModeChanged(String),
     QualityChanged(u8),
     FormatChanged(String),
     TargetKbChanged(String),
@@ -275,8 +279,6 @@ pub enum ImageMessage {
     StraightenAngleChanged(f32),
     StraightenAutoCropToggled(bool),
     StraightenBgChanged(String),
-    SplitRowsChanged(u32),
-    SplitColsChanged(u32),
     CombineModeChanged(String),
     CombineColsChanged(String),
     CombineSpacingChanged(String),
@@ -291,15 +293,9 @@ pub enum ImageMessage {
     WatermarkAngleChanged(f32),
     WatermarkPosChanged(String),
     WatermarkColorChanged(String),
-    AddTextValueChanged(String),
-    AddTextSizeChanged(f32),
-    AddTextXChanged(f32),
-    AddTextYChanged(f32),
-    AddTextColorChanged(String),
     AddTextBackdropToggled(bool),
     DateCustomChanged(String),
     DateStyleChanged(String),
-    DatePosChanged(String),
     BrightnessChanged(f32),
     ContrastChanged(f32),
     SaturationChanged(f32),
@@ -318,17 +314,15 @@ pub enum ImageMessage {
     BeautifyShadowToggled(bool),
     BeautifyDotsToggled(bool),
     BeautifyBgChanged(String),
-    PixelBlockChanged(u32),
-    PixelColorsChanged(u32),
-    PixelDitherToggled(bool),
-    PixelSvgToggled(bool),
 
     // PDF & GIF controls
     PdfPageModeChanged(String),
     PdfMarginChanged(String),
+    PdfToolModeChanged(String),
     PdfPagesSpecChanged(String),
     PdfDpiChanged(String),
     PdfZipToggled(bool),
+    GifStudioModeChanged(String),
     GifFpsChanged(u8),
     GifMaxWidthChanged(String),
 
@@ -343,8 +337,6 @@ pub enum ImageMessage {
     Base64InputChanged(String),
     PasteBase64,
     Base64Pasted(Option<String>),
-    FaviconPackToggled(bool),
-    FaviconAppleBgChanged(String),
     CompareViewChanged(String),
     CompareOpacityChanged(f32),
     ExportCompare { side_by_side: bool },
@@ -361,16 +353,6 @@ pub enum ImageMessage {
         path: PathBuf,
         res: Result<Arc<image::DynamicImage>, String>,
     },
-    SvgPresetChanged(String),
-    SvgDetailChanged(u8),
-    UrlInputChanged(String),
-    PasteUrl,
-    UrlPasted(Option<String>),
-    UrlWChanged(String),
-    UrlHChanged(String),
-    UrlFullPageToggled(bool),
-    UrlHidpiToggled(bool),
-    UrlDarkModeToggled(bool),
 
     // AI & OCR controls
     OcrLangChanged(OcrLangChoice),
@@ -423,6 +405,8 @@ pub struct ImageWorkspace {
     active_tool: Option<ToolId>,
 
     files: Vec<PathBuf>,
+    staged_files: Vec<PathBuf>,
+    active_preview_idx: usize,
     pasted_temps: Vec<PathBuf>,
     retired_pasted_temps: Vec<PathBuf>,
     second_file: Option<PathBuf>,
@@ -450,6 +434,7 @@ pub struct ImageWorkspace {
 
     // Zoom & pan
     zoom_mode: ZoomMode,
+    zoom_custom: Option<f32>,
     pan: [f32; 2],
 
     // Second image for Compare (no unused second_handle!)
@@ -469,6 +454,7 @@ pub struct ImageWorkspace {
     copied_flash: bool,
 
     // Optimize
+    compress_mode: String,
     opt_quality: u8,
     opt_format: String,
     opt_target_kb: String,
@@ -496,8 +482,6 @@ pub struct ImageWorkspace {
     straighten_angle: f32,
     straighten_auto_crop: bool,
     straighten_bg: String,
-    split_rows: u32,
-    split_cols: u32,
     combine_mode: String,
     combine_cols: String,
     combine_spacing: String,
@@ -514,15 +498,9 @@ pub struct ImageWorkspace {
     wm_pos: String,
     wm_custom_pos: Option<(f32, f32)>,
     wm_color: String,
-    add_text_val: String,
-    add_text_size: f32,
-    add_text_x: f32,
-    add_text_y: f32,
-    add_text_color: String,
-    add_text_backdrop: bool,
+    wm_backdrop: bool,
     date_custom: String,
     date_style: String,
-    date_pos: String,
     tone_brightness: f32,
     tone_contrast: f32,
     tone_saturation: f32,
@@ -539,17 +517,15 @@ pub struct ImageWorkspace {
     beautify_shadow: bool,
     beautify_dots: bool,
     beautify_bg: String,
-    pixel_block: u32,
-    pixel_colors: u32,
-    pixel_dither: bool,
-    pixel_svg: bool,
 
     // PDF & GIF
     pdf_page_mode: String,
     pdf_margin: String,
+    pdf_tool_mode: String,
     pdf_pages_spec: String,
     pdf_dpi: String,
     pdf_zip: bool,
+    gif_studio_mode: String,
     gif_fps: u8,
     gif_max_w: String,
 
@@ -562,8 +538,6 @@ pub struct ImageWorkspace {
     b64_mode: String,
     b64_fmt: String,
     b64_input: String,
-    favicon_pack: bool,
-    favicon_apple_bg: String,
     picked_point: Option<[f32; 2]>,
     picked_color: Option<SampledColor>,
     palette: Vec<([u8; 3], f32)>,
@@ -577,14 +551,6 @@ pub struct ImageWorkspace {
     compare_similarity: Option<f32>,
     compare_psnr: Option<f32>,
     compare_ssim: Option<f32>,
-    svg_preset: String,
-    svg_detail: u8,
-    url_input: String,
-    url_w: String,
-    url_h: String,
-    url_full_page: bool,
-    url_hidpi: bool,
-    url_dark_mode: bool,
 
     // AI & OCR
     ocr_langs: Vec<OcrLangChoice>,
@@ -664,14 +630,6 @@ fn parse_qr_ec(label: &str) -> QrEcLevel {
         .unwrap_or(QrEcLevel::M)
 }
 
-fn parse_svg_preset(label: &str) -> RasterSvgPreset {
-    RasterSvgPreset::ALL
-        .iter()
-        .copied()
-        .find(|m| m.label() == label)
-        .unwrap_or(RasterSvgPreset::Poster)
-}
-
 fn parse_rembg_model(label: &str) -> RembgModel {
     RembgModel::ALL
         .iter()
@@ -688,47 +646,137 @@ fn parse_upscale_mode(label: &str) -> UpscaleMode {
         .unwrap_or(UpscaleMode::Photo)
 }
 
+fn watermark_pos_norm(pos: WatermarkPos) -> [f32; 2] {
+    match pos {
+        WatermarkPos::TopLeft => [0.12, 0.12],
+        WatermarkPos::TopCenter => [0.5, 0.12],
+        WatermarkPos::TopRight => [0.88, 0.12],
+        WatermarkPos::CenterLeft => [0.12, 0.5],
+        WatermarkPos::Center | WatermarkPos::Tiled => [0.5, 0.5],
+        WatermarkPos::CenterRight => [0.88, 0.5],
+        WatermarkPos::BottomLeft => [0.12, 0.88],
+        WatermarkPos::BottomCenter => [0.5, 0.88],
+        WatermarkPos::BottomRight => [0.88, 0.88],
+    }
+}
+
+fn file_ext_lower(path: &Path) -> String {
+    path.extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default()
+}
+
+fn is_supported_hub_file(path: &Path) -> bool {
+    matches!(
+        file_ext_lower(path).as_str(),
+        "png"
+            | "jpg"
+            | "jpeg"
+            | "webp"
+            | "gif"
+            | "bmp"
+            | "tiff"
+            | "tif"
+            | "ico"
+            | "avif"
+            | "heic"
+            | "heif"
+            | "svg"
+            | "qoi"
+            | "tga"
+            | "pdf"
+            | "mp4"
+            | "mov"
+            | "mkv"
+            | "webm"
+            | "avi"
+            | "m4v"
+            | "flv"
+            | "wmv"
+    )
+}
+
+fn chain_targets_for(current: ToolId) -> &'static [(ToolId, &'static str)] {
+    const ALL_CHAINS: &[(ToolId, &str)] = &[
+        (ToolId::Compress, "Compress"),
+        (ToolId::Resize, "Resize"),
+        (ToolId::Crop, "Crop"),
+        (ToolId::RotateStraighten, "Rotate & Straighten"),
+        (ToolId::TextWatermark, "Text & Watermark"),
+        (ToolId::ContrastDuotone, "Tone & Color"),
+        (ToolId::BlurRedact, "Blur / Redact"),
+        (ToolId::ScreenshotBeautifier, "Frame Shot"),
+        (ToolId::RemoveBg, "Remove BG"),
+        (ToolId::Upscale, "Upscale AI"),
+        (ToolId::Ocr, "OCR Text"),
+        (ToolId::Base64, "Base64"),
+    ];
+    // Keep list static and filter current at render time.
+    let _ = current;
+    ALL_CHAINS
+}
+
+fn is_dir_writable(dir: &Path) -> bool {
+    if !dir.is_dir() {
+        return false;
+    }
+    let probe = dir.join(format!(".hustfy-probe-{}", Uuid::new_v4()));
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+    {
+        Ok(_) => {
+            let _ = std::fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+fn is_inside_temp_dir(dir: &Path) -> bool {
+    let tmp = std::env::temp_dir();
+    let norm = |p: &Path| {
+        p.canonicalize()
+            .unwrap_or_else(|_| p.to_path_buf())
+            .to_string_lossy()
+            .to_ascii_lowercase()
+    };
+    let d = norm(dir);
+    let t = norm(&tmp);
+    d == t || d.starts_with(&format!("{}\\", t.trim_end_matches('\\')))
+        || d.starts_with(&format!("{}/", t.trim_end_matches('/')))
+}
+
 fn allowed_formats_for_tool(id: ToolId) -> &'static [&'static str] {
     match id {
         ToolId::Compress => &["original", "png", "jpg", "webp"],
         ToolId::Resize => &["original", "png", "jpg", "webp", "gif"],
-        ToolId::RotateFlip | ToolId::Watermark | ToolId::DateStamp => {
+        ToolId::RotateStraighten | ToolId::TextWatermark => {
             &["original", "png", "jpg", "webp"]
         }
         ToolId::Crop
-        | ToolId::Straighten
-        | ToolId::SplitGrid
         | ToolId::Combine
-        | ToolId::AddText
         | ToolId::ContrastDuotone
         | ToolId::BlurRedact
         | ToolId::ScreenshotBeautifier
         | ToolId::RemoveBg
         | ToolId::Upscale => &["png", "jpg", "webp"],
-        ToolId::PdfToImages => &["png", "jpg", "webp", "bmp", "tiff"],
-        ToolId::GifFrameExtractor => &["png", "jpg", "webp"],
+        ToolId::PdfImages => &["png", "jpg", "webp", "bmp", "tiff"],
+        ToolId::GifStudio => &["png", "jpg", "webp"],
         ToolId::QrCode => &["png", "jpg", "svg", "pdf"],
-        ToolId::UrlToImage => &["png", "jpg", "webp", "pdf"],
         _ => &["png"],
     }
 }
 
 fn default_format_for_tool(id: ToolId) -> &'static str {
-    if id == ToolId::UrlToImage {
-        "png"
-    } else {
-        allowed_formats_for_tool(id)[0]
-    }
+    allowed_formats_for_tool(id)[0]
 }
 
 fn is_previewable_raster_path(path: &Path) -> bool {
-    let ext = path
-        .extension()
-        .and_then(|s| s.to_str())
-        .map(|s| s.to_ascii_lowercase())
-        .unwrap_or_default();
     matches!(
-        ext.as_str(),
+        file_ext_lower(path).as_str(),
         "png"
             | "jpg"
             | "jpeg"
@@ -744,17 +792,12 @@ fn is_previewable_raster_path(path: &Path) -> bool {
     )
 }
 
-fn file_matches_tool(id: ToolId, path: &Path) -> bool {
-    let ext = path
-        .extension()
-        .and_then(|s| s.to_str())
-        .map(|s| s.to_ascii_lowercase())
-        .unwrap_or_default();
+fn file_matches_tool_mode(id: ToolId, gif_studio_mode: &str, path: &Path) -> bool {
+    let ext = file_ext_lower(path);
     match id {
-        ToolId::PdfToImages | ToolId::ExtractPdfImages => ext == "pdf",
-        ToolId::SvgCompress => ext == "svg",
-        ToolId::GifCompress | ToolId::GifFrameExtractor => ext == "gif",
-        ToolId::GifMaker => matches!(
+        ToolId::PdfImages => ext == "pdf",
+        ToolId::GifStudio if gif_studio_mode == "Extract Frames" => ext == "gif",
+        ToolId::GifStudio => matches!(
             ext.as_str(),
             "png"
                 | "jpg"
@@ -776,7 +819,25 @@ fn file_matches_tool(id: ToolId, path: &Path) -> bool {
                 | "flv"
                 | "wmv"
         ),
-        ToolId::QrCode | ToolId::UrlToImage => false,
+        ToolId::QrCode => false,
+        ToolId::Compress => matches!(
+            ext.as_str(),
+            "png"
+                | "jpg"
+                | "jpeg"
+                | "webp"
+                | "gif"
+                | "svg"
+                | "bmp"
+                | "tiff"
+                | "tif"
+                | "ico"
+                | "avif"
+                | "heic"
+                | "heif"
+                | "qoi"
+                | "tga"
+        ),
         _ => matches!(
             ext.as_str(),
             "png"
@@ -798,38 +859,29 @@ fn file_matches_tool(id: ToolId, path: &Path) -> bool {
     }
 }
 
+fn file_matches_tool(id: ToolId, path: &Path) -> bool {
+    file_matches_tool_mode(id, "Create GIF", path)
+}
+
 fn short_tile_title(id: ToolId) -> &'static str {
     match id {
         ToolId::Compress => "Compress",
-        ToolId::JpgSizeReducer => "JPG Reducer",
-        ToolId::GifCompress => "GIF Compress",
-        ToolId::SvgCompress => "SVG Compress",
         ToolId::ExifMetadata => "EXIF Data",
         ToolId::Resize => "Resize",
         ToolId::Crop => "Crop",
-        ToolId::RotateFlip => "Rotate & Flip",
-        ToolId::Straighten => "Straighten",
-        ToolId::SplitGrid => "Image Split",
+        ToolId::RotateStraighten => "Rotate & Level",
         ToolId::Combine => "Combine",
-        ToolId::Watermark => "Watermark",
-        ToolId::AddText => "Add Text",
-        ToolId::DateStamp => "Date Stamp",
+        ToolId::TextWatermark => "Text & Mark",
         ToolId::ContrastDuotone => "Tone & Color",
         ToolId::BlurRedact => "Blur / Redact",
         ToolId::ScreenshotBeautifier => "Frame Shot",
-        ToolId::PixelArt => "Pixel Art",
         ToolId::ImagesToPdf => "Images to PDF",
-        ToolId::PdfToImages => "PDF to Images",
-        ToolId::ExtractPdfImages => "PDF Images",
-        ToolId::GifMaker => "GIF Maker",
-        ToolId::GifFrameExtractor => "GIF Frames",
+        ToolId::PdfImages => "PDF Images",
+        ToolId::GifStudio => "GIF Studio",
         ToolId::QrCode => "QR Code",
         ToolId::Base64 => "Base64",
-        ToolId::Favicon => "Favicon / ICO",
         ToolId::ColorPicker => "Color Picker",
         ToolId::Compare => "Compare",
-        ToolId::ImageToSvg => "Image to SVG",
-        ToolId::UrlToImage => "URL to Image",
         ToolId::Ocr => "OCR Text",
         ToolId::RemoveBg => "Remove BG",
         ToolId::Upscale => "Upscale AI",
@@ -852,6 +904,8 @@ impl ImageWorkspace {
             category: ToolCategory::All,
             active_tool: None,
             files: Vec::new(),
+            staged_files: Vec::new(),
+            active_preview_idx: 0,
             pasted_temps: Vec::new(),
             retired_pasted_temps: Vec::new(),
             second_file: None,
@@ -874,6 +928,7 @@ impl ImageWorkspace {
             result_view_mode: "Split".into(),
             result_split: 0.5,
             zoom_mode: ZoomMode::Fit,
+            zoom_custom: None,
             pan: [0.0, 0.0],
             second_preview_seq: 0,
             second_orig_size: (0, 0),
@@ -889,6 +944,7 @@ impl ImageWorkspace {
             copied_seq: 0,
             copied_flash: false,
 
+            compress_mode: "Quality %".into(),
             opt_quality: 82,
             opt_format: "original".into(),
             opt_target_kb: "200".into(),
@@ -915,8 +971,6 @@ impl ImageWorkspace {
             straighten_angle: 0.0,
             straighten_auto_crop: true,
             straighten_bg: "transparent".into(),
-            split_rows: 2,
-            split_cols: 2,
             combine_mode: "Horizontal".into(),
             combine_cols: "2".into(),
             combine_spacing: "12".into(),
@@ -932,15 +986,9 @@ impl ImageWorkspace {
             wm_pos: WatermarkPos::BottomRight.label().into(),
             wm_custom_pos: None,
             wm_color: "#FFFFFF".into(),
-            add_text_val: "Sample text".into(),
-            add_text_size: 42.0,
-            add_text_x: 0.5,
-            add_text_y: 0.5,
-            add_text_color: "#FFFFFF".into(),
-            add_text_backdrop: true,
+            wm_backdrop: false,
             date_custom: String::new(),
             date_style: "90s Film".into(),
-            date_pos: WatermarkPos::BottomRight.label().into(),
             tone_brightness: 0.0,
             tone_contrast: 0.0,
             tone_saturation: 0.0,
@@ -957,16 +1005,14 @@ impl ImageWorkspace {
             beautify_shadow: true,
             beautify_dots: true,
             beautify_bg: BeautifyBg::Midnight.label().into(),
-            pixel_block: 10,
-            pixel_colors: 16,
-            pixel_dither: false,
-            pixel_svg: false,
 
             pdf_page_mode: PdfPageMode::Fit.label().into(),
             pdf_margin: "24".into(),
+            pdf_tool_mode: "Render Pages".into(),
             pdf_pages_spec: "all".into(),
             pdf_dpi: "200".into(),
             pdf_zip: true,
+            gif_studio_mode: "Create GIF".into(),
             gif_fps: 8,
             gif_max_w: "640".into(),
 
@@ -978,8 +1024,6 @@ impl ImageWorkspace {
             b64_mode: "Encode".into(),
             b64_fmt: Base64Format::DataUrl.label().into(),
             b64_input: String::new(),
-            favicon_pack: false,
-            favicon_apple_bg: "#FFFFFF".into(),
             picked_point: None,
             picked_color: None,
             palette: Vec::new(),
@@ -993,14 +1037,6 @@ impl ImageWorkspace {
             compare_similarity: None,
             compare_psnr: None,
             compare_ssim: None,
-            svg_preset: RasterSvgPreset::Poster.label().into(),
-            svg_detail: 6,
-            url_input: String::new(),
-            url_w: "1280".into(),
-            url_h: "800".into(),
-            url_full_page: false,
-            url_hidpi: false,
-            url_dark_mode: false,
 
             ocr_langs: vec![auto_choice.clone()],
             ocr_lang: auto_choice,
@@ -1062,15 +1098,78 @@ impl ImageWorkspace {
         if self.is_busy() {
             return false;
         }
-        !matches!(
-            self.active_tool,
-            Some(
-                ToolId::PdfToImages
-                    | ToolId::ExtractPdfImages
-                    | ToolId::QrCode
-                    | ToolId::UrlToImage
-            )
-        ) && !(self.active_tool == Some(ToolId::Base64) && self.b64_mode == "Decode")
+        !matches!(self.active_tool, Some(ToolId::PdfImages | ToolId::QrCode))
+            && !(self.active_tool == Some(ToolId::Base64) && self.b64_mode == "Decode")
+    }
+
+    pub fn search_input_id() -> iced::widget::Id {
+        iced::widget::Id::new("image-hub-search")
+    }
+
+    pub fn open_with_files(&mut self, files: Vec<PathBuf>) -> Task<ImageMessage> {
+        let valid: Vec<PathBuf> = files.into_iter().filter(|p| is_supported_hub_file(p)).collect();
+        if valid.is_empty() {
+            return Task::none();
+        }
+        if !self.is_busy() {
+            self.cancel_active_work();
+            self.files.clear();
+            self.cleanup_pasted_temps();
+            self.tool_session_seq = self.tool_session_seq.wrapping_add(1);
+            self.active_tool = None;
+            self.active_preview_idx = 0;
+            self.error = None;
+            self.results.clear();
+            self.clear_result_preview();
+            self.release_memory();
+        }
+        self.clear_staged_temps();
+        self.staged_files = valid;
+        Task::none()
+    }
+
+    pub fn handle_run_shortcut(&mut self) -> Task<ImageMessage> {
+        if self.active_tool.is_some() && !self.is_busy() {
+            return self.update(ImageMessage::Run);
+        }
+        Task::none()
+    }
+
+    pub fn handle_copy_shortcut(&mut self) -> Task<ImageMessage> {
+        if let Some(tool) = self.active_tool {
+            if tool == ToolId::Ocr {
+                let txt = self.ocr_content.text();
+                if !txt.trim().is_empty() {
+                    return self.update(ImageMessage::CopyText(txt));
+                }
+            }
+            if tool == ToolId::Base64 && self.b64_mode == "Encode" && !self.text_output.is_empty() {
+                return self.update(ImageMessage::CopyText(self.text_output.clone()));
+            }
+            if tool == ToolId::ColorPicker {
+                if let Some(sc) = &self.picked_color {
+                    return self.update(ImageMessage::CopyText(sc.hex.clone()));
+                }
+            }
+        }
+        if self.results.len() == 1 && self.results[0].is_raster {
+            return self.update(ImageMessage::CopyImageFile(self.results[0].path.clone()));
+        }
+        Task::none()
+    }
+
+    fn clear_staged_temps(&mut self) {
+        let old = std::mem::take(&mut self.staged_files);
+        let active = &self.files;
+        let retired = &mut self.retired_pasted_temps;
+        self.pasted_temps.retain(|tp| {
+            if old.contains(tp) && !active.contains(tp) {
+                Self::remove_or_retire_temp(retired, tp.clone());
+                false
+            } else {
+                true
+            }
+        });
     }
 
     fn remove_or_retire_temp(retired: &mut Vec<PathBuf>, p: PathBuf) {
@@ -1169,6 +1268,9 @@ impl ImageWorkspace {
     }
 
     fn zoom_factor(&self) -> f32 {
+        if let Some(z) = self.zoom_custom {
+            return z.clamp(1.0, 8.0);
+        }
         match self.zoom_mode {
             ZoomMode::Fit => 1.0,
             ZoomMode::Actual100 => {
@@ -1180,6 +1282,12 @@ impl ImageWorkspace {
                 (max_e / 240.0).clamp(2.0, 8.0)
             }
         }
+    }
+
+    fn zoom_pct_label(&self) -> Option<String> {
+        let z = self.zoom_factor();
+        (self.zoom_custom.is_some() || self.zoom_mode != ZoomMode::Fit)
+            .then(|| format!("{:.0}%", (z * 100.0).round()))
     }
 
     fn fit_contain_rgba(src: &image::DynamicImage, tw: u32, th: u32) -> Vec<u8> {
@@ -1225,7 +1333,7 @@ impl ImageWorkspace {
             return Task::none();
         };
         let mut tasks = Vec::new();
-        if tool == ToolId::Watermark && self.cached_wm_logo.is_none() {
+        if tool == ToolId::TextWatermark && self.cached_wm_logo.is_none() {
             if let Some(lp) = self.logo_file.clone() {
                 tasks.push(Task::perform(
                     async move {
@@ -1242,7 +1350,6 @@ impl ImageWorkspace {
             }
         }
         let show_result_only = ((tool == ToolId::Combine && self.combine_show_preview)
-            || tool == ToolId::UrlToImage
             || (tool == ToolId::Base64 && self.b64_mode == "Decode"))
             && self
                 .results
@@ -1320,23 +1427,15 @@ impl ImageWorkspace {
             return Task::none();
         }
         if self.active_tool.is_none() {
-            let ext = path
-                .extension()
-                .and_then(|s| s.to_str())
-                .map(|s| s.to_ascii_lowercase())
-                .unwrap_or_default();
-            let target = match ext.as_str() {
-                "pdf" => ToolId::PdfToImages,
-                "gif" => ToolId::GifCompress,
-                "svg" => ToolId::SvgCompress,
-                "mp4" | "mov" | "mkv" | "webm" | "avi" | "m4v" | "flv" | "wmv" => ToolId::GifMaker,
-                _ => ToolId::Compress,
-            };
-            if !file_matches_tool(target, &path) {
+            if !is_supported_hub_file(&path) {
                 self.error = Some("Selected file type is not supported by Image tools".into());
                 return Task::none();
             }
-            self.reset_for_tool(target);
+            if !self.staged_files.iter().any(|p| p == &path) {
+                self.staged_files.push(path);
+            }
+            self.error = None;
+            return Task::none();
         }
         self.ingest_files(vec![path])
     }
@@ -1373,9 +1472,12 @@ impl ImageWorkspace {
         self.pdf_page_count = None;
         self.redact_boxes.clear();
         self.zoom_mode = ZoomMode::Fit;
+        self.zoom_custom = None;
         self.pan = [0.0, 0.0];
+        self.active_preview_idx = 0;
         self.opt_format = default_format_for_tool(id).into();
-        self.files.retain(|p| file_matches_tool(id, p));
+        let mode_str = self.gif_studio_mode.clone();
+        self.files.retain(|p| file_matches_tool_mode(id, &mode_str, p));
         let keep_files = self.files.clone();
         let retired = &mut self.retired_pasted_temps;
         self.pasted_temps.retain(|p| {
@@ -1386,7 +1488,7 @@ impl ImageWorkspace {
                 false
             }
         });
-        if !Self::tool_accepts_multiple(id) && self.files.len() > 1 {
+        if !self.tool_accepts_multiple_current(id) && self.files.len() > 1 {
             self.files.truncate(1);
         }
         if self.files.is_empty() {
@@ -1403,23 +1505,51 @@ impl ImageWorkspace {
         PathBuf::from(hustfy_lib::state::lock_unpoison(&self.core.config).download_dir.clone())
     }
 
+    pub fn output_dir_for(&self, input: Option<&Path>) -> PathBuf {
+        let (save_next, dl_dir) = {
+            let cfg = hustfy_lib::state::lock_unpoison(&self.core.config);
+            (cfg.save_next_to_source, PathBuf::from(cfg.download_dir.clone()))
+        };
+        if save_next {
+            if let Some(parent) = input.and_then(|p| p.parent()) {
+                if !is_inside_temp_dir(parent) && is_dir_writable(parent) {
+                    return parent.to_path_buf();
+                }
+            }
+        }
+        dl_dir
+    }
+
+    fn tool_accepts_multiple_current(&self, id: ToolId) -> bool {
+        if id == ToolId::GifStudio {
+            return self.gif_studio_mode != "Extract Frames";
+        }
+        Self::tool_accepts_multiple(id)
+    }
+
     fn tool_accepts_multiple(id: ToolId) -> bool {
         matches!(
             id,
             ToolId::Compress
-                | ToolId::JpgSizeReducer
-                | ToolId::SvgCompress
                 | ToolId::ExifMetadata
                 | ToolId::Resize
-                | ToolId::RotateFlip
+                | ToolId::RotateStraighten
                 | ToolId::Combine
-                | ToolId::Watermark
-                | ToolId::DateStamp
+                | ToolId::TextWatermark
                 | ToolId::ImagesToPdf
-                | ToolId::GifMaker
+                | ToolId::GifStudio
                 | ToolId::RemoveBg
                 | ToolId::Upscale
         )
+    }
+
+    fn active_preview_file(&self) -> Option<PathBuf> {
+        if self.files.is_empty() {
+            None
+        } else {
+            let idx = self.active_preview_idx.min(self.files.len() - 1);
+            self.files.get(idx).cloned()
+        }
     }
 
     fn load_second_preview(&mut self, p: PathBuf) -> Task<ImageMessage> {
@@ -1449,7 +1579,7 @@ impl ImageWorkspace {
         };
         let filtered: Vec<PathBuf> = incoming
             .into_iter()
-            .filter(|p| file_matches_tool(tool, p))
+            .filter(|p| file_matches_tool_mode(tool, &self.gif_studio_mode, p))
             .collect();
         if filtered.is_empty() {
             self.error = Some("Selected file type is not supported by this tool".into());
@@ -1457,6 +1587,7 @@ impl ImageWorkspace {
         }
         self.clear_result_preview();
         self.zoom_mode = ZoomMode::Fit;
+        self.zoom_custom = None;
         self.pan = [0.0, 0.0];
         if tool == ToolId::Compare {
             self.tool_session_seq = self.tool_session_seq.wrapping_add(1);
@@ -1483,7 +1614,7 @@ impl ImageWorkspace {
             self.files = vec![filtered[0].clone()];
             return self.run_tool_loaders(tool);
         }
-        if Self::tool_accepts_multiple(tool) {
+        if self.tool_accepts_multiple_current(tool) {
             for p in filtered {
                 if !self.files.iter().any(|x| x == &p) {
                     self.files.push(p);
@@ -1491,6 +1622,10 @@ impl ImageWorkspace {
             }
         } else {
             self.files = vec![filtered[0].clone()];
+            self.active_preview_idx = 0;
+        }
+        if self.active_preview_idx >= self.files.len() {
+            self.active_preview_idx = 0;
         }
         self.tool_session_seq = self.tool_session_seq.wrapping_add(1);
         self.combine_show_preview = false;
@@ -1518,7 +1653,7 @@ impl ImageWorkspace {
             tasks.push(self.refresh_qr_preview());
             return Task::batch(tasks);
         }
-        let Some(first) = self.files.first().cloned() else {
+        let Some(first) = self.active_preview_file() else {
             return Task::none();
         };
         if tool == ToolId::ExifMetadata {
@@ -1532,7 +1667,6 @@ impl ImageWorkspace {
                 },
                 |(session, res)| ImageMessage::ExifLoaded { session, res },
             ));
-            // Skip hidden raster preview decode on ExifMetadata.
             return Task::batch(tasks);
         }
         if tool == ToolId::Base64 {
@@ -1553,10 +1687,9 @@ impl ImageWorkspace {
                     |(session, res)| ImageMessage::TextOutputReady { session, res },
                 ));
             }
-            // Skip hidden raster preview decode on Base64.
             return Task::batch(tasks);
         }
-        if matches!(tool, ToolId::PdfToImages | ToolId::ExtractPdfImages) {
+        if tool == ToolId::PdfImages {
             self.preview_seq = self.preview_seq.wrapping_add(1);
             let seq = self.preview_seq;
             self.preview_in_flight = false;
@@ -1573,11 +1706,11 @@ impl ImageWorkspace {
             ));
             return Task::batch(tasks);
         }
-        if !matches!(
-            tool,
-            ToolId::SvgCompress | ToolId::UrlToImage | ToolId::GifMaker | ToolId::ImagesToPdf
-        ) && !(tool == ToolId::Combine && !self.combine_show_preview)
-        {
+        let skip_preview = tool == ToolId::ImagesToPdf
+            || (tool == ToolId::GifStudio && self.gif_studio_mode != "Extract Frames")
+            || (tool == ToolId::Combine && !self.combine_show_preview)
+            || (tool == ToolId::Compress && file_ext_lower(&first) == "svg");
+        if !skip_preview {
             tasks.push(self.refresh_preview());
         }
         if tool == ToolId::ColorPicker {
@@ -1643,7 +1776,7 @@ impl ImageWorkspace {
         let Some(tool) = self.active_tool else {
             return Task::none();
         };
-        let Some(first) = self.files.first().cloned() else {
+        let Some(first) = self.active_preview_file() else {
             self.preview_handle = None;
             self.cached_working = None;
             self.preview_in_flight = false;
@@ -1742,22 +1875,13 @@ impl ImageWorkspace {
         let wm_pos = parse_pos(&self.wm_pos);
         let wm_custom_pos = self.wm_custom_pos;
         let wm_color = image_tools::parse_hex_color(&self.wm_color, [255, 255, 255]);
-        let add_text_val = self.add_text_val.clone();
-        let add_text_size = self.add_text_size;
-        let add_text_x = self.add_text_x;
-        let add_text_y = self.add_text_y;
-        let add_text_color = image_tools::parse_hex_color(&self.add_text_color, [255, 255, 255]);
-        let add_text_backdrop = self.add_text_backdrop;
+        let wm_backdrop = self.wm_backdrop;
         let date_custom = self.date_custom.clone();
         let date_style = if self.date_style == "Clean Minimal" {
             DateStampStyle::CleanMinimal
         } else {
             DateStampStyle::Film90s
         };
-        let date_pos = parse_pos(&self.date_pos);
-        let pixel_block = self.pixel_block;
-        let pixel_colors = self.pixel_colors as usize;
-        let pixel_dither = self.pixel_dither;
 
         Task::perform(
             async move {
@@ -1768,10 +1892,7 @@ impl ImageWorkspace {
                             working, brightness, contrast, saturation, exposure, warmth, sharpen,
                             invert, duotone,
                         ),
-                        ToolId::Straighten => geometry::apply_straighten_img_bg(
-                            working, straighten_angle, straighten_crop, straighten_bg,
-                        ),
-                        ToolId::RotateFlip => {
+                        ToolId::RotateStraighten => {
                             let mut im = working.clone();
                             im = match ((rotate_deg % 360) + 360) % 360 {
                                 90 => im.rotate90(),
@@ -1785,7 +1906,16 @@ impl ImageWorkspace {
                             if flip_v {
                                 im = im.flipv();
                             }
-                            im
+                            if straighten_angle.abs() >= 0.05 {
+                                geometry::apply_straighten_img_bg(
+                                    &im,
+                                    straighten_angle,
+                                    straighten_crop,
+                                    straighten_bg,
+                                )
+                            } else {
+                                im
+                            }
                         }
                         ToolId::BlurRedact => edit::apply_redactions_img(working, &redact_boxes),
                         ToolId::ScreenshotBeautifier => {
@@ -1801,49 +1931,56 @@ impl ImageWorkspace {
                                 scale,
                             )
                         }
-                        ToolId::Watermark => {
-                            let mode = if wm_kind == "Logo" {
-                                if let Some(arc_im) = wm_logo_img {
+                        ToolId::TextWatermark => match wm_kind.as_str() {
+                            "Date Stamp" => {
+                                let custom = (!date_custom.trim().is_empty())
+                                    .then_some(date_custom.as_str());
+                                let eff_pos = if wm_pos == WatermarkPos::Tiled {
+                                    WatermarkPos::BottomRight
+                                } else {
+                                    wm_pos
+                                };
+                                edit::apply_date_stamp_img(
+                                    working,
+                                    Some(&first),
+                                    custom,
+                                    date_style,
+                                    eff_pos,
+                                )
+                            }
+                            "Logo" => {
+                                let mode = if let Some(arc_im) = wm_logo_img {
                                     WatermarkMode::LogoImage(arc_im)
                                 } else if let Some(lp) = wm_logo {
                                     WatermarkMode::Logo(lp)
                                 } else {
                                     return Ok(make_preview(working, 960));
+                                };
+                                edit::apply_watermark_img_ex(
+                                    working, &mode, wm_opacity, wm_scale, wm_pos, wm_color,
+                                    wm_angle, wm_custom_pos,
+                                )?
+                            }
+                            _ => {
+                                if wm_backdrop && wm_pos != WatermarkPos::Tiled && wm_angle.abs() < 0.5 {
+                                    let [nx, ny] = wm_custom_pos
+                                        .map(|(x, y)| [x, y])
+                                        .unwrap_or_else(|| watermark_pos_norm(wm_pos));
+                                    let px = (working.width().min(working.height()) as f32
+                                        * (wm_scale / 100.0))
+                                        .max(8.0);
+                                    edit::apply_add_text_img(
+                                        working, &wm_text, px, wm_color, nx, ny, true, wm_opacity,
+                                    )
+                                } else {
+                                    let mode = WatermarkMode::Text(wm_text);
+                                    edit::apply_watermark_img_ex(
+                                        working, &mode, wm_opacity, wm_scale, wm_pos, wm_color,
+                                        wm_angle, wm_custom_pos,
+                                    )?
                                 }
-                            } else {
-                                WatermarkMode::Text(wm_text)
-                            };
-                            edit::apply_watermark_img_ex(
-                                working, &mode, wm_opacity, wm_scale, wm_pos, wm_color, wm_angle,
-                                wm_custom_pos,
-                            )?
-                        }
-                        ToolId::AddText => {
-                            let scaled_px =
-                                (add_text_size * (working.width() as f32 / orig_w.max(1) as f32))
-                                    .max(4.0);
-                            edit::apply_add_text_img(
-                                working, &add_text_val, scaled_px, add_text_color, add_text_x,
-                                add_text_y, add_text_backdrop,
-                            )
-                        }
-                        ToolId::DateStamp => {
-                            let custom =
-                                (!date_custom.trim().is_empty()).then_some(date_custom.as_str());
-                            edit::apply_date_stamp_img(working, Some(&first), custom, date_style, date_pos)
-                        }
-                        ToolId::PixelArt => {
-                            let scale = working.width() as f32 / orig_w.max(1) as f32;
-                            let p_block = ((pixel_block as f32 * scale).round() as u32).max(2);
-                            let (small, sw, sh) = edit::apply_pixel_art_img_ex(
-                                working, p_block, pixel_colors, pixel_dither, None,
-                            );
-                            image::DynamicImage::ImageRgba8(small).resize_exact(
-                                sw * p_block,
-                                sh * p_block,
-                                image::imageops::FilterType::Nearest,
-                            )
-                        }
+                            }
+                        },
                         _ => working.clone(),
                     };
                     let mut p = make_preview(&rendered, 960);
@@ -1904,6 +2041,17 @@ impl ImageWorkspace {
                 Task::none()
             }
             ImageMessage::OpenTool(id) => {
+                let staged = std::mem::take(&mut self.staged_files);
+                if id == ToolId::GifStudio && !staged.is_empty() {
+                    if staged.iter().all(|p| file_ext_lower(p) == "gif") {
+                        self.gif_studio_mode = "Extract Frames".into();
+                    } else if staged
+                        .iter()
+                        .any(|p| file_matches_tool_mode(ToolId::GifStudio, "Create GIF", p))
+                    {
+                        self.gif_studio_mode = "Create GIF".into();
+                    }
+                }
                 self.reset_for_tool(id);
                 if id == ToolId::Crop {
                     if self.orig_size.0 > 0 {
@@ -1919,7 +2067,30 @@ impl ImageWorkspace {
                     self.sync_crop_inputs();
                 }
                 let mut tasks = Vec::new();
-                if id == ToolId::Watermark && self.cached_wm_logo.is_none() {
+                if !staged.is_empty() {
+                    let matching: Vec<PathBuf> = staged
+                        .iter()
+                        .filter(|p| file_matches_tool_mode(id, &self.gif_studio_mode, p))
+                        .cloned()
+                        .collect();
+                    let dropped_temps = staged;
+                    let retired = &mut self.retired_pasted_temps;
+                    self.pasted_temps.retain(|tp| {
+                        if dropped_temps.contains(tp) && !matching.contains(tp) {
+                            Self::remove_or_retire_temp(retired, tp.clone());
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                    if !matching.is_empty() {
+                        tasks.push(self.ingest_files(matching));
+                    } else if !dropped_temps.is_empty() {
+                        self.error =
+                            Some("Staged file type is not supported by this tool.".into());
+                    }
+                }
+                if id == ToolId::TextWatermark && self.cached_wm_logo.is_none() {
                     if let Some(lp) = self.logo_file.clone() {
                         tasks.push(Task::perform(
                             async move {
@@ -1964,10 +2135,59 @@ impl ImageWorkspace {
                         },
                     ));
                 }
-                if id == ToolId::QrCode || !self.files.is_empty() {
+                if self.files.is_empty() && id == ToolId::QrCode || (!self.files.is_empty() && tasks.is_empty()) {
                     tasks.push(self.run_tool_loaders(id));
                 }
                 Task::batch(tasks)
+            }
+            ImageMessage::ClearStagedFiles => {
+                self.clear_staged_temps();
+                Task::none()
+            }
+            ImageMessage::SelectPreviewFile(idx) => {
+                if self.is_busy() || idx >= self.files.len() || idx == self.active_preview_idx {
+                    return Task::none();
+                }
+                self.active_preview_idx = idx;
+                self.tool_session_seq = self.tool_session_seq.wrapping_add(1);
+                self.preview_seq = self.preview_seq.wrapping_add(1);
+                self.preview_in_flight = false;
+                self.preview_dirty = false;
+                self.preview_handle = None;
+                self.orig_size = (0, 0);
+                self.preview_size = (0, 0);
+                self.error = None;
+                self.clear_result_preview();
+                self.cached_working = None;
+                self.color_full_rgba = None;
+                self.exif_rows.clear();
+                self.redact_boxes.clear();
+                self.zoom_mode = ZoomMode::Fit;
+                self.zoom_custom = None;
+                self.pan = [0.0, 0.0];
+                if let Some(tool) = self.active_tool {
+                    return self.run_tool_loaders(tool);
+                }
+                Task::none()
+            }
+            ImageMessage::ChainResultToTool { path, tool } => {
+                if self.is_busy() {
+                    return Task::none();
+                }
+                let p = PathBuf::from(&path);
+                if !p.is_file() {
+                    self.missing_paths.insert(path);
+                    self.error = Some("Result file no longer exists on disk.".into());
+                    return Task::none();
+                }
+                self.files.clear();
+                self.cleanup_pasted_temps();
+                self.active_preview_idx = 0;
+                if tool == ToolId::Base64 {
+                    self.b64_mode = "Encode".into();
+                }
+                self.staged_files = vec![p];
+                self.update(ImageMessage::OpenTool(tool))
             }
             ImageMessage::BackToHub => {
                 if self.is_busy() {
@@ -1995,19 +2215,17 @@ impl ImageWorkspace {
                     return Task::none();
                 }
                 let tool = self.active_tool.unwrap_or(ToolId::Compress);
-                let multi = Self::tool_accepts_multiple(tool);
+                let multi = self.tool_accepts_multiple_current(tool);
+                let gif_mode = self.gif_studio_mode.clone();
                 Task::perform(
                     async move {
                         let dialog = rfd::AsyncFileDialog::new();
                         let dialog = match tool {
-                            ToolId::PdfToImages | ToolId::ExtractPdfImages => {
-                                dialog.add_filter("PDF", &["pdf"])
-                            }
-                            ToolId::SvgCompress => dialog.add_filter("SVG", &["svg"]),
-                            ToolId::GifCompress | ToolId::GifFrameExtractor => {
+                            ToolId::PdfImages => dialog.add_filter("PDF", &["pdf"]),
+                            ToolId::GifStudio if gif_mode == "Extract Frames" => {
                                 dialog.add_filter("GIF", &["gif"])
                             }
-                            ToolId::GifMaker => dialog.add_filter(
+                            ToolId::GifStudio => dialog.add_filter(
                                 "Images / Video",
                                 &[
                                     "png", "jpg", "jpeg", "webp", "bmp", "tiff", "tif", "heic",
@@ -2113,16 +2331,22 @@ impl ImageWorkspace {
                         Self::remove_or_retire_temp(&mut self.retired_pasted_temps, p);
                         return Task::none();
                     }
-                    if self.active_tool.is_none() {
-                        self.reset_for_tool(ToolId::Compress);
-                    }
                     self.pasted_temps.push(p.clone());
+                    if self.active_tool.is_none() {
+                        if !self.staged_files.iter().any(|x| x == &p) {
+                            self.staged_files.push(p);
+                        }
+                        self.error = None;
+                        return Task::none();
+                    }
                     let task = self.ingest_files(vec![p]);
                     let active = self.files.clone();
+                    let staged = self.staged_files.clone();
                     let second = self.second_file.clone();
                     let retired = &mut self.retired_pasted_temps;
                     self.pasted_temps.retain(|tp| {
-                        if active.contains(tp) || second.as_ref() == Some(tp) {
+                        if active.contains(tp) || staged.contains(tp) || second.as_ref() == Some(tp)
+                        {
                             true
                         } else {
                             Self::remove_or_retire_temp(retired, tp.clone());
@@ -2186,35 +2410,32 @@ impl ImageWorkspace {
                 }
             }
             ImageMessage::SecondFilePicked(None) => Task::none(),
-            ImageMessage::LogoFilePicked(opt) => {
+            ImageMessage::LogoFilePicked(None) => Task::none(),
+            ImageMessage::LogoFilePicked(Some(lp)) => {
                 self.error = None;
-                self.logo_file = opt.clone();
+                self.logo_file = Some(lp.clone());
                 self.cached_wm_logo = None;
-                if let Some(lp) = opt {
-                    return Task::perform(
-                        async move {
-                            let lp_ret = lp.clone();
-                            let res = tokio::task::spawn_blocking(move || {
-                                image_tools::load_image_oriented(&lp).map(Arc::new)
-                            })
-                            .await
-                            .unwrap_or_else(|e| Err(e.to_string()));
-                            (lp_ret, res)
-                        },
-                        |(path, res)| ImageMessage::WmLogoLoaded { path, res },
-                    );
-                }
-                self.refresh_preview()
+                Task::perform(
+                    async move {
+                        let lp_ret = lp.clone();
+                        let res = tokio::task::spawn_blocking(move || {
+                            image_tools::load_image_oriented(&lp).map(Arc::new)
+                        })
+                        .await
+                        .unwrap_or_else(|e| Err(e.to_string()));
+                        (lp_ret, res)
+                    },
+                    |(path, res)| ImageMessage::WmLogoLoaded { path, res },
+                )
             }
-            ImageMessage::QrLogoPicked(opt) => {
-                self.qr_logo_file = opt;
-                if self.qr_logo_file.is_some() {
-                    self.qr_ec = QrEcLevel::H.label().into();
-                }
+            ImageMessage::QrLogoPicked(None) => Task::none(),
+            ImageMessage::QrLogoPicked(Some(lp)) => {
+                self.qr_logo_file = Some(lp);
+                self.qr_ec = QrEcLevel::H.label().into();
                 self.refresh_qr_preview()
             }
             ImageMessage::WmLogoLoaded { path, res } => {
-                if self.active_tool == Some(ToolId::Watermark)
+                if self.active_tool == Some(ToolId::TextWatermark)
                     && self.logo_file.as_ref() == Some(&path)
                 {
                     match res {
@@ -2243,8 +2464,8 @@ impl ImageWorkspace {
                     return Task::none();
                 }
                 if let Some(tool) = self.active_tool {
-                    if !file_matches_tool(tool, &p)
-                        || matches!(tool, ToolId::QrCode | ToolId::UrlToImage)
+                    if !file_matches_tool_mode(tool, &self.gif_studio_mode, &p)
+                        || tool == ToolId::QrCode
                         || (tool == ToolId::Base64 && self.b64_mode == "Decode")
                     {
                         self.error = Some("This output cannot be fed back into the current tool.".into());
@@ -2254,6 +2475,7 @@ impl ImageWorkspace {
                 self.tool_session_seq = self.tool_session_seq.wrapping_add(1);
                 self.preview_seq = self.preview_seq.wrapping_add(1);
                 self.files = vec![p];
+                self.active_preview_idx = 0;
                 self.cleanup_pasted_temps();
                 self.clear_result_preview();
                 self.results.clear();
@@ -2275,6 +2497,7 @@ impl ImageWorkspace {
                 self.preview_in_flight = false;
                 self.preview_dirty = false;
                 self.zoom_mode = ZoomMode::Fit;
+                self.zoom_custom = None;
                 self.pan = [0.0, 0.0];
                 let notice = self.show_notice("Loaded result as new input.");
                 if let Some(tool) = self.active_tool {
@@ -2365,10 +2588,15 @@ impl ImageWorkspace {
                     self.error = None;
                     return Task::none();
                 }
+                if self.active_preview_idx >= self.files.len() && !self.files.is_empty() {
+                    self.active_preview_idx = self.files.len() - 1;
+                }
                 if matches!(
                     self.active_tool,
-                    Some(ToolId::Combine | ToolId::GifMaker | ToolId::ImagesToPdf)
-                ) {
+                    Some(ToolId::Combine | ToolId::ImagesToPdf)
+                ) || (self.active_tool == Some(ToolId::GifStudio)
+                    && self.gif_studio_mode != "Extract Frames")
+                {
                     return Task::none();
                 }
                 self.tool_session_seq = self.tool_session_seq.wrapping_add(1);
@@ -2415,7 +2643,9 @@ impl ImageWorkspace {
                 self.ocr_content = text_editor::Content::new();
                 self.redact_boxes.clear();
                 self.zoom_mode = ZoomMode::Fit;
+                self.zoom_custom = None;
                 self.pan = [0.0, 0.0];
+                self.active_preview_idx = 0;
                 self.error = None;
                 self.release_memory();
                 Task::none()
@@ -2509,7 +2739,8 @@ impl ImageWorkspace {
                             ));
                         }
                         Err(e) => {
-                            let suppress = self.active_tool == Some(ToolId::ExtractPdfImages)
+                            let suppress = self.active_tool == Some(ToolId::PdfImages)
+                                && self.pdf_tool_mode == "Extract Embedded"
                                 && e.to_ascii_lowercase().contains("pdfium.dll");
                             if !suppress {
                                 self.error = Some(e);
@@ -2623,16 +2854,19 @@ impl ImageWorkspace {
             }
             ImageMessage::SetZoomFit => {
                 self.zoom_mode = ZoomMode::Fit;
+                self.zoom_custom = None;
                 self.pan = [0.0, 0.0];
                 Task::none()
             }
             ImageMessage::SetZoom100 => {
                 self.zoom_mode = ZoomMode::Actual100;
+                self.zoom_custom = None;
                 self.pan = [0.0, 0.0];
                 Task::none()
             }
             ImageMessage::SetZoom200 => {
                 self.zoom_mode = ZoomMode::Zoom200;
+                self.zoom_custom = None;
                 self.pan = [0.0, 0.0];
                 Task::none()
             }
@@ -2706,12 +2940,7 @@ impl ImageWorkspace {
                     Task::none()
                 }
                 CanvasEvent::PointMoved(pt) => match self.active_tool {
-                    Some(ToolId::AddText) => {
-                        self.add_text_x = pt[0];
-                        self.add_text_y = pt[1];
-                        self.refresh_preview()
-                    }
-                    Some(ToolId::Watermark) => {
+                    Some(ToolId::TextWatermark) => {
                         self.wm_custom_pos = Some((pt[0], pt[1]));
                         self.refresh_preview()
                     }
@@ -2727,15 +2956,39 @@ impl ImageWorkspace {
                     }
                     Task::none()
                 }
-                CanvasEvent::PanDelta([dx, dy]) => {
-                    let lim = 900.0_f32;
-                    self.pan[0] = (self.pan[0] + dx).clamp(-lim, lim);
-                    self.pan[1] = (self.pan[1] + dy).clamp(-lim, lim);
+                CanvasEvent::PanSet(p) => {
+                    self.pan = p;
+                    Task::none()
+                }
+                CanvasEvent::WheelZoom(dy) => {
+                    let cur = self.zoom_factor();
+                    let next = if dy > 0.0 {
+                        cur * 1.15
+                    } else if dy < 0.0 {
+                        cur / 1.15
+                    } else {
+                        cur
+                    };
+                    if next <= 1.02 {
+                        self.zoom_mode = ZoomMode::Fit;
+                        self.zoom_custom = None;
+                        self.pan = [0.0, 0.0];
+                    } else {
+                        if next < cur {
+                            let r = ((next - 1.0) / (cur - 1.0).max(0.01)).clamp(0.0, 1.0);
+                            self.pan = [self.pan[0] * r, self.pan[1] * r];
+                        }
+                        self.zoom_custom = Some(next.clamp(1.0, 8.0));
+                    }
                     Task::none()
                 }
             },
 
             // Optimize
+            ImageMessage::CompressModeChanged(s) => {
+                self.compress_mode = s;
+                Task::none()
+            }
             ImageMessage::QualityChanged(v) => {
                 self.opt_quality = v;
                 Task::none()
@@ -2988,14 +3241,6 @@ impl ImageWorkspace {
                 self.straighten_bg = s;
                 self.refresh_preview()
             }
-            ImageMessage::SplitRowsChanged(v) => {
-                self.split_rows = v.clamp(1, 6);
-                Task::none()
-            }
-            ImageMessage::SplitColsChanged(v) => {
-                self.split_cols = v.clamp(1, 6);
-                Task::none()
-            }
             ImageMessage::CombineModeChanged(s) => {
                 self.combine_mode = s;
                 self.combine_show_preview = false;
@@ -3029,6 +3274,10 @@ impl ImageWorkspace {
                 } else {
                     self.wm_scale.clamp(2.0, 30.0)
                 };
+                if s == "Date Stamp" && self.wm_pos == WatermarkPos::Tiled.label() {
+                    self.wm_pos = WatermarkPos::BottomRight.label().into();
+                    self.wm_custom_pos = None;
+                }
                 self.wm_kind = s;
                 self.refresh_preview()
             }
@@ -3057,28 +3306,8 @@ impl ImageWorkspace {
                 self.wm_color = s;
                 self.refresh_preview()
             }
-            ImageMessage::AddTextValueChanged(s) => {
-                self.add_text_val = s;
-                self.refresh_preview()
-            }
-            ImageMessage::AddTextSizeChanged(v) => {
-                self.add_text_size = v;
-                self.refresh_preview()
-            }
-            ImageMessage::AddTextXChanged(v) => {
-                self.add_text_x = v;
-                self.refresh_preview()
-            }
-            ImageMessage::AddTextYChanged(v) => {
-                self.add_text_y = v;
-                self.refresh_preview()
-            }
-            ImageMessage::AddTextColorChanged(s) => {
-                self.add_text_color = s;
-                self.refresh_preview()
-            }
             ImageMessage::AddTextBackdropToggled(b) => {
-                self.add_text_backdrop = b;
+                self.wm_backdrop = b;
                 self.refresh_preview()
             }
             ImageMessage::DateCustomChanged(s) => {
@@ -3087,10 +3316,6 @@ impl ImageWorkspace {
             }
             ImageMessage::DateStyleChanged(s) => {
                 self.date_style = s;
-                self.refresh_preview()
-            }
-            ImageMessage::DatePosChanged(s) => {
-                self.date_pos = s;
                 self.refresh_preview()
             }
             ImageMessage::BrightnessChanged(v) => {
@@ -3184,22 +3409,6 @@ impl ImageWorkspace {
                 self.beautify_bg = s;
                 self.refresh_preview()
             }
-            ImageMessage::PixelBlockChanged(v) => {
-                self.pixel_block = v;
-                self.refresh_preview()
-            }
-            ImageMessage::PixelColorsChanged(v) => {
-                self.pixel_colors = v;
-                self.refresh_preview()
-            }
-            ImageMessage::PixelDitherToggled(b) => {
-                self.pixel_dither = b;
-                self.refresh_preview()
-            }
-            ImageMessage::PixelSvgToggled(b) => {
-                self.pixel_svg = b;
-                Task::none()
-            }
 
             // PDF & GIF
             ImageMessage::PdfPageModeChanged(s) => {
@@ -3208,6 +3417,18 @@ impl ImageWorkspace {
             }
             ImageMessage::PdfMarginChanged(s) => {
                 self.pdf_margin = s;
+                Task::none()
+            }
+            ImageMessage::PdfToolModeChanged(s) => {
+                if s == "Extract Embedded"
+                    && self
+                        .error
+                        .as_deref()
+                        .is_some_and(|e| e.to_ascii_lowercase().contains("pdfium.dll"))
+                {
+                    self.error = None;
+                }
+                self.pdf_tool_mode = s;
                 Task::none()
             }
             ImageMessage::PdfPagesSpecChanged(s) => {
@@ -3221,6 +3442,43 @@ impl ImageWorkspace {
             ImageMessage::PdfZipToggled(b) => {
                 self.pdf_zip = b;
                 Task::none()
+            }
+            ImageMessage::GifStudioModeChanged(s) => {
+                if self.is_busy() {
+                    return Task::none();
+                }
+                self.gif_studio_mode = s;
+                self.tool_session_seq = self.tool_session_seq.wrapping_add(1);
+                self.preview_seq = self.preview_seq.wrapping_add(1);
+                self.preview_in_flight = false;
+                self.preview_dirty = false;
+                self.orig_size = (0, 0);
+                self.preview_size = (0, 0);
+                self.files.retain(|p| {
+                    file_matches_tool_mode(ToolId::GifStudio, &self.gif_studio_mode, p)
+                });
+                if self.gif_studio_mode == "Extract Frames" && self.files.len() > 1 {
+                    self.files.truncate(1);
+                }
+                let keep = &self.files;
+                let retired = &mut self.retired_pasted_temps;
+                self.pasted_temps.retain(|tp| {
+                    if keep.contains(tp) {
+                        true
+                    } else {
+                        Self::remove_or_retire_temp(retired, tp.clone());
+                        false
+                    }
+                });
+                self.active_preview_idx = 0;
+                self.results.clear();
+                self.clear_result_preview();
+                self.preview_handle = None;
+                self.cached_working = None;
+                if self.files.is_empty() {
+                    return Task::none();
+                }
+                self.run_tool_loaders(ToolId::GifStudio)
             }
             ImageMessage::GifFpsChanged(v) => {
                 self.gif_fps = v;
@@ -3290,6 +3548,13 @@ impl ImageWorkspace {
                             },
                             |(session, res)| ImageMessage::TextOutputReady { session, res },
                         );
+                    } else {
+                        self.preview_seq = self.preview_seq.wrapping_add(1);
+                        self.preview_handle = None;
+                        self.orig_size = (0, 0);
+                        self.preview_size = (0, 0);
+                        self.preview_in_flight = false;
+                        self.preview_dirty = false;
                     }
                 }
                 Task::none()
@@ -3325,14 +3590,6 @@ impl ImageWorkspace {
                 self.b64_input = s;
                 Task::none()
             }
-            ImageMessage::FaviconPackToggled(b) => {
-                self.favicon_pack = b;
-                Task::none()
-            }
-            ImageMessage::FaviconAppleBgChanged(s) => {
-                self.favicon_apple_bg = s;
-                Task::none()
-            }
             ImageMessage::CompareViewChanged(s) => {
                 self.compare_view = s;
                 if self.compare_view == "Heatmap" && self.compare_diff.is_none() {
@@ -3359,7 +3616,7 @@ impl ImageWorkspace {
                 self.job_cancel = Some(Arc::clone(&cancel));
                 self.error = None;
                 let session = self.tool_session_seq;
-                let out_dir = self.output_dir();
+                let out_dir = self.output_dir_for(self.files.first().map(|p| p.as_path()));
                 let worker_guard = ImageWorkerGuard::new();
                 Task::perform(
                     async move {
@@ -3432,50 +3689,11 @@ impl ImageWorkspace {
                 }
                 Task::none()
             }
-            ImageMessage::SvgPresetChanged(s) => {
-                self.svg_preset = s;
-                Task::none()
-            }
-            ImageMessage::SvgDetailChanged(v) => {
-                self.svg_detail = v;
-                Task::none()
-            }
-            ImageMessage::UrlInputChanged(s) => {
-                self.url_input = s;
-                Task::none()
-            }
-            ImageMessage::PasteUrl => clipboard::read().map(ImageMessage::UrlPasted),
-            ImageMessage::UrlPasted(opt) => {
-                if let Some(txt) = opt.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
-                    self.url_input = txt;
-                }
-                Task::none()
-            }
             ImageMessage::PasteBase64 => clipboard::read().map(ImageMessage::Base64Pasted),
             ImageMessage::Base64Pasted(opt) => {
                 if let Some(txt) = opt.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
                     self.b64_input = txt;
                 }
-                Task::none()
-            }
-            ImageMessage::UrlWChanged(s) => {
-                self.url_w = s;
-                Task::none()
-            }
-            ImageMessage::UrlHChanged(s) => {
-                self.url_h = s;
-                Task::none()
-            }
-            ImageMessage::UrlFullPageToggled(b) => {
-                self.url_full_page = b;
-                Task::none()
-            }
-            ImageMessage::UrlHidpiToggled(b) => {
-                self.url_hidpi = b;
-                Task::none()
-            }
-            ImageMessage::UrlDarkModeToggled(b) => {
-                self.url_dark_mode = b;
                 Task::none()
             }
 
@@ -3677,12 +3895,7 @@ impl ImageWorkspace {
                         }
                         let preview_path = if matches!(
                             self.active_tool,
-                            Some(
-                                ToolId::RemoveBg
-                                    | ToolId::Upscale
-                                    | ToolId::UrlToImage
-                                    | ToolId::Combine
-                            )
+                            Some(ToolId::RemoveBg | ToolId::Upscale | ToolId::Combine)
                         ) || (self.active_tool == Some(ToolId::Base64)
                             && self.b64_mode == "Decode")
                         {
@@ -3763,7 +3976,7 @@ impl ImageWorkspace {
                 if txt.trim().is_empty() {
                     return Task::none();
                 }
-                let out_dir = self.output_dir();
+                let out_dir = self.output_dir_for(self.files.first().map(|p| p.as_path()));
                 let stem = self
                     .files
                     .first()
@@ -3815,10 +4028,12 @@ impl ImageWorkspace {
             return Task::none();
         }
         let files = self.files.clone();
-        let out_dir = self.output_dir();
+        let save_next = hustfy_lib::state::lock_unpoison(&self.core.config).save_next_to_source;
+        let default_out_dir = self.output_dir();
+        let out_dir = self.output_dir_for(files.first().map(|p| p.as_path()));
         let data_dir = self.core.app_data_dir.clone();
 
-        if !matches!(tool, ToolId::QrCode | ToolId::UrlToImage)
+        if tool != ToolId::QrCode
             && !(tool == ToolId::Base64 && self.b64_mode == "Decode")
             && files.is_empty()
         {
@@ -3827,7 +4042,10 @@ impl ImageWorkspace {
         }
 
         // Inline numeric validation instead of silently substituting defaults.
-        let target_kb = if tool == ToolId::JpgSizeReducer {
+        let need_target_kb = tool == ToolId::Compress
+            && self.compress_mode == "Target KB"
+            && files.iter().any(|f| !matches!(file_ext_lower(f).as_str(), "gif" | "svg"));
+        let target_kb = if need_target_kb {
             match parse_checked_u32(&self.opt_target_kb, "Target KB", 5, 50_000) {
                 Ok(Some(v)) => v,
                 Ok(None) => {
@@ -3873,7 +4091,7 @@ impl ImageWorkspace {
             (None, None, None)
         };
         let (combine_cols, combine_spacing) = if tool == ToolId::Combine {
-            let cols = match parse_checked_u32(&self.combine_cols, "Grid columns", 1, 20) {
+            let cols = match parse_checked_u32(&self.combine_cols, "Grid columns", 1, 12) {
                 Ok(Some(v)) => v,
                 Ok(None) => 2,
                 Err(e) => {
@@ -3905,7 +4123,7 @@ impl ImageWorkspace {
         } else {
             24.0
         };
-        let gif_max_w = if tool == ToolId::GifMaker {
+        let gif_max_w = if tool == ToolId::GifStudio && self.gif_studio_mode != "Extract Frames" {
             match parse_checked_u32(&self.gif_max_w, "Max width", 120, 1920) {
                 Ok(Some(v)) => v,
                 Ok(None) => 640,
@@ -3928,27 +4146,6 @@ impl ImageWorkspace {
             }
         } else {
             512
-        };
-        let (url_w, url_h) = if tool == ToolId::UrlToImage {
-            let w = match parse_checked_u32(&self.url_w, "Width", 320, 3840) {
-                Ok(Some(v)) => v,
-                Ok(None) => 1280,
-                Err(e) => {
-                    self.error = Some(e);
-                    return Task::none();
-                }
-            };
-            let h = match parse_checked_u32(&self.url_h, "Height", 240, 2160) {
-                Ok(Some(v)) => v,
-                Ok(None) => 800,
-                Err(e) => {
-                    self.error = Some(e);
-                    return Task::none();
-                }
-            };
-            (w, h)
-        } else {
-            (1280, 800)
         };
 
         let cancel = Arc::new(AtomicBool::new(false));
@@ -3998,6 +4195,7 @@ impl ImageWorkspace {
         }
 
         let events = self.core.events.clone();
+        let compress_mode = self.compress_mode.clone();
         let opt_q = self.opt_quality;
         let opt_fmt = self.opt_format.clone();
         let kb_fmt = self.kb_format.clone();
@@ -4014,8 +4212,6 @@ impl ImageWorkspace {
         let straighten_angle = self.straighten_angle;
         let straighten_crop = self.straighten_auto_crop;
         let straighten_bg = parse_opt_bg_rgb(&self.straighten_bg);
-        let split_rows = self.split_rows;
-        let split_cols = self.split_cols;
         let combine_layout = match self.combine_mode.as_str() {
             "Vertical" => CombineLayout::Vertical,
             "Grid" => CombineLayout::Grid(combine_cols),
@@ -4042,19 +4238,13 @@ impl ImageWorkspace {
         let wm_pos = parse_pos(&self.wm_pos);
         let wm_custom_pos = self.wm_custom_pos;
         let wm_color = image_tools::parse_hex_color(&self.wm_color, [255, 255, 255]);
-        let add_text_val = self.add_text_val.clone();
-        let add_text_size = self.add_text_size;
-        let add_text_x = self.add_text_x;
-        let add_text_y = self.add_text_y;
-        let add_text_color = image_tools::parse_hex_color(&self.add_text_color, [255, 255, 255]);
-        let add_text_backdrop = self.add_text_backdrop;
+        let wm_backdrop = self.wm_backdrop;
         let date_custom = self.date_custom.clone();
         let date_style = if self.date_style == "Clean Minimal" {
             DateStampStyle::CleanMinimal
         } else {
             DateStampStyle::Film90s
         };
-        let date_pos = parse_pos(&self.date_pos);
         let tone_b = self.tone_brightness;
         let tone_c = self.tone_contrast;
         let tone_s = self.tone_saturation;
@@ -4069,15 +4259,13 @@ impl ImageWorkspace {
         let beautify_shadow = self.beautify_shadow;
         let beautify_dots = self.beautify_dots;
         let beautify_bg = parse_beautify_bg(&self.beautify_bg);
-        let pixel_block = self.pixel_block;
-        let pixel_colors = self.pixel_colors as usize;
-        let pixel_dither = self.pixel_dither;
-        let pixel_svg = self.pixel_svg;
 
         let pdf_mode = parse_pdf_mode(&self.pdf_page_mode);
+        let pdf_tool_mode = self.pdf_tool_mode.clone();
         let pdf_spec = self.pdf_pages_spec.clone();
         let pdf_dpi = self.pdf_dpi.parse::<u32>().unwrap_or(200);
         let pdf_zip = self.pdf_zip;
+        let gif_studio_mode = self.gif_studio_mode.clone();
         let gif_fps = self.gif_fps;
 
         let qr_text = self.qr_text.clone();
@@ -4086,14 +4274,6 @@ impl ImageWorkspace {
         let qr_ec = parse_qr_ec(&self.qr_ec);
         let qr_logo = self.qr_logo_file.clone();
         let b64_input = self.b64_input.clone();
-        let favicon_pack = self.favicon_pack;
-        let favicon_apple_bg = image_tools::parse_hex_color(&self.favicon_apple_bg, [255, 255, 255]);
-        let svg_preset = parse_svg_preset(&self.svg_preset);
-        let svg_detail = self.svg_detail;
-        let url_input = self.url_input.clone();
-        let url_full = self.url_full_page;
-        let url_hidpi = self.url_hidpi;
-        let url_dark_mode = self.url_dark_mode;
 
         let rembg_model = parse_rembg_model(&self.rembg_model);
         let rembg_solid = self.rembg_solid;
@@ -4155,79 +4335,81 @@ impl ImageWorkspace {
                             errs.push(format!("{}: {}", fname, e));
                         };
 
+                        let file_out_dir = |f: &Path| -> PathBuf {
+                            if save_next {
+                                if let Some(parent) = f.parent() {
+                                    if !is_inside_temp_dir(parent) && is_dir_writable(parent) {
+                                        return parent.to_path_buf();
+                                    }
+                                }
+                            }
+                            default_out_dir.clone()
+                        };
+
                         match tool {
                             ToolId::Compress => {
                                 for (i, f) in files.iter().enumerate() {
                                     image_tools::check_cancel(Some(&cancel))?;
                                     emit_prog(i, f);
-                                    match optimize::compress_image(f, &out_dir, Some(&opt_fmt), opt_q)
-                                    {
-                                        Ok(r) => {
-                                            let detail = format!(
-                                                "{} · {}",
-                                                format_dims_diff(Some(f), &r.output_path),
-                                                r.detail
-                                            );
-                                            push_path(&mut out, r.output_path, detail);
+                                    let dst_dir = file_out_dir(f);
+                                    let ext = file_ext_lower(f);
+                                    if ext == "svg" {
+                                        match optimize::compress_svg(f, &dst_dir) {
+                                            Ok(r) => {
+                                                let pct = r.saved_percent().max(0.0);
+                                                push_path(
+                                                    &mut out,
+                                                    r.output_path,
+                                                    format!(
+                                                        "{} → {} (-{:.0}%)",
+                                                        fmt_bytes(r.original_bytes),
+                                                        fmt_bytes(r.output_bytes),
+                                                        pct
+                                                    ),
+                                                );
+                                            }
+                                            Err(e) => record_err(&mut errs, f, e),
                                         }
-                                        Err(e) => record_err(&mut errs, f, e),
-                                    }
-                                    emit_prog(i + 1, f);
-                                }
-                            }
-                            ToolId::JpgSizeReducer => {
-                                for (i, f) in files.iter().enumerate() {
-                                    image_tools::check_cancel(Some(&cancel))?;
-                                    emit_prog(i, f);
-                                    match optimize::reduce_image_to_kb(f, &out_dir, target_kb, &kb_fmt)
-                                    {
-                                        Ok(r) => {
-                                            let detail = format!(
-                                                "{} → {} · {}",
-                                                fmt_bytes(r.original_bytes),
-                                                fmt_bytes(r.output_bytes),
-                                                r.detail
-                                            );
-                                            push_path(&mut out, r.output_path, detail);
-                                        }
-                                        Err(e) => record_err(&mut errs, f, e),
-                                    }
-                                    emit_prog(i + 1, f);
-                                }
-                            }
-                            ToolId::GifCompress => {
-                                let r =
-                                    optimize::compress_gif(&files[0], &out_dir, gif_colors, gif_scale)?;
-                                push_path(
-                                    &mut out,
-                                    r.output_path,
-                                    format!(
-                                        "{} → {} · {}",
-                                        fmt_bytes(r.original_bytes),
-                                        fmt_bytes(r.output_bytes),
-                                        r.detail
-                                    ),
-                                );
-                            }
-                            ToolId::SvgCompress => {
-                                for (i, f) in files.iter().enumerate() {
-                                    image_tools::check_cancel(Some(&cancel))?;
-                                    emit_prog(i, f);
-                                    match optimize::compress_svg(f, &out_dir) {
-                                        Ok(r) => {
-                                            let pct = r.saved_percent().max(0.0);
-                                            push_path(
+                                    } else if ext == "gif" {
+                                        match optimize::compress_gif(f, &dst_dir, gif_colors, gif_scale) {
+                                            Ok(r) => push_path(
                                                 &mut out,
                                                 r.output_path,
                                                 format!(
-                                                    "{} → {} (-{:.0}%)",
+                                                    "{} → {} · {}",
                                                     fmt_bytes(r.original_bytes),
                                                     fmt_bytes(r.output_bytes),
-                                                    pct
+                                                    r.detail
                                                 ),
-                                            );
+                                            ),
+                                            Err(e) => record_err(&mut errs, f, e),
                                         }
-                                        Err(e) => record_err(&mut errs, f, e),
+                                    } else if compress_mode == "Target KB" {
+                                        match optimize::reduce_image_to_kb(f, &dst_dir, target_kb, &kb_fmt) {
+                                            Ok(r) => push_path(
+                                                &mut out,
+                                                r.output_path,
+                                                format!(
+                                                    "{} → {} · {}",
+                                                    fmt_bytes(r.original_bytes),
+                                                    fmt_bytes(r.output_bytes),
+                                                    r.detail
+                                                ),
+                                            ),
+                                            Err(e) => record_err(&mut errs, f, e),
+                                        }
+                                    } else {
+                                        match optimize::compress_image(f, &dst_dir, Some(&opt_fmt), opt_q) {
+                                            Ok(r) => {
+                                                let detail = format!(
+                                                    "{} · {}",
+                                                    format_dims_diff(Some(f), &r.output_path),
+                                                    r.detail
+                                                );
+                                                push_path(&mut out, r.output_path, detail);
+                                            }
+                                            Err(e) => record_err(&mut errs, f, e),
+                                        }
                                     }
                                     emit_prog(i + 1, f);
                                 }
@@ -4236,7 +4418,8 @@ impl ImageWorkspace {
                                 for (i, f) in files.iter().enumerate() {
                                     image_tools::check_cancel(Some(&cancel))?;
                                     emit_prog(i, f);
-                                    match optimize::strip_exif_metadata(f, &out_dir) {
+                                    let dst_dir = file_out_dir(f);
+                                    match optimize::strip_exif_metadata(f, &dst_dir) {
                                         Ok(p) => {
                                             let d = format_dims_diff(Some(f), &p);
                                             push_path(
@@ -4254,9 +4437,10 @@ impl ImageWorkspace {
                                 for (i, f) in files.iter().enumerate() {
                                     image_tools::check_cancel(Some(&cancel))?;
                                     emit_prog(i, f);
+                                    let dst_dir = file_out_dir(f);
                                     match geometry::resize_image_ex(
                                         f,
-                                        &out_dir,
+                                        &dst_dir,
                                         resize_w,
                                         resize_h,
                                         resize_mode,
@@ -4301,48 +4485,83 @@ impl ImageWorkspace {
                                     },
                                 );
                             }
-                            ToolId::RotateFlip => {
+                            ToolId::RotateStraighten => {
                                 for (i, f) in files.iter().enumerate() {
                                     image_tools::check_cancel(Some(&cancel))?;
                                     emit_prog(i, f);
-                                    match geometry::rotate_flip_image(
-                                        f,
-                                        &out_dir,
-                                        rotate_deg,
-                                        flip_h,
-                                        flip_v,
-                                        Some(&opt_fmt),
-                                    ) {
-                                        Ok(p) => {
+                                    let dst_dir = file_out_dir(f);
+                                    let res = if straighten_angle.abs() < 0.05 {
+                                        geometry::rotate_flip_image(
+                                            f,
+                                            &dst_dir,
+                                            rotate_deg,
+                                            flip_h,
+                                            flip_v,
+                                            Some(&opt_fmt),
+                                        )
+                                        .map(|p| {
                                             let d = format_dims_diff(Some(f), &p);
-                                            push_path(&mut out, p, d);
-                                        }
+                                            (p, d)
+                                        })
+                                    } else {
+                                        let ext_eff = if opt_fmt == "original" || opt_fmt.is_empty() {
+                                            let se = file_ext_lower(f);
+                                            match se.as_str() {
+                                                "jpg" | "jpeg" => "jpg".into(),
+                                                "webp" => "webp".into(),
+                                                _ => "png".into(),
+                                            }
+                                        } else {
+                                            opt_fmt.clone()
+                                        };
+                                        image_tools::load_image_oriented(f).and_then(|mut im| {
+                                            im = match ((rotate_deg % 360) + 360) % 360 {
+                                                90 => im.rotate90(),
+                                                180 => im.rotate180(),
+                                                270 => im.rotate270(),
+                                                _ => im,
+                                            };
+                                            if flip_h {
+                                                im = im.fliph();
+                                            }
+                                            if flip_v {
+                                                im = im.flipv();
+                                            }
+                                            if !straighten_crop {
+                                                let rad = straighten_angle.clamp(-45.0, 45.0).to_radians();
+                                                let rw = (im.width() as f32 * rad.cos().abs()
+                                                    + im.height() as f32 * rad.sin().abs())
+                                                    .round()
+                                                    .max(1.0) as u32;
+                                                let rh = (im.width() as f32 * rad.sin().abs()
+                                                    + im.height() as f32 * rad.cos().abs())
+                                                    .round()
+                                                    .max(1.0) as u32;
+                                                image_tools::check_canvas_budget(rw, rh)?;
+                                            }
+                                            let out_im = geometry::apply_straighten_img_bg(
+                                                &im,
+                                                straighten_angle,
+                                                straighten_crop,
+                                                straighten_bg,
+                                            );
+                                            let p = image_tools::image_output_path(
+                                                &dst_dir,
+                                                &image_tools::source_stem(f),
+                                                "straight",
+                                                &ext_eff,
+                                            );
+                                            image_tools::save_image_hq(&out_im, &p, &ext_eff, 95)?;
+                                            let d = format_dims_diff(Some(f), &p);
+                                            Ok((p, format!("{:.1}° · {}", straighten_angle, d)))
+                                        })
+                                    };
+                                    match res {
+                                        Ok((p, d)) => push_path(&mut out, p, d),
                                         Err(e) => record_err(&mut errs, f, e),
                                     }
                                     emit_prog(i + 1, f);
                                 }
-                            }
-                            ToolId::Straighten => {
-                                let p = geometry::straighten_image_ex(
-                                    &files[0],
-                                    &out_dir,
-                                    straighten_angle,
-                                    straighten_crop,
-                                    straighten_bg,
-                                    &single_ext,
-                                )?;
-                                let d = format_dims_diff(Some(&files[0]), &p);
-                                push_path(&mut out, p, format!("{:.1}° · {}", straighten_angle, d));
-                            }
-                            ToolId::SplitGrid => {
-                                let p = geometry::split_image_grid(
-                                    &files[0], &out_dir, split_rows, split_cols, &single_ext,
-                                )?;
-                                push_path(
-                                    &mut out,
-                                    p,
-                                    format!("{}×{} tiles ZIP", split_rows, split_cols),
-                                );
                             }
                             ToolId::Combine => {
                                 let p = geometry::combine_images_ex(
@@ -4362,88 +4581,124 @@ impl ImageWorkspace {
                                     format!("{} images · {}", files.len(), d),
                                 );
                             }
-                            ToolId::Watermark => {
-                                let mode = if wm_kind == "Logo" {
-                                    if let Some(arc_im) = wm_logo_img {
-                                        WatermarkMode::LogoImage(arc_im)
+                            ToolId::TextWatermark => {
+                                if wm_kind == "Date Stamp" {
+                                    let custom = (!date_custom.trim().is_empty())
+                                        .then_some(date_custom.as_str());
+                                    let eff_pos = if wm_pos == WatermarkPos::Tiled {
+                                        WatermarkPos::BottomRight
                                     } else {
-                                        let lp = wm_logo
-                                            .ok_or_else(|| "Choose a logo image first".to_string())?;
-                                        let loaded = image_tools::load_image_oriented(&lp)?;
-                                        WatermarkMode::LogoImage(Arc::new(loaded))
+                                        wm_pos
+                                    };
+                                    for (i, f) in files.iter().enumerate() {
+                                        image_tools::check_cancel(Some(&cancel))?;
+                                        emit_prog(i, f);
+                                        let dst_dir = file_out_dir(f);
+                                        match edit::add_date_stamp(
+                                            f, &dst_dir, custom, date_style, eff_pos, &opt_fmt,
+                                        ) {
+                                            Ok(p) => {
+                                                let d = format_dims_diff(Some(f), &p);
+                                                push_path(&mut out, p, format!("Date stamped · {}", d));
+                                            }
+                                            Err(e) => record_err(&mut errs, f, e),
+                                        }
+                                        emit_prog(i + 1, f);
+                                    }
+                                } else if wm_kind == "Text"
+                                    && wm_backdrop
+                                    && wm_pos != WatermarkPos::Tiled
+                                    && wm_angle.abs() < 0.5
+                                {
+                                    if wm_text.trim().is_empty() {
+                                        return Err("Enter text first".into());
+                                    }
+                                    let [nx, ny] = wm_custom_pos
+                                        .map(|(x, y)| [x, y])
+                                        .unwrap_or_else(|| watermark_pos_norm(wm_pos));
+                                    for (i, f) in files.iter().enumerate() {
+                                        image_tools::check_cancel(Some(&cancel))?;
+                                        emit_prog(i, f);
+                                        let dst_dir = file_out_dir(f);
+                                        let ext_eff = if opt_fmt == "original" || opt_fmt.is_empty() {
+                                            f.extension()
+                                                .and_then(|s| s.to_str())
+                                                .map(|s| s.to_ascii_lowercase())
+                                                .filter(|e| {
+                                                    matches!(
+                                                        e.as_str(),
+                                                        "jpg" | "jpeg" | "png" | "webp" | "bmp" | "tiff" | "tif"
+                                                    )
+                                                })
+                                                .unwrap_or_else(|| "png".into())
+                                        } else {
+                                            opt_fmt.clone()
+                                        };
+                                        let res = image_tools::load_image_oriented(f).and_then(|im| {
+                                            let px = (im.width().min(im.height()) as f32
+                                                * (wm_scale / 100.0))
+                                                .max(10.0);
+                                            let out_im = edit::apply_add_text_img(
+                                                &im, &wm_text, px, wm_color, nx, ny, true, wm_opacity,
+                                            );
+                                            let p = image_tools::image_output_path(
+                                                &dst_dir,
+                                                &image_tools::source_stem(f),
+                                                "text",
+                                                &ext_eff,
+                                            );
+                                            image_tools::save_image_hq(&out_im, &p, &ext_eff, 95)?;
+                                            Ok(p)
+                                        });
+                                        match res {
+                                            Ok(p) => {
+                                                let d = format_dims_diff(Some(f), &p);
+                                                push_path(&mut out, p, format!("Text added · {}", d));
+                                            }
+                                            Err(e) => record_err(&mut errs, f, e),
+                                        }
+                                        emit_prog(i + 1, f);
                                     }
                                 } else {
-                                    if wm_text.trim().is_empty() {
-                                        return Err("Enter watermark text first".into());
-                                    }
-                                    WatermarkMode::Text(wm_text)
-                                };
-                                for (i, f) in files.iter().enumerate() {
-                                    image_tools::check_cancel(Some(&cancel))?;
-                                    emit_prog(i, f);
-                                    match edit::watermark_image_ex(
-                                        f,
-                                        &out_dir,
-                                        &mode,
-                                        wm_opacity,
-                                        wm_scale,
-                                        wm_pos,
-                                        wm_color,
-                                        wm_angle,
-                                        wm_custom_pos,
-                                        &opt_fmt,
-                                    ) {
-                                        Ok(p) => {
-                                            let d = format_dims_diff(Some(f), &p);
-                                            push_path(&mut out, p, format!("Watermarked · {}", d));
+                                    let mode = if wm_kind == "Logo" {
+                                        if let Some(arc_im) = wm_logo_img {
+                                            WatermarkMode::LogoImage(arc_im)
+                                        } else {
+                                            let lp = wm_logo
+                                                .ok_or_else(|| "Choose a logo image first".to_string())?;
+                                            let loaded = image_tools::load_image_oriented(&lp)?;
+                                            WatermarkMode::LogoImage(Arc::new(loaded))
                                         }
-                                        Err(e) => record_err(&mut errs, f, e),
-                                    }
-                                    emit_prog(i + 1, f);
-                                }
-                            }
-                            ToolId::AddText => {
-                                if add_text_val.trim().is_empty() {
-                                    return Err("Enter caption text first".into());
-                                }
-                                let p = edit::add_text_to_image(
-                                    &files[0],
-                                    &out_dir,
-                                    &add_text_val,
-                                    add_text_size,
-                                    add_text_color,
-                                    add_text_x,
-                                    add_text_y,
-                                    add_text_backdrop,
-                                    &single_ext,
-                                )?;
-                                let d = format_dims_diff(Some(&files[0]), &p);
-                                push_path(&mut out, p, d);
-                            }
-                            ToolId::DateStamp => {
-                                let custom = (!date_custom.trim().is_empty())
-                                    .then_some(date_custom.as_str());
-                                for (i, f) in files.iter().enumerate() {
-                                    image_tools::check_cancel(Some(&cancel))?;
-                                    emit_prog(i, f);
-                                    let ext_eff = if opt_fmt == "original" {
-                                        f.extension()
-                                            .and_then(|s| s.to_str())
-                                            .unwrap_or("png")
-                                            .to_ascii_lowercase()
                                     } else {
-                                        opt_fmt.clone()
-                                    };
-                                    match edit::add_date_stamp(
-                                        f, &out_dir, custom, date_style, date_pos, &ext_eff,
-                                    ) {
-                                        Ok(p) => {
-                                            let d = format_dims_diff(Some(f), &p);
-                                            push_path(&mut out, p, format!("Date stamped · {}", d));
+                                        if wm_text.trim().is_empty() {
+                                            return Err("Enter watermark text first".into());
                                         }
-                                        Err(e) => record_err(&mut errs, f, e),
+                                        WatermarkMode::Text(wm_text)
+                                    };
+                                    for (i, f) in files.iter().enumerate() {
+                                        image_tools::check_cancel(Some(&cancel))?;
+                                        emit_prog(i, f);
+                                        let dst_dir = file_out_dir(f);
+                                        match edit::watermark_image_ex(
+                                            f,
+                                            &dst_dir,
+                                            &mode,
+                                            wm_opacity,
+                                            wm_scale,
+                                            wm_pos,
+                                            wm_color,
+                                            wm_angle,
+                                            wm_custom_pos,
+                                            &opt_fmt,
+                                        ) {
+                                            Ok(p) => {
+                                                let d = format_dims_diff(Some(f), &p);
+                                                push_path(&mut out, p, format!("Watermarked · {}", d));
+                                            }
+                                            Err(e) => record_err(&mut errs, f, e),
+                                        }
+                                        emit_prog(i + 1, f);
                                     }
-                                    emit_prog(i + 1, f);
                                 }
                             }
                             ToolId::ContrastDuotone => {
@@ -4479,22 +4734,6 @@ impl ImageWorkspace {
                                 let d = format_dims_diff(Some(&files[0]), &p);
                                 push_path(&mut out, p, d);
                             }
-                            ToolId::PixelArt => {
-                                let p = edit::image_to_pixel_art_ex(
-                                    &files[0], &out_dir, pixel_block, pixel_colors, pixel_dither,
-                                    pixel_svg,
-                                )?;
-                                let d = format_dims_diff(Some(&files[0]), &p);
-                                push_path(
-                                    &mut out,
-                                    p,
-                                    if pixel_svg {
-                                        "Pixel art SVG".into()
-                                    } else {
-                                        d
-                                    },
-                                );
-                            }
                             ToolId::ImagesToPdf => {
                                 let p = pdf_gif::images_to_pdf(&files, &out_dir, pdf_mode, pdf_margin)?;
                                 let sz = std::fs::metadata(&p).map(|m| fmt_bytes(m.len())).unwrap_or_default();
@@ -4504,38 +4743,40 @@ impl ImageWorkspace {
                                     format!("{} page(s) PDF · {}", files.len(), sz),
                                 );
                             }
-                            ToolId::PdfToImages => {
-                                let ext = if opt_fmt == "original" { "png" } else { &opt_fmt };
-                                let paths = pdf_gif::pdf_to_images_cancel(
-                                    &files[0], &out_dir, &pdf_spec, pdf_dpi, ext, pdf_zip,
-                                    Some(&cancel),
-                                )?;
-                                for p in paths {
-                                    let d = format_dims_diff(None, &p);
-                                    push_path(&mut out, p, format!("{} DPI · {}", pdf_dpi, d));
+                            ToolId::PdfImages => {
+                                if pdf_tool_mode == "Extract Embedded" {
+                                    let p = pdf_gif::extract_images_from_pdf_cancel(
+                                        &files[0], &out_dir, Some(&cancel),
+                                    )?;
+                                    let sz = std::fs::metadata(&p).map(|m| fmt_bytes(m.len())).unwrap_or_default();
+                                    push_path(&mut out, p, format!("Extracted PDF images · {}", sz));
+                                } else {
+                                    let ext = if opt_fmt == "original" { "png" } else { &opt_fmt };
+                                    let paths = pdf_gif::pdf_to_images_cancel(
+                                        &files[0], &out_dir, &pdf_spec, pdf_dpi, ext, pdf_zip,
+                                        Some(&cancel),
+                                    )?;
+                                    for p in paths {
+                                        let d = format_dims_diff(None, &p);
+                                        push_path(&mut out, p, format!("{} DPI · {}", pdf_dpi, d));
+                                    }
                                 }
                             }
-                            ToolId::ExtractPdfImages => {
-                                let p = pdf_gif::extract_images_from_pdf_cancel(
-                                    &files[0], &out_dir, Some(&cancel),
-                                )?;
-                                let sz = std::fs::metadata(&p).map(|m| fmt_bytes(m.len())).unwrap_or_default();
-                                push_path(&mut out, p, format!("Extracted PDF images · {}", sz));
-                            }
-                            ToolId::GifMaker => {
-                                let p = pdf_gif::make_gif_cancel(
-                                    &files, &out_dir, gif_fps, gif_max_w, Some(&cancel),
-                                )?;
-                                let d = format_dims_diff(None, &p);
-                                push_path(&mut out, p, format!("{} fps · {}", gif_fps, d));
-                            }
-                            ToolId::GifFrameExtractor => {
-                                let ext = if opt_fmt == "original" { "png" } else { &opt_fmt };
-                                let p = pdf_gif::extract_gif_frames_cancel(
-                                    &files[0], &out_dir, ext, Some(&cancel),
-                                )?;
-                                let sz = std::fs::metadata(&p).map(|m| fmt_bytes(m.len())).unwrap_or_default();
-                                push_path(&mut out, p, format!("Extracted GIF frames · {}", sz));
+                            ToolId::GifStudio => {
+                                if gif_studio_mode == "Extract Frames" {
+                                    let ext = if opt_fmt == "original" { "png" } else { &opt_fmt };
+                                    let p = pdf_gif::extract_gif_frames_cancel(
+                                        &files[0], &out_dir, ext, Some(&cancel),
+                                    )?;
+                                    let sz = std::fs::metadata(&p).map(|m| fmt_bytes(m.len())).unwrap_or_default();
+                                    push_path(&mut out, p, format!("Extracted GIF frames · {}", sz));
+                                } else {
+                                    let p = pdf_gif::make_gif_cancel(
+                                        &files, &out_dir, gif_fps, gif_max_w, Some(&cancel),
+                                    )?;
+                                    let d = format_dims_diff(None, &p);
+                                    push_path(&mut out, p, format!("{} fps · {}", gif_fps, d));
+                                }
                             }
                             ToolId::QrCode => {
                                 let ext = if opt_fmt == "original" { "png" } else { &opt_fmt };
@@ -4556,43 +4797,6 @@ impl ImageWorkspace {
                                 let d = format_dims_diff(None, &p);
                                 push_path(&mut out, p, format!("Decoded Base64 · {}", d));
                             }
-                            ToolId::Favicon => {
-                                let p = utilities::generate_favicon_ico_ex(
-                                    &files[0], &out_dir, favicon_pack, favicon_apple_bg,
-                                )?;
-                                push_path(
-                                    &mut out,
-                                    p,
-                                    if favicon_pack {
-                                        "Web icon pack ZIP".into()
-                                    } else {
-                                        "Multi-size ICO (16..256)".into()
-                                    },
-                                );
-                            }
-                            ToolId::ImageToSvg => {
-                                let p = utilities::raster_to_svg_preset(
-                                    &files[0], &out_dir, svg_preset, svg_detail,
-                                )?;
-                                let sz = std::fs::metadata(&p).map(|m| fmt_bytes(m.len())).unwrap_or_default();
-                                push_path(&mut out, p, format!("Vector SVG · {}", sz));
-                            }
-                            ToolId::UrlToImage => {
-                                let ext = if opt_fmt == "original" { "png" } else { &opt_fmt };
-                                let p = utilities::capture_url_to_image_ex(
-                                    &url_input,
-                                    &out_dir,
-                                    url_w,
-                                    url_h,
-                                    url_full,
-                                    url_hidpi,
-                                    url_dark_mode,
-                                    ext,
-                                    Some(&cancel),
-                                )?;
-                                let d = format_dims_diff(None, &p);
-                                push_path(&mut out, p, format!("Capture {} · {}", ext.to_uppercase(), d));
-                            }
                             ToolId::RemoveBg => {
                                 let bg = rembg_solid.then(|| {
                                     image_tools::parse_hex_color(&rembg_hex, [255, 255, 255])
@@ -4600,10 +4804,11 @@ impl ImageWorkspace {
                                 for (i, f) in files.iter().enumerate() {
                                     image_tools::check_cancel(Some(&cancel))?;
                                     emit_prog(i, f);
+                                    let dst_dir = file_out_dir(f);
                                     match ai_ocr::remove_background_ai_ex(
                                         &data_dir,
                                         f,
-                                        &out_dir,
+                                        &dst_dir,
                                         bg,
                                         &single_ext,
                                         rembg_model,
@@ -4627,10 +4832,11 @@ impl ImageWorkspace {
                                 for (i, f) in files.iter().enumerate() {
                                     image_tools::check_cancel(Some(&cancel))?;
                                     emit_prog(i, f);
+                                    let dst_dir = file_out_dir(f);
                                     match ai_ocr::upscale_image_ai_ex(
                                         &data_dir,
                                         f,
-                                        &out_dir,
+                                        &dst_dir,
                                         upscale_scale,
                                         upscale_mode,
                                         &single_ext,
@@ -4684,6 +4890,7 @@ impl ImageWorkspace {
         let search_bar = row![
             icons::search(14.0, p.muted),
             text_input("Search image tools...", &self.search)
+                .id(Self::search_input_id())
                 .on_input(ImageMessage::SearchChanged)
                 .padding(Padding::from([8, 6]))
                 .size(13.0)
@@ -4794,6 +5001,31 @@ impl ImageWorkspace {
 
         let mut root = Column::new().spacing(12).width(Length::Fill).height(Length::Fill);
         root = root.push(search_bar);
+        if !self.staged_files.is_empty() {
+            let n = self.staged_files.len();
+            let msg = format!(
+                "{} file{} ready — pick a tool below",
+                n,
+                if n == 1 { "" } else { "s" }
+            );
+            root = root.push(
+                container(
+                    row![
+                        icons::upload(14.0, p.success),
+                        text(msg).size(12.0).color(p.text).width(Length::Fill),
+                        button(text("Clear").size(11.0))
+                            .on_press(ImageMessage::ClearStagedFiles)
+                            .padding(Padding::from([4, 9]))
+                            .style(theme::ghost_btn_style(p)),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                )
+                .padding(Padding::from([8, 12]))
+                .width(Length::Fill)
+                .style(theme::card_style(p)),
+            );
+        }
         if let Some(err) = &self.error {
             root = root.push(
                 container(
@@ -4853,9 +5085,7 @@ impl ImageWorkspace {
         .spacing(10)
         .align_y(Alignment::Center);
 
-        if !matches!(id, ToolId::QrCode | ToolId::UrlToImage)
-            && !(id == ToolId::Base64 && self.b64_mode == "Decode")
-        {
+        if id != ToolId::QrCode && !(id == ToolId::Base64 && self.b64_mode == "Decode") {
             if !self.files.is_empty() {
                 top = top.push(
                     button(text("Clear").size(11.5))
@@ -4864,7 +5094,7 @@ impl ImageWorkspace {
                         .style(theme::ghost_btn_style(p)),
                 );
             }
-            if !matches!(id, ToolId::PdfToImages | ToolId::ExtractPdfImages) {
+            if id != ToolId::PdfImages {
                 top = top.push(
                     button(text("Paste").size(11.5))
                         .on_press_maybe((!self.is_busy()).then_some(ImageMessage::PasteImage))
@@ -4874,7 +5104,7 @@ impl ImageWorkspace {
             }
             top = top.push(
                 button(
-                    text(if Self::tool_accepts_multiple(id) {
+                    text(if self.tool_accepts_multiple_current(id) {
                         "Add Files"
                     } else {
                         "Choose File"
@@ -5030,8 +5260,8 @@ impl ImageWorkspace {
                 } else {
                     item_row = item_row.push(text("Done").size(11.5).color(p.success));
                     if r.is_raster
-                        && file_matches_tool(id, Path::new(&r.path))
-                        && !matches!(id, ToolId::QrCode | ToolId::UrlToImage)
+                        && file_matches_tool_mode(id, &self.gif_studio_mode, Path::new(&r.path))
+                        && id != ToolId::QrCode
                         && !(id == ToolId::Base64 && self.b64_mode == "Decode")
                     {
                         item_row = item_row.push(tip(
@@ -5047,8 +5277,32 @@ impl ImageWorkspace {
                         ));
                     }
                     if r.is_raster {
+                        let chain_opts: Vec<String> = chain_targets_for(id)
+                            .iter()
+                            .filter(|(t, _)| *t != id)
+                            .map(|(_, lbl)| (*lbl).to_string())
+                            .collect();
+                        let r_path = r.path.clone();
+                        item_row = item_row.push(
+                            pick_list(chain_opts, None::<String>, move |label| {
+                                let target = chain_targets_for(id)
+                                    .iter()
+                                    .find(|(_, lbl)| *lbl == label)
+                                    .map(|(t, _)| *t)
+                                    .unwrap_or(ToolId::Compress);
+                                ImageMessage::ChainResultToTool {
+                                    path: r_path.clone(),
+                                    tool: target,
+                                }
+                            })
+                            .placeholder("Continue in…")
+                            .text_size(11.0)
+                            .padding(Padding::from([4, 8]))
+                            .style(theme::pick_style(p))
+                            .menu_style(theme::menu_style(p)),
+                        );
                         item_row = item_row.push(tip(
-                            button(text("Copy Image").size(11.0))
+                            button(text("Copy").size(11.0))
                                 .on_press(ImageMessage::CopyImageFile(r.path.clone()))
                                 .padding(Padding::from([5, 8]))
                                 .style(theme::secondary_btn_style(p)),
@@ -5091,22 +5345,29 @@ impl ImageWorkspace {
         if self.files.len() <= 1 {
             return None;
         }
+        let active_idx = self.active_preview_idx.min(self.files.len() - 1);
         let mut items = row![].spacing(6).align_y(Alignment::Center);
         for (idx, f) in self.files.iter().take(10).enumerate() {
             let name = f.file_name().and_then(|s| s.to_str()).unwrap_or("file");
+            let selected = idx == active_idx;
             items = items.push(
                 container(
                     row![
-                        text(name).size(10.5).color(p.text),
+                        button(text(name).size(10.5))
+                            .on_press_maybe(
+                                (!self.is_busy()).then_some(ImageMessage::SelectPreviewFile(idx))
+                            )
+                            .padding(Padding::from([1, 4]))
+                            .style(theme::filter_btn_style(p, selected)),
                         button(icons::close(9.0, p.muted))
                             .on_press_maybe((!self.is_busy()).then_some(ImageMessage::RemoveFile(idx)))
                             .padding(Padding::from([1, 3]))
                             .style(theme::ghost_btn_style(p)),
                     ]
-                    .spacing(4)
+                    .spacing(3)
                     .align_y(Alignment::Center),
                 )
-                .padding(Padding::from([3, 7]))
+                .padding(Padding::from([2, 5]))
                 .style(theme::card_style(p)),
             );
         }
@@ -5130,9 +5391,9 @@ impl ImageWorkspace {
         if id == ToolId::ExifMetadata && !self.exif_rows.is_empty() {
             let mut list = Column::new().spacing(4).width(Length::Fill);
             if self.files.len() > 1 {
-                let first_name = self
-                    .files
-                    .first()
+                let active_path = self.active_preview_file();
+                let active_name = active_path
+                    .as_deref()
                     .and_then(|f| f.file_name())
                     .and_then(|s| s.to_str())
                     .unwrap_or("file");
@@ -5140,7 +5401,7 @@ impl ImageWorkspace {
                     text(format!(
                         "{} files queued — showing tags for {}",
                         self.files.len(),
-                        first_name
+                        active_name
                     ))
                     .size(11.0)
                     .color(p.muted),
@@ -5249,7 +5510,8 @@ impl ImageWorkspace {
             .into();
         }
 
-        if matches!(id, ToolId::Combine | ToolId::ImagesToPdf | ToolId::GifMaker)
+        if (matches!(id, ToolId::Combine | ToolId::ImagesToPdf)
+            || (id == ToolId::GifStudio && self.gif_studio_mode != "Extract Frames"))
             && !self.files.is_empty()
             && !(id == ToolId::Combine && self.combine_show_preview && self.preview_handle.is_some())
         {
@@ -5338,22 +5600,13 @@ impl ImageWorkspace {
                         circle: self.crop_circle,
                     },
                 ),
-                ToolId::Straighten => (handle.clone(), pw, ph, CanvasMode::Straighten),
+                ToolId::RotateStraighten => (handle.clone(), pw, ph, CanvasMode::Straighten),
                 ToolId::BlurRedact => (
                     handle.clone(),
                     pw,
                     ph,
                     CanvasMode::Redact {
                         boxes: self.redact_boxes.iter().map(|b| [b.x, b.y, b.w, b.h]).collect(),
-                    },
-                ),
-                ToolId::SplitGrid => (
-                    handle.clone(),
-                    pw,
-                    ph,
-                    CanvasMode::SplitGrid {
-                        rows: self.split_rows,
-                        cols: self.split_cols,
                     },
                 ),
                 ToolId::ColorPicker => (
@@ -5364,25 +5617,22 @@ impl ImageWorkspace {
                         point: self.picked_point,
                     },
                 ),
-                ToolId::AddText => (
-                    handle.clone(),
-                    pw,
-                    ph,
-                    CanvasMode::DragPoint {
-                        point: [self.add_text_x, self.add_text_y],
-                    },
-                ),
-                ToolId::Watermark if self.wm_pos != WatermarkPos::Tiled.label() => (
-                    handle.clone(),
-                    pw,
-                    ph,
-                    CanvasMode::DragPoint {
-                        point: self
-                            .wm_custom_pos
-                            .map(|(x, y)| [x, y])
-                            .unwrap_or([0.5, 0.5]),
-                    },
-                ),
+                ToolId::TextWatermark
+                    if self.wm_kind != "Date Stamp"
+                        && self.wm_pos != WatermarkPos::Tiled.label() =>
+                {
+                    (
+                        handle.clone(),
+                        pw,
+                        ph,
+                        CanvasMode::DragPoint {
+                            point: self
+                                .wm_custom_pos
+                                .map(|(x, y)| [x, y])
+                                .unwrap_or_else(|| watermark_pos_norm(parse_pos(&self.wm_pos))),
+                        },
+                    )
+                }
                 ToolId::Compare if self.compare_view == "Heatmap" => {
                     if let Some((dh, dw, dh_h)) = &self.compare_diff {
                         (dh.clone(), *dw, *dh_h, CanvasMode::Preview)
@@ -5421,7 +5671,7 @@ impl ImageWorkspace {
                 _ => (handle.clone(), pw, ph, CanvasMode::Preview),
             };
 
-            let (disp_w, disp_h) = if id == ToolId::RotateFlip
+            let (disp_w, disp_h) = if id == ToolId::RotateStraighten
                 && ((self.rotate_deg % 180) + 180) % 180 == 90
             {
                 (self.orig_size.1, self.orig_size.0)
@@ -5431,11 +5681,9 @@ impl ImageWorkspace {
             let footer_text = if let Some(pages) = self.pdf_page_count {
                 format!(
                     "{} · {} page{}",
-                    self.files
-                        .first()
-                        .and_then(|p| p.file_name())
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("PDF"),
+                    self.active_preview_file()
+                        .and_then(|p| p.file_name().map(|s| s.to_string_lossy().into_owned()))
+                        .unwrap_or_else(|| "PDF".into()),
                     pages,
                     if pages == 1 { "" } else { "s" }
                 )
@@ -5450,7 +5698,6 @@ impl ImageWorkspace {
             } else if id == ToolId::QrCode {
                 "Live QR preview".into()
             } else if self.files.is_empty()
-                || id == ToolId::UrlToImage
                 || (id == ToolId::Base64 && self.b64_mode == "Decode")
             {
                 format!("{}×{} px", disp_w, disp_h)
@@ -5482,24 +5729,38 @@ impl ImageWorkspace {
                             .style(theme::filter_btn_style(p, self.result_view_mode == "Result")),
                     );
             }
+            if let Some(pct) = self.zoom_pct_label() {
+                footer_bar = footer_bar.push(
+                    text(pct).size(10.5).color(p.muted),
+                );
+            }
             footer_bar = footer_bar
                 .push(
                     button(text("Fit").size(10.5))
                         .on_press(ImageMessage::SetZoomFit)
                         .padding(Padding::from([3, 7]))
-                        .style(theme::filter_btn_style(p, self.zoom_mode == ZoomMode::Fit)),
+                        .style(theme::filter_btn_style(
+                            p,
+                            self.zoom_custom.is_none() && self.zoom_mode == ZoomMode::Fit,
+                        )),
                 )
                 .push(
                     button(text("1:1").size(10.5))
                         .on_press(ImageMessage::SetZoom100)
                         .padding(Padding::from([3, 7]))
-                        .style(theme::filter_btn_style(p, self.zoom_mode == ZoomMode::Actual100)),
+                        .style(theme::filter_btn_style(
+                            p,
+                            self.zoom_custom.is_none() && self.zoom_mode == ZoomMode::Actual100,
+                        )),
                 )
                 .push(
                     button(text("200%").size(10.5))
                         .on_press(ImageMessage::SetZoom200)
                         .padding(Padding::from([3, 7]))
-                        .style(theme::filter_btn_style(p, self.zoom_mode == ZoomMode::Zoom200)),
+                        .style(theme::filter_btn_style(
+                            p,
+                            self.zoom_custom.is_none() && self.zoom_mode == ZoomMode::Zoom200,
+                        )),
                 );
 
             let mut col = Column::new().spacing(4).height(Length::Fill);
@@ -5531,7 +5792,6 @@ impl ImageWorkspace {
 
         let prompt = match id {
             ToolId::QrCode => "Enter text or URL on the right, then click Generate QR.",
-            ToolId::UrlToImage => "Enter a public website URL on the right to capture.",
             ToolId::Base64 if self.b64_mode == "Decode" => {
                 "Paste Base64 or Data URL on the right."
             }
@@ -5546,7 +5806,7 @@ impl ImageWorkspace {
         if let Some(strip) = self.view_batch_queue_strip(p) {
             inner = inner.push(strip);
         }
-        if !matches!(id, ToolId::QrCode | ToolId::UrlToImage)
+        if id != ToolId::QrCode
             && !(id == ToolId::Base64 && self.b64_mode == "Decode")
             && self.files.is_empty()
         {
@@ -5582,7 +5842,6 @@ impl ImageWorkspace {
 
         let run_label = match id {
             ToolId::QrCode => "Generate QR",
-            ToolId::UrlToImage => "Capture URL",
             ToolId::Ocr => "Extract Text",
             ToolId::RemoveBg if self.files.len() > 1 => "Remove Backgrounds",
             ToolId::RemoveBg => "Remove Background",
@@ -5596,30 +5855,110 @@ impl ImageWorkspace {
 
         match id {
             ToolId::Compress => {
-                c = c
-                    .push(text(format!("Quality: {}%", self.opt_quality)).size(12.0).color(p.text))
-                    .push(slider(10..=100, self.opt_quality, ImageMessage::QualityChanged).style(theme::slider_style(p)))
-                    .push(text("Output format").size(11.5).color(p.muted))
-                    .push(fmt_picker(vec!["original", "jpg", "png", "webp"], &self.opt_format));
-            }
-            ToolId::JpgSizeReducer => {
-                let fmts: Vec<String> = ["jpg", "webp", "png"].iter().map(|s| s.to_string()).collect();
-                c = c
-                    .push(text("Target max size (KB)").size(11.5).color(p.muted))
-                    .push(text_input("200", &self.opt_target_kb).on_input(ImageMessage::TargetKbChanged).on_submit(ImageMessage::Run).size(12.5).padding(Padding::from([7, 10])).style(theme::input_style(p)))
-                    .push(text("Target format").size(11.5).color(p.muted))
-                    .push(pick_list(fmts, Some(self.kb_format.clone()), ImageMessage::KbFormatChanged).text_size(12.0).padding(Padding::from([6, 10])).width(Length::Fill).style(theme::pick_style(p)).menu_style(theme::menu_style(p)));
-            }
-            ToolId::GifCompress => {
-                let colors: Vec<String> = ["32", "64", "128", "256"].iter().map(|s| s.to_string()).collect();
-                c = c
-                    .push(text("Max colors").size(11.5).color(p.muted))
-                    .push(pick_list(colors, Some(self.gif_colors.clone()), ImageMessage::GifColorsChanged).text_size(12.0).padding(Padding::from([6, 10])).width(Length::Fill).style(theme::pick_style(p)).menu_style(theme::menu_style(p)))
-                    .push(text(format!("Scale: {}%", self.gif_scale)).size(12.0).color(p.text))
-                    .push(slider(25..=100, self.gif_scale, ImageMessage::GifScaleChanged).style(theme::slider_style(p)));
-            }
-            ToolId::SvgCompress => {
-                c = c.push(text("Removes XML comments, metadata, editor bloat & whitespace while preserving quotes, CDATA & scripts.").size(11.5).color(p.muted));
+                let has_svg = self.files.iter().any(|f| file_ext_lower(f) == "svg");
+                let has_gif = self.files.iter().any(|f| file_ext_lower(f) == "gif");
+                let has_raster = self.files.is_empty()
+                    || self
+                        .files
+                        .iter()
+                        .any(|f| !matches!(file_ext_lower(f).as_str(), "svg" | "gif"));
+                if has_raster {
+                    let modes: Vec<String> = ["Quality %", "Target KB"]
+                        .iter()
+                        .map(|s| s.to_string())
+                        .collect();
+                    c = c.push(
+                        pick_list(
+                            modes,
+                            Some(self.compress_mode.clone()),
+                            ImageMessage::CompressModeChanged,
+                        )
+                        .text_size(12.0)
+                        .padding(Padding::from([6, 10]))
+                        .width(Length::Fill)
+                        .style(theme::pick_style(p))
+                        .menu_style(theme::menu_style(p)),
+                    );
+                    if self.compress_mode == "Target KB" {
+                        let fmts: Vec<String> =
+                            ["jpg", "webp", "png"].iter().map(|s| s.to_string()).collect();
+                        c = c
+                            .push(text("Target max size (KB)").size(11.5).color(p.muted))
+                            .push(
+                                text_input("200", &self.opt_target_kb)
+                                    .on_input(ImageMessage::TargetKbChanged)
+                                    .on_submit(ImageMessage::Run)
+                                    .size(12.5)
+                                    .padding(Padding::from([7, 10]))
+                                    .style(theme::input_style(p)),
+                            )
+                            .push(text("Target format").size(11.5).color(p.muted))
+                            .push(
+                                pick_list(
+                                    fmts,
+                                    Some(self.kb_format.clone()),
+                                    ImageMessage::KbFormatChanged,
+                                )
+                                .text_size(12.0)
+                                .padding(Padding::from([6, 10]))
+                                .width(Length::Fill)
+                                .style(theme::pick_style(p))
+                                .menu_style(theme::menu_style(p)),
+                            );
+                    } else {
+                        c = c
+                            .push(
+                                text(format!("Quality: {}%", self.opt_quality))
+                                    .size(12.0)
+                                    .color(p.text),
+                            )
+                            .push(
+                                slider(10..=100, self.opt_quality, ImageMessage::QualityChanged)
+                                    .style(theme::slider_style(p)),
+                            )
+                            .push(text("Output format").size(11.5).color(p.muted))
+                            .push(fmt_picker(
+                                vec!["original", "jpg", "png", "webp"],
+                                &self.opt_format,
+                            ));
+                    }
+                }
+                if has_gif {
+                    let colors: Vec<String> = ["32", "64", "128", "256"]
+                        .iter()
+                        .map(|s| s.to_string())
+                        .collect();
+                    c = c
+                        .push(text("GIF max colors").size(11.5).color(p.muted))
+                        .push(
+                            pick_list(
+                                colors,
+                                Some(self.gif_colors.clone()),
+                                ImageMessage::GifColorsChanged,
+                            )
+                            .text_size(12.0)
+                            .padding(Padding::from([6, 10]))
+                            .width(Length::Fill)
+                            .style(theme::pick_style(p))
+                            .menu_style(theme::menu_style(p)),
+                        )
+                        .push(
+                            text(format!("GIF scale: {}%", self.gif_scale))
+                                .size(12.0)
+                                .color(p.text),
+                        )
+                        .push(
+                            slider(25..=100, self.gif_scale, ImageMessage::GifScaleChanged)
+                                .style(theme::slider_style(p)),
+                        );
+                }
+                if has_svg {
+                    c = c.push(
+                        text("SVG files are minified losslessly (removes comments, metadata & bloat while keeping CDATA & scripts).")
+                            .size(11.0)
+                            .color(p.muted),
+                    );
+                }
             }
             ToolId::ExifMetadata => {
                 c = c.push(text("Losslessly strips EXIF/XMP/GPS/comments from JPG, PNG & GIF without re-encoding pixels.").size(11.5).color(p.muted));
@@ -5630,16 +5969,37 @@ impl ImageWorkspace {
             }
             ToolId::Resize => {
                 let r_modes: Vec<String> = ResizeMode::ALL.iter().map(|m| m.label().to_string()).collect();
-                let keep_aspect = parse_resize_mode(&self.resize_mode) != ResizeMode::Stretch;
+                let r_mode = parse_resize_mode(&self.resize_mode);
+                let keep_aspect = r_mode != ResizeMode::Stretch;
                 let live_dims = (self.orig_size.0 > 0 && self.orig_size.1 > 0).then(|| {
-                    geometry::compute_resized_dims(
-                        self.orig_size.0,
-                        self.orig_size.1,
-                        parse_u32(&self.resize_w),
-                        parse_u32(&self.resize_h),
-                        keep_aspect,
-                        self.resize_pct.trim().parse::<f32>().ok().filter(|v| *v > 0.0),
-                    )
+                    let (ow, oh) = self.orig_size;
+                    let tw = parse_u32(&self.resize_w);
+                    let th = parse_u32(&self.resize_h);
+                    let pct = self.resize_pct.trim().parse::<f32>().ok().filter(|v| *v > 0.0);
+                    if r_mode == ResizeMode::Fill {
+                        if let (Some(w), Some(h)) = (tw.filter(|&v| v > 0), th.filter(|&v| v > 0)) {
+                            let mut dw = w.min(image_tools::MAX_CANVAS_DIM);
+                            let mut dh = h.min(image_tools::MAX_CANVAS_DIM);
+                            if self.resize_no_upscale && (dw > ow || dh > oh) {
+                                let s = (ow as f64 / dw as f64).min(oh as f64 / dh as f64);
+                                dw = ((dw as f64 * s).round().max(1.0) as u32).min(ow);
+                                dh = ((dh as f64 * s).round().max(1.0) as u32).min(oh);
+                            }
+                            return (dw, dh);
+                        }
+                    }
+                    let (mut nw, mut nh) = geometry::compute_resized_dims(ow, oh, tw, th, keep_aspect, pct);
+                    if self.resize_no_upscale && (nw > ow || nh > oh) {
+                        if keep_aspect {
+                            let s = (ow as f64 / nw as f64).min(oh as f64 / nh as f64).min(1.0);
+                            nw = ((nw as f64 * s).round().max(1.0) as u32).min(ow);
+                            nh = ((nh as f64 * s).round().max(1.0) as u32).min(oh);
+                        } else {
+                            nw = nw.min(ow);
+                            nh = nh.min(oh);
+                        }
+                    }
+                    (nw, nh)
                 });
                 c = c
                     .push(row![
@@ -5697,7 +6057,7 @@ impl ImageWorkspace {
                 }
                 c = c.push(button(text("Reset box").size(11.5)).on_press(ImageMessage::ResetCrop).padding(Padding::from([6, 10])).style(theme::secondary_btn_style(p)));
             }
-            ToolId::RotateFlip => {
+            ToolId::RotateStraighten => {
                 c = c
                     .push(text(format!("Rotation: {}°", self.rotate_deg)).size(12.0).color(p.text))
                     .push(row![
@@ -5708,24 +6068,17 @@ impl ImageWorkspace {
                     ].spacing(6).wrap().vertical_spacing(5))
                     .push(checkbox(self.flip_h).label("Flip horizontal").on_toggle(ImageMessage::FlipHToggled).style(theme::checkbox_style(p)).text_size(12.0))
                     .push(checkbox(self.flip_v).label("Flip vertical").on_toggle(ImageMessage::FlipVToggled).style(theme::checkbox_style(p)).text_size(12.0))
-                    .push(fmt_picker(vec!["original", "png", "jpg", "webp"], &self.opt_format));
-            }
-            ToolId::Straighten => {
-                c = c
-                    .push(text(format!("Angle: {:.1}°", self.straighten_angle)).size(12.0).color(p.text))
-                    .push(slider(-45.0..=45.0, self.straighten_angle, ImageMessage::StraightenAngleChanged).step(0.5_f32).style(theme::slider_style(p)))
-                    .push(checkbox(self.straighten_auto_crop).label("Auto-crop empty corners").on_toggle(ImageMessage::StraightenAutoCropToggled).style(theme::checkbox_style(p)).text_size(12.0))
-                    .push(text("Corner fill (transparent or hex)").size(11.0).color(p.muted))
-                    .push(text_input("transparent", &self.straighten_bg).on_input(ImageMessage::StraightenBgChanged).size(12.0).padding(Padding::from([6, 8])).style(theme::input_style(p)))
-                    .push(fmt_picker(vec!["png", "jpg", "webp"], &self.opt_format));
-            }
-            ToolId::SplitGrid => {
-                c = c
-                    .push(text(format!("Rows: {}", self.split_rows)).size(12.0).color(p.text))
-                    .push(slider(1..=6, self.split_rows, ImageMessage::SplitRowsChanged).style(theme::slider_style(p)))
-                    .push(text(format!("Columns: {}", self.split_cols)).size(12.0).color(p.text))
-                    .push(slider(1..=6, self.split_cols, ImageMessage::SplitColsChanged).style(theme::slider_style(p)))
-                    .push(fmt_picker(vec!["png", "jpg", "webp"], &self.opt_format));
+                    .push(text(format!("Fine angle: {:.1}°", self.straighten_angle)).size(12.0).color(p.text))
+                    .push(slider(-45.0..=45.0, self.straighten_angle, ImageMessage::StraightenAngleChanged).step(0.5_f32).style(theme::slider_style(p)));
+                if self.straighten_angle.abs() >= 0.05 {
+                    c = c
+                        .push(checkbox(self.straighten_auto_crop).label("Auto-crop empty corners").on_toggle(ImageMessage::StraightenAutoCropToggled).style(theme::checkbox_style(p)).text_size(12.0))
+                        .push(text("Corner fill (transparent or hex)").size(11.0).color(p.muted))
+                        .push(text_input("transparent", &self.straighten_bg).on_input(ImageMessage::StraightenBgChanged).size(12.0).padding(Padding::from([6, 8])).style(theme::input_style(p)));
+                } else {
+                    c = c.push(text("0° fine angle uses lossless / animated GIF fast path.").size(10.5).color(p.muted));
+                }
+                c = c.push(fmt_picker(vec!["original", "png", "jpg", "webp"], &self.opt_format));
             }
             ToolId::Combine => {
                 let modes: Vec<String> = ["Horizontal", "Vertical", "Grid"].iter().map(|s| s.to_string()).collect();
@@ -5758,62 +6111,70 @@ impl ImageWorkspace {
                     );
                 }
             }
-            ToolId::Watermark => {
-                let kinds: Vec<String> = ["Text", "Logo"].iter().map(|s| s.to_string()).collect();
-                let positions: Vec<String> = WatermarkPos::ALL.iter().map(|pos| pos.label().to_string()).collect();
-                c = c.push(pick_list(kinds, Some(self.wm_kind.clone()), ImageMessage::WatermarkKindChanged).text_size(12.0).padding(Padding::from([6, 10])).width(Length::Fill).style(theme::pick_style(p)).menu_style(theme::menu_style(p)));
-                if self.wm_kind == "Text" {
-                    c = c
-                        .push(text_input("Watermark text", &self.wm_text).on_input(ImageMessage::WatermarkTextChanged).size(12.0).padding(Padding::from([6, 8])).style(theme::input_style(p)))
-                        .push(text("Text color (hex)").size(11.0).color(p.muted))
-                        .push(text_input("#FFFFFF", &self.wm_color).on_input(ImageMessage::WatermarkColorChanged).size(12.0).padding(Padding::from([6, 8])).style(theme::input_style(p)));
-                } else {
-                    c = c.push(button(text(self.logo_file.as_ref().and_then(|p| p.file_name()).and_then(|n| n.to_str()).unwrap_or("Choose Logo")).size(12.0)).on_press(ImageMessage::PickLogoFile).padding(Padding::from([7, 12])).width(Length::Fill).style(theme::secondary_btn_style(p)));
-                }
-                c = c
-                    .push(text(format!("Opacity: {:.0}%", self.wm_opacity * 100.0)).size(11.5).color(p.text))
-                    .push(slider(0.1..=1.0, self.wm_opacity, ImageMessage::WatermarkOpacityChanged).step(0.05_f32).style(theme::slider_style(p)))
-                    .push(text(format!("Scale: {:.0}%", self.wm_scale)).size(11.5).color(p.text))
-                    .push(if self.wm_kind == "Logo" {
-                        slider(5.0..=60.0, self.wm_scale.clamp(5.0, 60.0), ImageMessage::WatermarkScaleChanged).step(1.0_f32).style(theme::slider_style(p))
-                    } else {
-                        slider(2.0..=30.0, self.wm_scale.clamp(2.0, 30.0), ImageMessage::WatermarkScaleChanged).step(1.0_f32).style(theme::slider_style(p))
-                    })
-                    .push(text(format!("Rotation: {:.0}°", self.wm_angle)).size(11.5).color(p.text))
-                    .push(slider(-90.0..=90.0, self.wm_angle, ImageMessage::WatermarkAngleChanged).step(5.0_f32).style(theme::slider_style(p)))
-                    .push(pick_list(positions, Some(self.wm_pos.clone()), ImageMessage::WatermarkPosChanged).text_size(12.0).padding(Padding::from([6, 10])).width(Length::Fill).style(theme::pick_style(p)).menu_style(theme::menu_style(p)))
-                    .push(text("Tip: drag on preview to place freely.").size(10.5).color(p.muted))
-                    .push(text("Output format").size(11.0).color(p.muted))
-                    .push(fmt_picker(vec!["original", "png", "jpg", "webp"], &self.opt_format));
-            }
-            ToolId::AddText => {
-                c = c
-                    .push(text_input("Caption text...", &self.add_text_val).on_input(ImageMessage::AddTextValueChanged).size(12.5).padding(Padding::from([7, 10])).style(theme::input_style(p)))
-                    .push(text(format!("Font size: {:.0}px", self.add_text_size)).size(11.5).color(p.text))
-                    .push(slider(16.0..=160.0, self.add_text_size, ImageMessage::AddTextSizeChanged).step(2.0_f32).style(theme::slider_style(p)))
-                    .push(text(format!("X: {:.0}% · Y: {:.0}% (or drag on preview)", self.add_text_x * 100.0, self.add_text_y * 100.0)).size(11.0).color(p.muted))
-                    .push(slider(0.0..=1.0, self.add_text_x, ImageMessage::AddTextXChanged).step(0.02_f32).style(theme::slider_style(p)))
-                    .push(slider(0.0..=1.0, self.add_text_y, ImageMessage::AddTextYChanged).step(0.02_f32).style(theme::slider_style(p)))
-                    .push(text("Text color (hex)").size(11.0).color(p.muted))
-                    .push(text_input("#FFFFFF", &self.add_text_color).on_input(ImageMessage::AddTextColorChanged).size(12.0).padding(Padding::from([6, 8])).style(theme::input_style(p)))
-                    .push(checkbox(self.add_text_backdrop).label("Dark pill backdrop").on_toggle(ImageMessage::AddTextBackdropToggled).style(theme::checkbox_style(p)).text_size(12.0))
-                    .push(text("Output format").size(11.0).color(p.muted))
-                    .push(fmt_picker(vec!["png", "jpg", "webp"], &self.opt_format));
-            }
-            ToolId::DateStamp => {
-                let styles: Vec<String> = ["90s Film", "Clean Minimal"].iter().map(|s| s.to_string()).collect();
-                let positions: Vec<String> = WatermarkPos::ALL
+            ToolId::TextWatermark => {
+                let kinds: Vec<String> = ["Text", "Logo", "Date Stamp"]
                     .iter()
-                    .filter(|pos| **pos != WatermarkPos::Tiled)
-                    .map(|pos| pos.label().to_string())
+                    .map(|s| s.to_string())
                     .collect();
-                c = c
-                    .push(text("Custom date (blank = EXIF / file date)").size(11.0).color(p.muted))
-                    .push(text_input("e.g. '26 12 28", &self.date_custom).on_input(ImageMessage::DateCustomChanged).size(12.0).padding(Padding::from([6, 8])).style(theme::input_style(p)))
-                    .push(pick_list(styles, Some(self.date_style.clone()), ImageMessage::DateStyleChanged).text_size(12.0).padding(Padding::from([6, 10])).width(Length::Fill).style(theme::pick_style(p)).menu_style(theme::menu_style(p)))
-                    .push(pick_list(positions, Some(self.date_pos.clone()), ImageMessage::DatePosChanged).text_size(12.0).padding(Padding::from([6, 10])).width(Length::Fill).style(theme::pick_style(p)).menu_style(theme::menu_style(p)))
-                    .push(text("Output format").size(11.0).color(p.muted))
-                    .push(fmt_picker(vec!["original", "png", "jpg", "webp"], &self.opt_format));
+                c = c.push(
+                    pick_list(
+                        kinds,
+                        Some(self.wm_kind.clone()),
+                        ImageMessage::WatermarkKindChanged,
+                    )
+                    .text_size(12.0)
+                    .padding(Padding::from([6, 10]))
+                    .width(Length::Fill)
+                    .style(theme::pick_style(p))
+                    .menu_style(theme::menu_style(p)),
+                );
+                if self.wm_kind == "Date Stamp" {
+                    let styles: Vec<String> = ["90s Film", "Clean Minimal"]
+                        .iter()
+                        .map(|s| s.to_string())
+                        .collect();
+                    let positions: Vec<String> = WatermarkPos::ALL
+                        .iter()
+                        .filter(|pos| **pos != WatermarkPos::Tiled)
+                        .map(|pos| pos.label().to_string())
+                        .collect();
+                    c = c
+                        .push(text("Custom date (blank = EXIF / file date)").size(11.0).color(p.muted))
+                        .push(text_input("e.g. '26 12 28", &self.date_custom).on_input(ImageMessage::DateCustomChanged).size(12.0).padding(Padding::from([6, 8])).style(theme::input_style(p)))
+                        .push(pick_list(styles, Some(self.date_style.clone()), ImageMessage::DateStyleChanged).text_size(12.0).padding(Padding::from([6, 10])).width(Length::Fill).style(theme::pick_style(p)).menu_style(theme::menu_style(p)))
+                        .push(pick_list(positions, Some(self.wm_pos.clone()), ImageMessage::WatermarkPosChanged).text_size(12.0).padding(Padding::from([6, 10])).width(Length::Fill).style(theme::pick_style(p)).menu_style(theme::menu_style(p)))
+                        .push(text("Output format").size(11.0).color(p.muted))
+                        .push(fmt_picker(vec!["original", "png", "jpg", "webp"], &self.opt_format));
+                } else {
+                    let positions: Vec<String> = WatermarkPos::ALL
+                        .iter()
+                        .map(|pos| pos.label().to_string())
+                        .collect();
+                    if self.wm_kind == "Text" {
+                        c = c
+                            .push(text_input("Watermark or caption text", &self.wm_text).on_input(ImageMessage::WatermarkTextChanged).size(12.0).padding(Padding::from([6, 8])).style(theme::input_style(p)))
+                            .push(text("Text color (hex)").size(11.0).color(p.muted))
+                            .push(text_input("#FFFFFF", &self.wm_color).on_input(ImageMessage::WatermarkColorChanged).size(12.0).padding(Padding::from([6, 8])).style(theme::input_style(p)))
+                            .push(checkbox(self.wm_backdrop).label("Dark pill backdrop (0° angle)").on_toggle(ImageMessage::AddTextBackdropToggled).style(theme::checkbox_style(p)).text_size(12.0));
+                    } else {
+                        c = c.push(button(text(self.logo_file.as_ref().and_then(|p| p.file_name()).and_then(|n| n.to_str()).unwrap_or("Choose Logo")).size(12.0)).on_press(ImageMessage::PickLogoFile).padding(Padding::from([7, 12])).width(Length::Fill).style(theme::secondary_btn_style(p)));
+                    }
+                    c = c
+                        .push(text(format!("Opacity: {:.0}%", self.wm_opacity * 100.0)).size(11.5).color(p.text))
+                        .push(slider(0.1..=1.0, self.wm_opacity, ImageMessage::WatermarkOpacityChanged).step(0.05_f32).style(theme::slider_style(p)))
+                        .push(text(format!("Scale: {:.0}%", self.wm_scale)).size(11.5).color(p.text))
+                        .push(if self.wm_kind == "Logo" {
+                            slider(5.0..=60.0, self.wm_scale.clamp(5.0, 60.0), ImageMessage::WatermarkScaleChanged).step(1.0_f32).style(theme::slider_style(p))
+                        } else {
+                            slider(2.0..=30.0, self.wm_scale.clamp(2.0, 30.0), ImageMessage::WatermarkScaleChanged).step(1.0_f32).style(theme::slider_style(p))
+                        })
+                        .push(text(format!("Rotation: {:.0}°", self.wm_angle)).size(11.5).color(p.text))
+                        .push(slider(-90.0..=90.0, self.wm_angle, ImageMessage::WatermarkAngleChanged).step(5.0_f32).style(theme::slider_style(p)))
+                        .push(pick_list(positions, Some(self.wm_pos.clone()), ImageMessage::WatermarkPosChanged).text_size(12.0).padding(Padding::from([6, 10])).width(Length::Fill).style(theme::pick_style(p)).menu_style(theme::menu_style(p)))
+                        .push(text("Tip: drag on preview to place freely.").size(10.5).color(p.muted))
+                        .push(text("Output format").size(11.0).color(p.muted))
+                        .push(fmt_picker(vec!["original", "png", "jpg", "webp"], &self.opt_format));
+                }
             }
             ToolId::ContrastDuotone => {
                 let tones: Vec<String> = ["None", "Mono B&W", "Sepia", "Cyan / Navy", "Sunset", "Emerald"].iter().map(|s| s.to_string()).collect();
@@ -5864,15 +6225,6 @@ impl ImageWorkspace {
                     .push(text("Output format").size(11.0).color(p.muted))
                     .push(fmt_picker(vec!["png", "jpg", "webp"], &self.opt_format));
             }
-            ToolId::PixelArt => {
-                c = c
-                    .push(text(format!("Block size: {}px", self.pixel_block)).size(11.5).color(p.text))
-                    .push(slider(4..=32, self.pixel_block, ImageMessage::PixelBlockChanged).style(theme::slider_style(p)))
-                    .push(text(format!("Palette colors: {}", self.pixel_colors)).size(11.5).color(p.text))
-                    .push(slider(2..=64, self.pixel_colors, ImageMessage::PixelColorsChanged).style(theme::slider_style(p)))
-                    .push(checkbox(self.pixel_dither).label("Bayer 4×4 dithering").on_toggle(ImageMessage::PixelDitherToggled).style(theme::checkbox_style(p)).text_size(12.0))
-                    .push(checkbox(self.pixel_svg).label("Export RLE vector SVG").on_toggle(ImageMessage::PixelSvgToggled).style(theme::checkbox_style(p)).text_size(12.0));
-            }
             ToolId::ImagesToPdf => {
                 let modes: Vec<String> = PdfPageMode::ALL.iter().map(|m| m.label().to_string()).collect();
                 c = c
@@ -5880,28 +6232,69 @@ impl ImageWorkspace {
                     .push(text("Margin (pt)").size(11.0).color(p.muted))
                     .push(text_input("24", &self.pdf_margin).on_input(ImageMessage::PdfMarginChanged).size(12.0).padding(Padding::from([6, 8])).style(theme::input_style(p)));
             }
-            ToolId::PdfToImages => {
-                let dpis: Vec<String> = ["150", "200", "300"].iter().map(|s| s.to_string()).collect();
-                c = c
-                    .push(text("Pages (e.g. all, 1-3, 3-, -5)").size(11.0).color(p.muted))
-                    .push(text_input("all", &self.pdf_pages_spec).on_input(ImageMessage::PdfPagesSpecChanged).on_submit(ImageMessage::Run).size(12.0).padding(Padding::from([6, 8])).style(theme::input_style(p)))
-                    .push(text("DPI").size(11.0).color(p.muted))
-                    .push(pick_list(dpis, Some(self.pdf_dpi.clone()), ImageMessage::PdfDpiChanged).text_size(12.0).padding(Padding::from([6, 10])).width(Length::Fill).style(theme::pick_style(p)).menu_style(theme::menu_style(p)))
-                    .push(fmt_picker(vec!["png", "jpg", "webp", "bmp", "tiff"], &self.opt_format))
-                    .push(checkbox(self.pdf_zip).label("Bundle multiple pages into ZIP").on_toggle(ImageMessage::PdfZipToggled).style(theme::checkbox_style(p)).text_size(12.0));
+            ToolId::PdfImages => {
+                let modes: Vec<String> = ["Render Pages", "Extract Embedded"]
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect();
+                c = c.push(
+                    pick_list(
+                        modes,
+                        Some(self.pdf_tool_mode.clone()),
+                        ImageMessage::PdfToolModeChanged,
+                    )
+                    .text_size(12.0)
+                    .padding(Padding::from([6, 10]))
+                    .width(Length::Fill)
+                    .style(theme::pick_style(p))
+                    .menu_style(theme::menu_style(p)),
+                );
+                if self.pdf_tool_mode == "Extract Embedded" {
+                    c = c.push(
+                        text("Extracts embedded photos & masks in page order directly into a ZIP.")
+                            .size(11.5)
+                            .color(p.muted),
+                    );
+                } else {
+                    let dpis: Vec<String> =
+                        ["150", "200", "300"].iter().map(|s| s.to_string()).collect();
+                    c = c
+                        .push(text("Pages (e.g. all, 1-3, 3-, -5)").size(11.0).color(p.muted))
+                        .push(text_input("all", &self.pdf_pages_spec).on_input(ImageMessage::PdfPagesSpecChanged).on_submit(ImageMessage::Run).size(12.0).padding(Padding::from([6, 8])).style(theme::input_style(p)))
+                        .push(text("DPI").size(11.0).color(p.muted))
+                        .push(pick_list(dpis, Some(self.pdf_dpi.clone()), ImageMessage::PdfDpiChanged).text_size(12.0).padding(Padding::from([6, 10])).width(Length::Fill).style(theme::pick_style(p)).menu_style(theme::menu_style(p)))
+                        .push(fmt_picker(vec!["png", "jpg", "webp", "bmp", "tiff"], &self.opt_format))
+                        .push(checkbox(self.pdf_zip).label("Bundle multiple pages into ZIP").on_toggle(ImageMessage::PdfZipToggled).style(theme::checkbox_style(p)).text_size(12.0));
+                }
             }
-            ToolId::ExtractPdfImages => {
-                c = c.push(text("Extracts embedded photos & masks in page order directly into a ZIP.").size(11.5).color(p.muted));
-            }
-            ToolId::GifMaker => {
-                c = c
-                    .push(text(format!("FPS: {}", self.gif_fps)).size(11.5).color(p.text))
-                    .push(slider(1..=24, self.gif_fps, ImageMessage::GifFpsChanged).style(theme::slider_style(p)))
-                    .push(text("Max width (px)").size(11.0).color(p.muted))
-                    .push(text_input("640", &self.gif_max_w).on_input(ImageMessage::GifMaxWidthChanged).size(12.0).padding(Padding::from([6, 8])).style(theme::input_style(p)));
-            }
-            ToolId::GifFrameExtractor => {
-                c = c.push(text("Frame format").size(11.0).color(p.muted)).push(fmt_picker(vec!["png", "jpg", "webp"], &self.opt_format));
+            ToolId::GifStudio => {
+                let modes: Vec<String> = ["Create GIF", "Extract Frames"]
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect();
+                c = c.push(
+                    pick_list(
+                        modes,
+                        Some(self.gif_studio_mode.clone()),
+                        ImageMessage::GifStudioModeChanged,
+                    )
+                    .text_size(12.0)
+                    .padding(Padding::from([6, 10]))
+                    .width(Length::Fill)
+                    .style(theme::pick_style(p))
+                    .menu_style(theme::menu_style(p)),
+                );
+                if self.gif_studio_mode == "Extract Frames" {
+                    c = c
+                        .push(text("Frame format").size(11.0).color(p.muted))
+                        .push(fmt_picker(vec!["png", "jpg", "webp"], &self.opt_format));
+                } else {
+                    c = c
+                        .push(text(format!("FPS: {}", self.gif_fps)).size(11.5).color(p.text))
+                        .push(slider(1..=24, self.gif_fps, ImageMessage::GifFpsChanged).style(theme::slider_style(p)))
+                        .push(text("Max width (px)").size(11.0).color(p.muted))
+                        .push(text_input("640", &self.gif_max_w).on_input(ImageMessage::GifMaxWidthChanged).size(12.0).padding(Padding::from([6, 8])).style(theme::input_style(p)));
+                }
             }
             ToolId::QrCode => {
                 let ecs: Vec<String> = QrEcLevel::ALL.iter().map(|e| e.label().to_string()).collect();
@@ -5963,14 +6356,6 @@ impl ImageWorkspace {
                         text_input("Paste Base64 or data:image/...", &self.b64_input).on_input(ImageMessage::Base64InputChanged).on_submit(ImageMessage::Run).size(12.0).padding(Padding::from([7, 10])).width(Length::Fill).style(theme::input_style(p)),
                         button(text("Paste").size(11.5)).on_press(ImageMessage::PasteBase64).padding(Padding::from([7, 10])).style(theme::secondary_btn_style(p)),
                     ].spacing(6).align_y(Alignment::Center));
-                }
-            }
-            ToolId::Favicon => {
-                c = c.push(checkbox(self.favicon_pack).label("Include web icon pack ZIP (Apple/Android/manifest)").on_toggle(ImageMessage::FaviconPackToggled).style(theme::checkbox_style(p)).text_size(12.0));
-                if self.favicon_pack {
-                    c = c
-                        .push(text("Apple touch icon background (hex)").size(11.0).color(p.muted))
-                        .push(text_input("#FFFFFF", &self.favicon_apple_bg).on_input(ImageMessage::FaviconAppleBgChanged).size(12.0).padding(Padding::from([6, 8])).style(theme::input_style(p)));
                 }
             }
             ToolId::ColorPicker => {
@@ -6096,29 +6481,6 @@ impl ImageWorkspace {
                 }
                 c = c.push(text("Drag the vertical line on Split, blend with Overlay, or inspect Heatmap.").size(11.0).color(p.muted));
                 return container(c).padding(12).style(theme::card_style(p)).into();
-            }
-            ToolId::ImageToSvg => {
-                let presets: Vec<String> = RasterSvgPreset::ALL.iter().map(|p| p.label().to_string()).collect();
-                c = c
-                    .push(text("Trace preset").size(11.0).color(p.muted))
-                    .push(pick_list(presets, Some(self.svg_preset.clone()), ImageMessage::SvgPresetChanged).text_size(12.0).padding(Padding::from([6, 10])).width(Length::Fill).style(theme::pick_style(p)).menu_style(theme::menu_style(p)))
-                    .push(text(format!("Detail level: {}", self.svg_detail)).size(11.5).color(p.text))
-                    .push(slider(1..=10, self.svg_detail, ImageMessage::SvgDetailChanged).style(theme::slider_style(p)));
-            }
-            ToolId::UrlToImage => {
-                c = c
-                    .push(row![
-                        text_input("https://example.com", &self.url_input).on_input(ImageMessage::UrlInputChanged).on_submit(ImageMessage::Run).size(12.0).padding(Padding::from([7, 10])).width(Length::Fill).style(theme::input_style(p)),
-                        button(text("Paste").size(11.5)).on_press(ImageMessage::PasteUrl).padding(Padding::from([7, 10])).style(theme::secondary_btn_style(p)),
-                    ].spacing(6).align_y(Alignment::Center))
-                    .push(row![
-                        column![text("Width").size(11.0).color(p.muted), text_input("1280", &self.url_w).on_input(ImageMessage::UrlWChanged).size(12.0).padding(Padding::from([6, 8])).style(theme::input_style(p))].spacing(4).width(Length::Fill),
-                        column![text("Height").size(11.0).color(p.muted), text_input("800", &self.url_h).on_input(ImageMessage::UrlHChanged).size(12.0).padding(Padding::from([6, 8])).style(theme::input_style(p))].spacing(4).width(Length::Fill),
-                    ].spacing(8))
-                    .push(checkbox(self.url_full_page).label("Tall full-page capture").on_toggle(ImageMessage::UrlFullPageToggled).style(theme::checkbox_style(p)).text_size(12.0))
-                    .push(checkbox(self.url_hidpi).label("HiDPI 2× Retina capture").on_toggle(ImageMessage::UrlHidpiToggled).style(theme::checkbox_style(p)).text_size(12.0))
-                    .push(checkbox(self.url_dark_mode).label("Force dark color scheme").on_toggle(ImageMessage::UrlDarkModeToggled).style(theme::checkbox_style(p)).text_size(12.0))
-                    .push(fmt_picker(vec!["png", "jpg", "webp", "pdf"], &self.opt_format));
             }
             ToolId::Ocr => {
                 c = c

@@ -10,8 +10,9 @@ use hustfy_lib::events::CoreEvent;
 use hustfy_lib::state::AppCore;
 use hustfy_lib::updater::{self, UpdateInfo};
 use iced::widget::{
-    button, column, container, image as iced_image, mouse_area, opaque, pick_list, progress_bar,
-    row, scrollable, space, stack, text, text_input, tooltip, Column,
+    button, checkbox, column, container, image as iced_image, mouse_area, opaque, operation,
+    pick_list, progress_bar, row, scrollable, slider, space, stack, text, text_input, tooltip,
+    Column,
 };
 use iced::{
     clipboard, keyboard, window, Alignment, Element, Length, Padding, Size, Subscription, Task,
@@ -151,9 +152,34 @@ pub enum Message {
     EscapePressed,
     CtrlZPressed,
     CtrlVPressed,
+    CtrlKPressed,
+    CtrlRunPressed,
+    CtrlShiftCPressed,
+    TrimWorkingSetAfterHide,
     DismissDlError,
     DismissConvError,
     Noop,
+
+    // Settings modal
+    OpenSettings,
+    CloseSettings,
+    SettingsSizesLoaded(Vec<(String, String, u64)>),
+    ToggleStartWithWindows(bool),
+    ToggleCloseToTray(bool),
+    ToggleSaveNextToSource(bool),
+    DlMaxConcurrentChanged(u8),
+    DlSpeedLimitChanged(String),
+    ToggleDlEmbedMetadata(bool),
+    ToggleDlEmbedSubs(bool),
+    ConvPresetChanged(String),
+    ConvMaxConcurrentChanged(u8),
+    ToggleConvHwAccel(bool),
+    SettingsInstallAi(String),
+    SettingsUninstallAi,
+
+    // Cross-tab handoff
+    HandoffToConverter(String),
+    HandoffToImage(String),
 
     // Downloads (2-step: inspect -> confirm)
     DownloadUrlChanged(String),
@@ -161,6 +187,11 @@ pub enum Message {
     DownloadUrlPasted(Option<String>),
     SubmitDownloadUrl,
     InspectDownloadUrl,
+    QueueMultiUrls,
+    MultiUrlsQueued(usize, usize),
+    PauseAllDownloads,
+    ResumeAllDownloads,
+    RetryFailedDownloads,
     LinkInspected {
         seq: u64,
         url: String,
@@ -217,11 +248,18 @@ pub enum Message {
     AllConverterTargetsUpdated(Result<Vec<ConverterJob>, String>),
     StartConvertJob(String),
     CancelConvertJob(String),
+    CancelAllConverterJobs,
+    RetryFailedConverterJobs,
+    RetryFailedConverterStarted(Result<usize, String>),
     ConvertJobStarted(Result<(), String>),
     ConvertAllJobs,
     ConvertAllStarted(Result<usize, String>),
+    SetConverterJobSvgPreset { id: String, preset: String },
+    SetConverterJobSvgDetail { id: String, detail: u8 },
+    ToggleConverterJobIcoPack { id: String, pack: bool },
     RemoveConverterJob(String),
     ClearDoneConverterJobs,
+    ClearAllConverterJobs,
 
     // Image toolkit
     Image(ImageMessage),
@@ -240,7 +278,11 @@ pub enum Message {
     InstallUpdate,
     ConfirmInstallUpdate,
     CancelInstallUpdate,
-    UpdateLaunched(Result<PathBuf, String>),
+    CancelUpdateDownload,
+    UpdateLaunched {
+        seq: u64,
+        res: Result<PathBuf, String>,
+    },
     OpenSignIn(String),
     CancelSignIn,
     SignInFinished(Result<downloader::SignInOutcome, String>),
@@ -270,7 +312,21 @@ pub struct App {
 
     // Shared output folder & Download Manager state
     download_dir: String,
-    cookies_file: Option<String>,
+    dir_picking: bool,
+    save_next_to_source: bool,
+    close_to_tray: bool,
+    start_with_windows: bool,
+    dl_max_concurrent: u8,
+    dl_speed_limit_kbs: u32,
+    dl_embed_metadata: bool,
+    dl_embed_subs: bool,
+    dl_last_media_format: String,
+    dl_last_media_quality: String,
+    conv_preset: String,
+    conv_max_concurrent: u8,
+    conv_hw_accel: bool,
+    settings_open: bool,
+    settings_sizes: Vec<(String, String, u64)>,
     signin_active: bool,
     signin_target_url: Option<String>,
     signin_cancel: Option<tokio::sync::watch::Sender<bool>>,
@@ -282,8 +338,12 @@ pub struct App {
     dl_inspecting: bool,
     dl_inspect_seq: u64,
     dl_starting: bool,
+    dl_multi_queueing: bool,
+    dl_multi_queue_input: String,
     dl_preview: Option<LinkPreview>,
+    dl_preview_input_url: String,
     dl_preview_seq: u64,
+    dl_thumb_seq: u64,
     dl_preview_format: String,
     dl_preview_output: String,
     dl_gallery_thumbs: Vec<GalleryThumbState>,
@@ -309,11 +369,16 @@ pub struct App {
     // Converter state
     engines: Vec<EngineStatus>,
     engines_seq: u64,
+    engines_loading: bool,
     jobs: Vec<ConverterJob>,
     drag_hover: bool,
     conv_picking: bool,
     conv_error: Option<String>,
     conv_drop_note: Option<String>,
+    conv_drop_dups: usize,
+    conv_drop_unsupported: usize,
+    conv_drop_cap: bool,
+    conv_drop_last_at: Option<std::time::Instant>,
 
     // Image toolkit state
     image_ws: ImageWorkspace,
@@ -325,6 +390,9 @@ pub struct App {
     update_dismissed_tag: Option<String>,
     update_confirm_active: bool,
     update_installing: Option<f32>,
+    update_cancelling: bool,
+    update_cancel_tx: Option<tokio::sync::watch::Sender<bool>>,
+    update_seq: u64,
     update_error: Option<String>,
     update_etag: Option<String>,
     ytdlp_etag: Option<String>,
@@ -440,6 +508,8 @@ impl App {
 
         let (init_w, init_h) = clamp_to_work_area(cfg.window_width, cfg.window_height);
 
+        downloader::set_dl_speed_limit_kbs(cfg.dl_speed_limit_kbs);
+        converter::sync_converter_settings(&cfg.conv_preset, cfg.conv_hw_accel);
         let image_ws = ImageWorkspace::new(Arc::clone(&core));
         let mut app = Self {
             core,
@@ -455,7 +525,21 @@ impl App {
             route,
             dark: cfg.theme != "light",
             download_dir: cfg.download_dir,
-            cookies_file: cfg.cookies_file.clone(),
+            dir_picking: false,
+            save_next_to_source: cfg.save_next_to_source,
+            close_to_tray: cfg.close_to_tray,
+            start_with_windows: tray::is_start_with_windows_enabled(),
+            dl_max_concurrent: cfg.dl_max_concurrent,
+            dl_speed_limit_kbs: cfg.dl_speed_limit_kbs,
+            dl_embed_metadata: cfg.dl_embed_metadata,
+            dl_embed_subs: cfg.dl_embed_subs,
+            dl_last_media_format: cfg.dl_last_media_format.unwrap_or_default(),
+            dl_last_media_quality: cfg.dl_last_media_quality.unwrap_or_default(),
+            conv_preset: cfg.conv_preset,
+            conv_max_concurrent: cfg.conv_max_concurrent,
+            conv_hw_accel: cfg.conv_hw_accel,
+            settings_open: false,
+            settings_sizes: Vec::new(),
             signin_active: false,
             signin_target_url: None,
             signin_cancel: None,
@@ -467,8 +551,12 @@ impl App {
             dl_inspecting: false,
             dl_inspect_seq: 0,
             dl_starting: false,
+            dl_multi_queueing: false,
+            dl_multi_queue_input: String::new(),
             dl_preview: None,
+            dl_preview_input_url: String::new(),
             dl_preview_seq: 0,
+            dl_thumb_seq: 0,
             dl_preview_format: String::new(),
             dl_preview_output: String::new(),
             dl_gallery_thumbs: Vec::new(),
@@ -490,11 +578,16 @@ impl App {
             tool_install_stage: String::new(),
             engines: Vec::new(),
             engines_seq: 0,
+            engines_loading: false,
             jobs: Vec::new(),
             drag_hover: false,
             conv_picking: false,
             conv_error: None,
             conv_drop_note: None,
+            conv_drop_dups: 0,
+            conv_drop_unsupported: 0,
+            conv_drop_cap: false,
+            conv_drop_last_at: None,
             image_ws,
             update_checking: false,
             update_manual: false,
@@ -502,6 +595,9 @@ impl App {
             update_dismissed_tag: None,
             update_confirm_active: false,
             update_installing: None,
+            update_cancelling: false,
+            update_cancel_tx: None,
+            update_seq: 0,
             update_error: None,
             update_etag: cfg.update_etag,
             ytdlp_etag: cfg.ytdlp_etag,
@@ -519,6 +615,7 @@ impl App {
             app.main_window = Some(id);
             tasks.push(open_task);
             if route == Route::Converter {
+                app.engines_loading = true;
                 app.engines_seq = app.engines_seq.wrapping_add(1);
                 let seq = app.engines_seq;
                 let core = Arc::clone(&app.core);
@@ -602,8 +699,25 @@ impl App {
                 "3" => Some(Message::SelectRoute(Route::Image)),
                 "z" | "Z" => Some(Message::CtrlZPressed),
                 "v" | "V" => Some(Message::CtrlVPressed),
+                "k" | "K" => Some(Message::CtrlKPressed),
+                "s" | "S" => Some(Message::CtrlRunPressed),
                 _ => None,
             },
+            keyboard::Event::KeyPressed {
+                key: keyboard::Key::Character(ref c),
+                modifiers,
+                ..
+            } if modifiers.control() && modifiers.shift() && !modifiers.alt() => match c.as_str() {
+                "c" | "C" => Some(Message::CtrlShiftCPressed),
+                _ => None,
+            },
+            keyboard::Event::KeyPressed {
+                key: keyboard::Key::Named(keyboard::key::Named::Enter),
+                modifiers,
+                ..
+            } if modifiers.control() && !modifiers.alt() && !modifiers.shift() => {
+                Some(Message::CtrlRunPressed)
+            }
             keyboard::Event::KeyPressed {
                 key: keyboard::Key::Named(keyboard::key::Named::Escape),
                 ..
@@ -625,6 +739,19 @@ impl App {
         cfg.update_etag = self.update_etag.clone();
         cfg.ytdlp_etag = self.ytdlp_etag.clone();
         cfg.last_update_check_epoch = self.last_update_check_epoch;
+        cfg.save_next_to_source = self.save_next_to_source;
+        cfg.close_to_tray = self.close_to_tray;
+        cfg.dl_max_concurrent = self.dl_max_concurrent;
+        cfg.dl_speed_limit_kbs = self.dl_speed_limit_kbs;
+        cfg.dl_embed_metadata = self.dl_embed_metadata;
+        cfg.dl_embed_subs = self.dl_embed_subs;
+        cfg.dl_last_media_format = (!self.dl_last_media_format.is_empty())
+            .then(|| self.dl_last_media_format.clone());
+        cfg.dl_last_media_quality = (!self.dl_last_media_quality.is_empty())
+            .then(|| self.dl_last_media_quality.clone());
+        cfg.conv_preset = self.conv_preset.clone();
+        cfg.conv_max_concurrent = self.conv_max_concurrent;
+        cfg.conv_hw_accel = self.conv_hw_accel;
         let _ = self.core.save_config(&cfg);
     }
 
@@ -634,6 +761,7 @@ impl App {
         }
         self.dl_preview_seq = self.dl_preview_seq.wrapping_add(1);
         self.dl_preview = None;
+        self.dl_preview_input_url.clear();
         self.dl_preview_output.clear();
         self.dl_playlist = false;
         self.dl_gallery_thumbs.clear();
@@ -689,6 +817,187 @@ impl App {
         )
     }
 
+    fn is_image_handoff_path(path: &str) -> bool {
+        let ext = std::path::Path::new(path)
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        matches!(
+            ext.as_str(),
+            "png"
+                | "jpg"
+                | "jpeg"
+                | "webp"
+                | "gif"
+                | "bmp"
+                | "tiff"
+                | "tif"
+                | "ico"
+                | "avif"
+                | "heic"
+                | "heif"
+                | "svg"
+                | "qoi"
+                | "tga"
+                | "pdf"
+        )
+    }
+
+    fn compute_dir_size_bytes(path: &std::path::Path) -> u64 {
+        if path.is_file() {
+            return std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+        }
+        if !path.is_dir() {
+            return 0;
+        }
+        let mut total = 0u64;
+        let Ok(entries) = std::fs::read_dir(path) else {
+            return 0;
+        };
+        for entry in entries.flatten() {
+            total = total.saturating_add(Self::compute_dir_size_bytes(&entry.path()));
+        }
+        total
+    }
+
+    fn spawn_gallery_thumbs(&mut self, preview: &LinkPreview) -> Task<Message> {
+        match &preview.kind {
+            LinkKind::ImageGallery { images, .. } if images.len() > 1 => {
+                if let Some(prev_cancel) = self.dl_thumb_cancel.take() {
+                    prev_cancel.store(true, Ordering::Release);
+                }
+                let cancel = Arc::new(AtomicBool::new(false));
+                self.dl_thumb_cancel = Some(Arc::clone(&cancel));
+                self.dl_thumb_seq = self.dl_thumb_seq.wrapping_add(1);
+                let seq = self.dl_thumb_seq;
+                self.dl_gallery_thumbs = (0..images.len())
+                    .map(|i| {
+                        if i < MAX_GALLERY_THUMBNAILS {
+                            GalleryThumbState::Loading
+                        } else {
+                            GalleryThumbState::Failed
+                        }
+                    })
+                    .collect();
+                let sem = Arc::new(tokio::sync::Semaphore::new(4));
+                let tasks: Vec<Task<Message>> = images
+                    .iter()
+                    .take(MAX_GALLERY_THUMBNAILS)
+                    .enumerate()
+                    .map(|(idx, img)| {
+                        let client = self.core.download_client.clone();
+                        let url = img
+                            .thumb_url
+                            .clone()
+                            .unwrap_or_else(|| img.url.clone());
+                        let referer = img.referer.clone();
+                        let cancel_c = Arc::clone(&cancel);
+                        let sem_c = Arc::clone(&sem);
+                        Task::perform(
+                            async move {
+                                if cancel_c.load(Ordering::Acquire) {
+                                    return Err("Cancelled".into());
+                                }
+                                let Ok(_permit) = sem_c.acquire_owned().await else {
+                                    return Err("Cancelled".into());
+                                };
+                                if cancel_c.load(Ordering::Acquire) {
+                                    return Err("Cancelled".into());
+                                }
+                                downloader::fetch_gallery_thumbnail(
+                                    client, url, referer, cancel_c,
+                                )
+                                .await
+                            },
+                            move |result| Message::GalleryThumbLoaded {
+                                seq,
+                                index: idx,
+                                result,
+                            },
+                        )
+                    })
+                    .collect();
+                Task::batch(tasks)
+            }
+            _ => Task::none(),
+        }
+    }
+
+    fn load_settings_sizes_task(&self) -> Task<Message> {
+        let data_dir = self.core.app_data_dir.clone();
+        Task::perform(
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    let roots = hustfy_lib::state::bundled_tool_search_dirs(Some(&data_dir));
+                    let sum_tool_dir = |sub: &str| -> u64 {
+                        roots
+                            .iter()
+                            .map(|r| Self::compute_dir_size_bytes(&r.join(sub)))
+                            .sum()
+                    };
+                    let rembg_sz: u64 = roots
+                        .iter()
+                        .map(|r| {
+                            let ai = r.join("ai");
+                            std::fs::read_dir(&ai)
+                                .ok()
+                                .into_iter()
+                                .flatten()
+                                .flatten()
+                                .filter(|e| e.path().is_file())
+                                .map(|e| e.metadata().map(|m| m.len()).unwrap_or(0))
+                                .sum::<u64>()
+                        })
+                        .sum();
+                    let upscale_sz = sum_tool_dir("ai/realesrgan");
+                    let rembg_ready = hustfy_lib::image_tools::ai_ocr::is_rembg_ready(&data_dir)
+                        || hustfy_lib::image_tools::ai_ocr::is_rembg_hq_ready(&data_dir);
+                    let upscale_ready =
+                        hustfy_lib::image_tools::ai_ocr::is_upscale_ready(&data_dir);
+                    let entries = [
+                        (
+                            "yt-dlp",
+                            sum_tool_dir("yt-dlp"),
+                            hustfy_lib::state::find_binary("yt-dlp").is_some(),
+                        ),
+                        (
+                            "FFmpeg",
+                            sum_tool_dir("ffmpeg"),
+                            hustfy_lib::state::find_binary("ffmpeg").is_some(),
+                        ),
+                        (
+                            "PDFium",
+                            sum_tool_dir("pdfium"),
+                            hustfy_lib::image_tools::pdf_gif::find_pdfium_dll().is_some(),
+                        ),
+                        (
+                            "LibreOffice",
+                            sum_tool_dir("libreoffice"),
+                            hustfy_lib::state::find_binary("soffice").is_some(),
+                        ),
+                        ("Remove BG AI", rembg_sz, rembg_ready),
+                        ("Upscale AI", upscale_sz, upscale_ready),
+                    ];
+                    entries
+                        .into_iter()
+                        .map(|(name, sz, ready)| {
+                            let status = if ready {
+                                "Installed".to_string()
+                            } else {
+                                "Not installed".to_string()
+                            };
+                            (name.to_string(), status, sz)
+                        })
+                        .collect()
+                })
+                .await
+                .unwrap_or_default()
+            },
+            Message::SettingsSizesLoaded,
+        )
+    }
+
     fn begin_graceful_exit(&mut self) -> Task<Message> {
         if self.exiting {
             return Task::none();
@@ -697,6 +1006,13 @@ impl App {
         if let Some(cancel) = &self.dl_thumb_cancel {
             cancel.store(true, Ordering::Release);
         }
+        if let Some(tx) = self.signin_cancel.take() {
+            let _ = tx.send(true);
+        }
+        if let Some(tx) = self.update_cancel_tx.take() {
+            let _ = tx.send(true);
+        }
+        updater::cancel_update_download();
         self.save_config();
         downloader::cancel_all_downloads(&self.core);
         converter::cancel_all_conversions(&self.core);
@@ -709,6 +1025,7 @@ impl App {
                 while (downloader::active_worker_count() > 0
                     || converter::active_worker_count() > 0
                     || converter::is_tool_install_active()
+                    || updater::is_update_download_active()
                     || crate::image_ui::active_image_worker_count() > 0
                     || hustfy_lib::image_tools::ai_ocr::is_ai_install_active())
                     && std::time::Instant::now() < deadline
@@ -721,7 +1038,8 @@ impl App {
     }
 
     fn has_active_work(&self) -> bool {
-        self.installing_tool.is_some()
+        self.signin_active
+            || self.installing_tool.is_some()
             || self.image_ws.is_installing_ai()
             || hustfy_lib::image_tools::ai_ocr::is_ai_install_active()
             || self.image_ws.is_busy()
@@ -767,15 +1085,36 @@ impl App {
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
+        if self.exiting
+            && !matches!(
+                message,
+                Message::FinishExit
+                    | Message::Core(_)
+                    | Message::WindowOpened(_)
+                    | Message::WindowOpenedSize(_)
+                    | Message::WindowRawHandle(_)
+                    | Message::WindowResized(_)
+                    | Message::WindowMaximizedChecked(_, _)
+                    | Message::WindowFocused
+                    | Message::WindowCloseRequested(_)
+                    | Message::SignInFinished(_)
+            )
+        {
+            return Task::none();
+        }
         match message {
             Message::WindowOpened(id) => {
                 self.main_window = Some(id);
+                if self.exiting {
+                    return window::close(id);
+                }
                 let mut tasks = vec![
                     window::raw_id::<Message>(id).map(Message::WindowRawHandle),
                     window::size(id).map(Message::WindowOpenedSize),
                     window::gain_focus(id),
                 ];
-                if self.route == Route::Converter && self.engines.is_empty() {
+                if self.route == Route::Converter && self.engines.is_empty() && !self.engines_loading {
+                    self.engines_loading = true;
                     self.engines_seq = self.engines_seq.wrapping_add(1);
                     let seq = self.engines_seq;
                     let core = Arc::clone(&self.core);
@@ -786,6 +1125,11 @@ impl App {
                 }
                 if self.image_ws.has_active_tool() {
                     tasks.push(self.image_ws.reload_active_previews().map(Message::Image));
+                }
+                if self.dl_gallery_thumbs.is_empty() {
+                    if let Some(prev) = self.dl_preview.clone() {
+                        tasks.push(self.spawn_gallery_thumbs(&prev));
+                    }
                 }
                 Task::batch(tasks)
             }
@@ -857,23 +1201,42 @@ impl App {
                 if self.signin_active {
                     return self.update(Message::CancelSignIn);
                 }
+                if self.settings_open {
+                    self.settings_open = false;
+                    return Task::none();
+                }
                 if self.cookie_modal_open {
                     self.cookie_modal_open = false;
                     return Task::none();
                 }
-                if !self.tray_ready {
+                if !self.tray_ready || !self.close_to_tray {
                     return self.begin_graceful_exit();
                 }
                 if self.main_window == Some(id) {
                     self.main_window = None;
                     self.main_hwnd = 0;
                 }
+                if let Some(cancel) = self.dl_thumb_cancel.take() {
+                    cancel.store(true, Ordering::Release);
+                }
+                self.dl_gallery_thumbs.clear();
                 self.drag_hover = false;
                 self.image_ws.release_memory();
                 self.save_config();
                 let close_task = window::close(id);
-                tray::trim_working_set();
-                close_task
+                let trim_task = Task::perform(
+                    async {
+                        tokio::time::sleep(Duration::from_millis(150)).await;
+                    },
+                    |_| Message::TrimWorkingSetAfterHide,
+                );
+                Task::batch([close_task, trim_task])
+            }
+            Message::TrimWorkingSetAfterHide => {
+                if self.main_window.is_none() {
+                    tray::trim_working_set();
+                }
+                Task::none()
             }
             Message::FinishExit => iced::exit(),
             Message::FileHovered => {
@@ -888,14 +1251,16 @@ impl App {
             }
             Message::FileDropped(path) => {
                 self.drag_hover = false;
-                if self.signin_active || self.cookie_modal_open {
+                if self.signin_active || self.cookie_modal_open || self.settings_open {
                     return Task::none();
                 }
                 if self.route == Route::Image {
                     return self.image_ws.handle_file_dropped(path).map(Message::Image);
                 }
-                self.route = Route::Converter;
-                self.save_config();
+                if self.route != Route::Converter {
+                    self.route = Route::Converter;
+                    self.save_config();
+                }
                 let core = Arc::clone(&self.core);
                 let paths = vec![path.to_string_lossy().to_string()];
                 let add_task = Task::perform(
@@ -905,7 +1270,8 @@ impl App {
                         res,
                     },
                 );
-                if self.engines.is_empty() {
+                if self.engines.is_empty() && !self.engines_loading {
+                    self.engines_loading = true;
                     self.engines_seq = self.engines_seq.wrapping_add(1);
                     let seq = self.engines_seq;
                     let core = Arc::clone(&self.core);
@@ -933,17 +1299,22 @@ impl App {
                         .iter()
                         .find(|d| d.id == item.id)
                         .map(|d| d.status.clone());
-                    let finished_title = (prev_status.as_deref() != Some("done")
-                        && item.status == "done"
-                        && self.main_window.is_none())
-                    .then(|| item.title.clone());
+                    let just_done = prev_status.as_deref() != Some("done") && item.status == "done";
+                    let done_title = item.title.clone();
                     if item.status == "done" && !item.file_path.is_empty() {
                         self.missing_paths.remove(&item.file_path);
                         self.missing_check_seq = self.missing_check_seq.wrapping_add(1);
                     }
                     self.upsert_download(item);
-                    if let Some(title) = finished_title {
-                        notify::show_background_toast("Hustfy · Download complete", &title);
+                    if just_done
+                        && !self.exiting
+                        && self.main_window.is_none()
+                        && !self
+                            .downloads
+                            .iter()
+                            .any(|d| matches!(d.status.as_str(), "active" | "queued"))
+                    {
+                        notify::show_background_toast("Hustfy · Download complete", &done_title);
                     }
                     Task::none()
                 }
@@ -967,6 +1338,7 @@ impl App {
                     }
                     self.upsert_job(job);
                     if just_done
+                        && !self.exiting
                         && self.main_window.is_none()
                         && !self
                             .jobs
@@ -1016,6 +1388,9 @@ impl App {
                     Task::none()
                 }
                 CoreEvent::TrayShowWindow => {
+                    if self.exiting {
+                        return Task::none();
+                    }
                     if let Some(id) = self.main_window {
                         window::minimize(id, false).chain(window::gain_focus(id))
                     } else {
@@ -1026,18 +1401,20 @@ impl App {
                     }
                 }
                 CoreEvent::TrayOpenFolder => {
+                    if self.exiting {
+                        return Task::none();
+                    }
                     let _ = std::fs::create_dir_all(&self.download_dir);
                     if let Err(e) = downloader::open_path_in_explorer(&self.download_dir) {
                         self.dl_error = Some(e);
                     }
                     Task::none()
                 }
-                CoreEvent::TrayToggleStartup(_enabled) => Task::none(),
                 CoreEvent::TrayQuit => self.begin_graceful_exit(),
             },
 
             Message::SelectRoute(route) => {
-                if self.signin_active || self.cookie_modal_open {
+                if self.signin_active || self.cookie_modal_open || self.settings_open {
                     return Task::none();
                 }
                 if self.route == Route::Image && route != Route::Image {
@@ -1080,7 +1457,11 @@ impl App {
                 Task::none()
             }
             Message::CtrlZPressed => {
-                if !self.signin_active && !self.cookie_modal_open && self.route == Route::Image {
+                if !self.signin_active
+                    && !self.cookie_modal_open
+                    && !self.settings_open
+                    && self.route == Route::Image
+                {
                     return self.image_ws.handle_undo().map(Message::Image);
                 }
                 Task::none()
@@ -1088,6 +1469,7 @@ impl App {
             Message::CtrlVPressed => {
                 if !self.signin_active
                     && !self.cookie_modal_open
+                    && !self.settings_open
                     && self.route == Route::Image
                     && self.image_ws.accepts_ctrl_v_image()
                     && hustfy_lib::image_tools::clipboard_has_image()
@@ -1097,9 +1479,214 @@ impl App {
                 }
                 Task::none()
             }
+            Message::CtrlKPressed => {
+                if !self.signin_active
+                    && !self.cookie_modal_open
+                    && !self.settings_open
+                    && self.route == Route::Image
+                    && !self.image_ws.has_active_tool()
+                {
+                    return operation::focus(ImageWorkspace::search_input_id());
+                }
+                Task::none()
+            }
+            Message::CtrlRunPressed => {
+                if !self.signin_active
+                    && !self.cookie_modal_open
+                    && !self.settings_open
+                    && self.route == Route::Image
+                {
+                    return self.image_ws.handle_run_shortcut().map(Message::Image);
+                }
+                Task::none()
+            }
+            Message::CtrlShiftCPressed => {
+                if !self.signin_active
+                    && !self.cookie_modal_open
+                    && !self.settings_open
+                    && self.route == Route::Image
+                {
+                    return self.image_ws.handle_copy_shortcut().map(Message::Image);
+                }
+                Task::none()
+            }
+            Message::OpenSettings => {
+                if self.signin_active || self.cookie_modal_open {
+                    return Task::none();
+                }
+                self.settings_open = true;
+                self.start_with_windows = tray::is_start_with_windows_enabled();
+                self.load_settings_sizes_task()
+            }
+            Message::CloseSettings => {
+                self.settings_open = false;
+                Task::none()
+            }
+            Message::SettingsSizesLoaded(sizes) => {
+                self.settings_sizes = sizes;
+                Task::none()
+            }
+            Message::ToggleStartWithWindows(enabled) => {
+                if tray::set_start_with_windows(enabled).is_ok() {
+                    self.start_with_windows = enabled;
+                }
+                Task::none()
+            }
+            Message::ToggleCloseToTray(enabled) => {
+                self.close_to_tray = enabled;
+                self.save_config();
+                Task::none()
+            }
+            Message::ToggleSaveNextToSource(enabled) => {
+                self.save_next_to_source = enabled;
+                self.save_config();
+                Task::none()
+            }
+            Message::DlMaxConcurrentChanged(n) => {
+                let prev = self.dl_max_concurrent;
+                self.dl_max_concurrent = n.clamp(1, 6);
+                self.save_config();
+                if self.dl_max_concurrent > prev {
+                    downloader::pump_download_queue(&self.core);
+                }
+                Task::none()
+            }
+            Message::DlSpeedLimitChanged(label) => {
+                let kbs = match label.as_str() {
+                    "1 MB/s" => 1024,
+                    "5 MB/s" => 5 * 1024,
+                    "10 MB/s" => 10 * 1024,
+                    "25 MB/s" => 25 * 1024,
+                    _ => 0,
+                };
+                self.dl_speed_limit_kbs = kbs;
+                downloader::set_dl_speed_limit_kbs(kbs);
+                self.save_config();
+                Task::none()
+            }
+            Message::ToggleDlEmbedMetadata(enabled) => {
+                self.dl_embed_metadata = enabled;
+                self.save_config();
+                Task::none()
+            }
+            Message::ToggleDlEmbedSubs(enabled) => {
+                self.dl_embed_subs = enabled;
+                self.save_config();
+                Task::none()
+            }
+            Message::ConvPresetChanged(preset) => {
+                let norm = match preset.as_str() {
+                    "Balanced" | "balanced" => "balanced",
+                    "Small" | "small" => "small",
+                    _ => "lossless",
+                };
+                self.conv_preset = norm.to_string();
+                converter::sync_converter_settings(&self.conv_preset, self.conv_hw_accel);
+                self.save_config();
+                Task::none()
+            }
+            Message::ConvMaxConcurrentChanged(n) => {
+                let prev = self.conv_max_concurrent;
+                self.conv_max_concurrent = n.clamp(1, 4);
+                self.save_config();
+                if self.conv_max_concurrent > prev {
+                    converter::pump_converter_queue(&self.core);
+                }
+                Task::none()
+            }
+            Message::ToggleConvHwAccel(enabled) => {
+                self.conv_hw_accel = enabled;
+                converter::sync_converter_settings(&self.conv_preset, self.conv_hw_accel);
+                self.save_config();
+                Task::none()
+            }
+            Message::SettingsInstallAi(which) => {
+                if self.image_ws.is_busy() || self.image_ws.is_installing_ai() {
+                    return Task::none();
+                }
+                self.settings_open = false;
+                self.route = Route::Image;
+                self.save_config();
+                let target_tool = if which.contains("Upscale") {
+                    hustfy_lib::image_tools::ToolId::Upscale
+                } else {
+                    hustfy_lib::image_tools::ToolId::RemoveBg
+                };
+                let open_t = self
+                    .image_ws
+                    .update(ImageMessage::OpenTool(target_tool))
+                    .map(Message::Image);
+                let install_t = self
+                    .image_ws
+                    .update(ImageMessage::InstallAiModel(which))
+                    .map(Message::Image);
+                Task::batch([open_t, install_t])
+            }
+            Message::SettingsUninstallAi => {
+                if self.image_ws.is_busy() || self.image_ws.is_installing_ai() {
+                    return Task::none();
+                }
+                self.settings_open = false;
+                self.route = Route::Image;
+                self.save_config();
+                let open_t = self
+                    .image_ws
+                    .update(ImageMessage::OpenTool(hustfy_lib::image_tools::ToolId::RemoveBg))
+                    .map(Message::Image);
+                let un_t = self
+                    .image_ws
+                    .update(ImageMessage::UninstallAiModels)
+                    .map(Message::Image);
+                Task::batch([open_t, un_t])
+            }
+            Message::HandoffToConverter(path) => {
+                let p = std::path::Path::new(&path);
+                if !p.exists() {
+                    self.missing_paths.insert(path);
+                    return Task::none();
+                }
+                if !p.is_file() {
+                    return Task::none();
+                }
+                self.route = Route::Converter;
+                self.save_config();
+                let core = Arc::clone(&self.core);
+                let mut tasks = vec![Task::perform(
+                    converter::add_converter_files(core, vec![path]),
+                    |res| Message::ConverterFilesAdded {
+                        from_picker: false,
+                        res,
+                    },
+                )];
+                if self.engines.is_empty() && !self.engines_loading {
+                    self.engines_loading = true;
+                    self.engines_seq = self.engines_seq.wrapping_add(1);
+                    let seq = self.engines_seq;
+                    let core = Arc::clone(&self.core);
+                    tasks.push(Task::perform(
+                        converter::detect_engines_and_sync(core),
+                        move |res| Message::EnginesDetected { seq, res },
+                    ));
+                }
+                Task::batch(tasks)
+            }
+            Message::HandoffToImage(path) => {
+                let p = PathBuf::from(&path);
+                if !p.is_file() {
+                    self.missing_paths.insert(path);
+                    return Task::none();
+                }
+                self.route = Route::Image;
+                self.save_config();
+                self.image_ws.open_with_files(vec![p]).map(Message::Image)
+            }
             Message::EscapePressed => {
                 if self.signin_active {
                     return self.update(Message::CancelSignIn);
+                }
+                if self.settings_open {
+                    self.settings_open = false;
+                    return Task::none();
                 }
                 if self.cookie_modal_open {
                     self.cookie_modal_open = false;
@@ -1112,6 +1699,7 @@ impl App {
                 if self.route == Route::Image
                     && self.image_ws.has_active_tool()
                     && !self.image_ws.is_busy()
+                    && !self.image_ws.is_installing_ai()
                 {
                     return self.image_ws.update(ImageMessage::BackToHub).map(Message::Image);
                 }
@@ -1151,6 +1739,24 @@ impl App {
                 if self.signin_active || self.cookie_modal_open || self.dl_starting {
                     return Task::none();
                 }
+                if val != self.dl_url {
+                    if self.dl_inspecting {
+                        self.dl_inspect_seq = self.dl_inspect_seq.wrapping_add(1);
+                        self.dl_inspecting = false;
+                    }
+                    if self.dl_preview.is_some() {
+                        let cur_norm = downloader::normalize_download_url(&val).ok();
+                        let matches_prev = self
+                            .dl_preview
+                            .as_ref()
+                            .is_some_and(|p| cur_norm.as_deref() == Some(p.url.as_str()))
+                            || (!self.dl_preview_input_url.is_empty()
+                                && cur_norm.as_deref() == Some(self.dl_preview_input_url.as_str()));
+                        if !matches_prev {
+                            self.clear_download_preview();
+                        }
+                    }
+                }
                 self.dl_url = val;
                 Task::none()
             }
@@ -1165,23 +1771,121 @@ impl App {
                     return Task::none();
                 }
                 if let Some(raw) = opt {
+                    let multi = downloader::extract_all_url_tokens(&raw);
+                    if multi.len() >= 2 {
+                        if self.dl_inspecting {
+                            self.dl_inspect_seq = self.dl_inspect_seq.wrapping_add(1);
+                            self.dl_inspecting = false;
+                        }
+                        self.dl_url = multi.join(" ");
+                        self.clear_download_preview();
+                        self.dl_error = None;
+                        self.dl_error_url = None;
+                        return Task::none();
+                    }
                     let txt = downloader::extract_first_url_token(&raw);
                     if !txt.is_empty() {
-                        self.dl_url = txt;
-                        if !self.dl_inspecting {
-                            return self.update(Message::InspectDownloadUrl);
+                        if self.dl_inspecting {
+                            self.dl_inspect_seq = self.dl_inspect_seq.wrapping_add(1);
+                            self.dl_inspecting = false;
                         }
+                        self.dl_url = txt;
+                        return self.update(Message::InspectDownloadUrl);
                     }
                 }
+                Task::none()
+            }
+            Message::QueueMultiUrls => {
+                if self.signin_active || self.cookie_modal_open || self.dl_multi_queueing {
+                    return Task::none();
+                }
+                let urls = downloader::extract_all_url_tokens(&self.dl_url);
+                if urls.len() < 2 {
+                    return self.update(Message::InspectDownloadUrl);
+                }
+                self.dl_multi_queueing = true;
+                self.dl_multi_queue_input = self.dl_url.clone();
+                self.dl_error = None;
+                self.dl_error_url = None;
+                self.clear_download_preview();
+                let threads = self.dl_threads;
+                let core = Arc::clone(&self.core);
+                Task::perform(
+                    async move {
+                        let mut ok_count = 0usize;
+                        let mut err_count = 0usize;
+                        for url in urls {
+                            match downloader::inspect_download_url(Arc::clone(&core), url).await {
+                                Ok(preview) => {
+                                    let prim = downloader::primary_options_for_preview(&preview.kind)
+                                        .into_iter()
+                                        .next()
+                                        .unwrap_or_else(|| "Direct HTTP".into());
+                                    let out = downloader::output_options_for_preview(&preview.kind, &prim)
+                                        .into_iter()
+                                        .next()
+                                        .unwrap_or_default();
+                                    let fmt = downloader::compose_preview_format(&preview.kind, &prim, &out);
+                                    let pl = downloader::is_pure_playlist_url(&preview.url);
+                                    if downloader::start_download_from_preview(
+                                        Arc::clone(&core),
+                                        preview,
+                                        fmt,
+                                        pl,
+                                        threads,
+                                    )
+                                    .await
+                                    .is_ok()
+                                    {
+                                        ok_count += 1;
+                                    } else {
+                                        err_count += 1;
+                                    }
+                                }
+                                Err(_) => err_count += 1,
+                            }
+                        }
+                        (ok_count, err_count)
+                    },
+                    |(ok, err)| Message::MultiUrlsQueued(ok, err),
+                )
+            }
+            Message::MultiUrlsQueued(ok, err) => {
+                self.dl_multi_queueing = false;
+                if ok > 0 && self.dl_url == self.dl_multi_queue_input {
+                    self.dl_url.clear();
+                }
+                self.dl_multi_queue_input.clear();
+                if err > 0 {
+                    self.dl_error = Some(format!("Queued {} link(s); {} skipped or failed.", ok, err));
+                }
+                Task::none()
+            }
+            Message::PauseAllDownloads => {
+                downloader::pause_all_downloads(&self.core);
+                Task::none()
+            }
+            Message::ResumeAllDownloads => {
+                downloader::resume_all_downloads(&self.core);
+                Task::none()
+            }
+            Message::RetryFailedDownloads => {
+                downloader::retry_failed_downloads(&self.core);
                 Task::none()
             }
             Message::SubmitDownloadUrl => {
                 if self.signin_active || self.cookie_modal_open || self.dl_starting {
                     return Task::none();
                 }
+                if downloader::extract_all_url_tokens(&self.dl_url).len() >= 2 {
+                    return self.update(Message::QueueMultiUrls);
+                }
                 if let Some(preview) = &self.dl_preview {
                     let cur_norm = downloader::normalize_download_url(&self.dl_url).ok();
-                    if cur_norm.as_deref() == Some(preview.url.as_str()) {
+                    if cur_norm.as_deref() == Some(preview.url.as_str())
+                        || (!self.dl_preview_input_url.is_empty()
+                            && cur_norm.as_deref() == Some(self.dl_preview_input_url.as_str()))
+                    {
                         return self.update(Message::ConfirmDownload);
                     }
                 }
@@ -1229,71 +1933,33 @@ impl App {
                         self.clear_download_preview();
                         self.dl_playlist = downloader::is_pure_playlist_url(&preview.url);
                         let primary_opts = downloader::primary_options_for_preview(&preview.kind);
-                        self.dl_preview_format = primary_opts
-                            .into_iter()
-                            .next()
-                            .unwrap_or_else(|| "Direct HTTP".into());
+                        let is_media = matches!(preview.kind, LinkKind::Media { .. });
+                        self.dl_preview_format = if is_media
+                            && !self.dl_last_media_format.is_empty()
+                            && primary_opts.contains(&self.dl_last_media_format)
+                        {
+                            self.dl_last_media_format.clone()
+                        } else {
+                            primary_opts
+                                .into_iter()
+                                .next()
+                                .unwrap_or_else(|| "Direct HTTP".into())
+                        };
                         let out_opts = downloader::output_options_for_preview(
                             &preview.kind,
                             &self.dl_preview_format,
                         );
-                        self.dl_preview_output = out_opts.into_iter().next().unwrap_or_default();
-                        let thumb_task = match &preview.kind {
-                            LinkKind::ImageGallery { images, .. } if images.len() > 1 => {
-                                let cancel = Arc::new(AtomicBool::new(false));
-                                self.dl_thumb_cancel = Some(Arc::clone(&cancel));
-                                let seq = self.dl_preview_seq;
-                                self.dl_gallery_thumbs = (0..images.len())
-                                    .map(|i| {
-                                        if i < MAX_GALLERY_THUMBNAILS {
-                                            GalleryThumbState::Loading
-                                        } else {
-                                            GalleryThumbState::Failed
-                                        }
-                                    })
-                                    .collect();
-                                let sem = Arc::new(tokio::sync::Semaphore::new(4));
-                                let tasks: Vec<Task<Message>> = images
-                                    .iter()
-                                    .take(MAX_GALLERY_THUMBNAILS)
-                                    .enumerate()
-                                    .map(|(idx, img)| {
-                                        let client = self.core.download_client.clone();
-                                        let url = img
-                                            .thumb_url
-                                            .clone()
-                                            .unwrap_or_else(|| img.url.clone());
-                                        let referer = img.referer.clone();
-                                        let cancel_c = Arc::clone(&cancel);
-                                        let sem_c = Arc::clone(&sem);
-                                        Task::perform(
-                                            async move {
-                                                if cancel_c.load(Ordering::Acquire) {
-                                                    return Err("Cancelled".into());
-                                                }
-                                                let Ok(_permit) = sem_c.acquire_owned().await else {
-                                                    return Err("Cancelled".into());
-                                                };
-                                                if cancel_c.load(Ordering::Acquire) {
-                                                    return Err("Cancelled".into());
-                                                }
-                                                downloader::fetch_gallery_thumbnail(
-                                                    client, url, referer, cancel_c,
-                                                )
-                                                .await
-                                            },
-                                            move |result| Message::GalleryThumbLoaded {
-                                                seq,
-                                                index: idx,
-                                                result,
-                                            },
-                                        )
-                                    })
-                                    .collect();
-                                Task::batch(tasks)
-                            }
-                            _ => Task::none(),
+                        self.dl_preview_output = if is_media
+                            && !self.dl_last_media_quality.is_empty()
+                            && out_opts.contains(&self.dl_last_media_quality)
+                        {
+                            self.dl_last_media_quality.clone()
+                        } else {
+                            out_opts.into_iter().next().unwrap_or_default()
                         };
+                        self.dl_preview_input_url =
+                            downloader::normalize_download_url(&url).unwrap_or(url);
+                        let thumb_task = self.spawn_gallery_thumbs(&preview);
                         self.dl_preview = Some(preview);
                         thumb_task
                     }
@@ -1307,7 +1973,9 @@ impl App {
             }
             Message::PreviewFormatChanged(fmt) => {
                 self.dl_preview_format = fmt;
+                let mut remember = false;
                 if let Some(ref preview) = self.dl_preview {
+                    remember = matches!(preview.kind, LinkKind::Media { .. });
                     let opts = downloader::output_options_for_preview(
                         &preview.kind,
                         &self.dl_preview_format,
@@ -1318,10 +1986,23 @@ impl App {
                 } else {
                     self.dl_preview_output.clear();
                 }
+                if remember {
+                    self.dl_last_media_format = self.dl_preview_format.clone();
+                    self.dl_last_media_quality = self.dl_preview_output.clone();
+                    self.save_config();
+                }
                 Task::none()
             }
             Message::PreviewOutputChanged(out) => {
                 self.dl_preview_output = out;
+                if matches!(
+                    self.dl_preview.as_ref().map(|p| &p.kind),
+                    Some(LinkKind::Media { .. })
+                ) {
+                    self.dl_last_media_format = self.dl_preview_format.clone();
+                    self.dl_last_media_quality = self.dl_preview_output.clone();
+                    self.save_config();
+                }
                 Task::none()
             }
             Message::DownloadThreadsChanged(label) => {
@@ -1406,7 +2087,7 @@ impl App {
                 }
             }
             Message::GalleryThumbLoaded { seq, index, result } => {
-                if seq != self.dl_preview_seq {
+                if seq != self.dl_thumb_seq {
                     return Task::none();
                 }
                 if let Some(slot) = self.dl_gallery_thumbs.get_mut(index) {
@@ -1486,7 +2167,9 @@ impl App {
                         }
                     }
                     Err(e) => {
-                        self.dl_error = Some(e);
+                        if seq == self.dl_preview_seq {
+                            self.dl_error = Some(e);
+                        }
                     }
                 }
                 Task::none()
@@ -1533,7 +2216,12 @@ impl App {
             }
             Message::ClearDoneDownloads => {
                 downloader::clear_done_downloads(&self.core);
-                self.downloads.retain(|d| d.status != "done");
+                let live_ids: HashSet<String> =
+                    hustfy_lib::state::lock_unpoison(&self.core.downloads)
+                        .iter()
+                        .map(|d| d.id.clone())
+                        .collect();
+                self.downloads.retain(|d| live_ids.contains(&d.id));
                 Task::none()
             }
             Message::SetDownloadFilter(f) => {
@@ -1541,6 +2229,10 @@ impl App {
                 Task::none()
             }
             Message::PickDownloadDir => {
+                if self.dir_picking {
+                    return Task::none();
+                }
+                self.dir_picking = true;
                 let core = Arc::clone(&self.core);
                 Task::perform(
                     downloader::pick_download_dir(core),
@@ -1548,9 +2240,10 @@ impl App {
                 )
             }
             Message::OpenSignIn(target_url) => {
-                if self.signin_active || self.cookie_modal_open || self.cookie_op_busy {
+                if self.signin_active || self.cookie_op_busy {
                     return Task::none();
                 }
+                self.cookie_modal_open = false;
                 let trimmed = target_url.trim().to_string();
                 self.signin_active = true;
                 self.signin_target_url = Some(trimmed.clone());
@@ -1590,8 +2283,7 @@ impl App {
                     )
                 };
                 match res {
-                    Ok(downloader::SignInOutcome::Saved { path, .. }) => {
-                        self.cookies_file = Some(path);
+                    Ok(downloader::SignInOutcome::Saved { .. }) => {
                         self.dl_error = None;
                         self.dl_error_url = None;
                         let refresh_sites = make_refresh(self);
@@ -1607,10 +2299,6 @@ impl App {
                             ]);
                         }
                         refresh_sites
-                    }
-                    Ok(downloader::SignInOutcome::SignedOut) => {
-                        self.cookies_file = None;
-                        make_refresh(self)
                     }
                     Ok(downloader::SignInOutcome::Closed) => Task::none(),
                     Err(e) => {
@@ -1650,9 +2338,6 @@ impl App {
                 }
                 self.cookie_op_busy = false;
                 self.signed_in_sites = sites;
-                self.cookies_file = hustfy_lib::state::lock_unpoison(&self.core.config)
-                    .cookies_file
-                    .clone();
                 Task::none()
             }
             Message::SignOutSite(key) => {
@@ -1693,6 +2378,7 @@ impl App {
                 )
             }
             Message::DownloadDirPicked(res) => {
+                self.dir_picking = false;
                 match res {
                     Ok(Some(dir)) => {
                         self.download_dir = dir;
@@ -1730,6 +2416,7 @@ impl App {
                 if seq != self.engines_seq {
                     return Task::none();
                 }
+                self.engines_loading = false;
                 match res {
                     Ok((list, synced_jobs)) => {
                         self.engines = list;
@@ -1751,6 +2438,11 @@ impl App {
             Message::InstallEngine(name) => {
                 if self.installing_tool.is_some() {
                     return Task::none();
+                }
+                if self.settings_open {
+                    self.settings_open = false;
+                    self.route = Route::Converter;
+                    self.save_config();
                 }
                 let canonical = if name == "Office" {
                     "LibreOffice".to_string()
@@ -1816,22 +2508,41 @@ impl App {
                         if !report.added.is_empty() {
                             self.conv_error = None;
                         }
+                        if !from_picker {
+                            let in_burst = self
+                                .conv_drop_last_at
+                                .is_some_and(|t| t.elapsed() < Duration::from_secs(2));
+                            if !in_burst {
+                                self.conv_drop_dups = 0;
+                                self.conv_drop_unsupported = 0;
+                                self.conv_drop_cap = false;
+                            }
+                            self.conv_drop_last_at = Some(std::time::Instant::now());
+                            self.conv_drop_dups += report.skipped_duplicates;
+                            self.conv_drop_unsupported += report.skipped_unsupported;
+                            self.conv_drop_cap |= report.hit_cap;
+                        } else {
+                            self.conv_drop_dups = report.skipped_duplicates;
+                            self.conv_drop_unsupported = report.skipped_unsupported;
+                            self.conv_drop_cap = report.hit_cap;
+                            self.conv_drop_last_at = None;
+                        }
                         let mut notes = Vec::new();
-                        if report.skipped_duplicates > 0 {
+                        if self.conv_drop_dups > 0 {
                             notes.push(format!(
                                 "{} duplicate{} skipped",
-                                report.skipped_duplicates,
-                                if report.skipped_duplicates == 1 { "" } else { "s" }
+                                self.conv_drop_dups,
+                                if self.conv_drop_dups == 1 { "" } else { "s" }
                             ));
                         }
-                        if report.skipped_unsupported > 0 {
+                        if self.conv_drop_unsupported > 0 {
                             notes.push(format!(
                                 "{} unsupported skipped",
-                                report.skipped_unsupported
+                                self.conv_drop_unsupported
                             ));
                         }
-                        if report.hit_cap {
-                            notes.push("max 200 files per batch".into());
+                        if self.conv_drop_cap {
+                            notes.push(format!("max {} files per batch", converter::MAX_DROP_FILES));
                         }
                         if from_picker || !notes.is_empty() {
                             self.conv_drop_note = (!notes.is_empty()).then(|| notes.join(" · "));
@@ -1943,6 +2654,95 @@ impl App {
                         .map(|j| j.id.clone())
                         .collect();
                 self.jobs.retain(|j| live_ids.contains(&j.id));
+                Task::none()
+            }
+            Message::ClearAllConverterJobs => {
+                self.conv_drop_note = None;
+                converter::clear_all_converter_jobs(&self.core);
+                self.jobs.clear();
+                Task::none()
+            }
+            Message::CancelAllConverterJobs => {
+                converter::cancel_all_conversions(&self.core);
+                Task::none()
+            }
+            Message::RetryFailedConverterJobs => {
+                let core = Arc::clone(&self.core);
+                Task::perform(
+                    converter::retry_failed_converter_jobs(core),
+                    Message::RetryFailedConverterStarted,
+                )
+            }
+            Message::RetryFailedConverterStarted(res) => {
+                if let Err(e) = res {
+                    self.conv_error = Some(e);
+                }
+                Task::none()
+            }
+            Message::SetConverterJobSvgPreset { id, preset } => {
+                let detail = self
+                    .jobs
+                    .iter()
+                    .find(|j| j.id == id)
+                    .and_then(|j| j.svg_detail);
+                let ico_pack = self
+                    .jobs
+                    .iter()
+                    .find(|j| j.id == id)
+                    .is_some_and(|j| j.ico_web_pack);
+                if let Some(updated) = converter::set_converter_job_options(
+                    &self.core,
+                    &id,
+                    Some(preset),
+                    detail,
+                    ico_pack,
+                ) {
+                    self.upsert_job(updated);
+                }
+                Task::none()
+            }
+            Message::SetConverterJobSvgDetail { id, detail } => {
+                let preset = self
+                    .jobs
+                    .iter()
+                    .find(|j| j.id == id)
+                    .and_then(|j| j.svg_preset.clone());
+                let ico_pack = self
+                    .jobs
+                    .iter()
+                    .find(|j| j.id == id)
+                    .is_some_and(|j| j.ico_web_pack);
+                if let Some(updated) = converter::set_converter_job_options(
+                    &self.core,
+                    &id,
+                    preset,
+                    Some(detail),
+                    ico_pack,
+                ) {
+                    self.upsert_job(updated);
+                }
+                Task::none()
+            }
+            Message::ToggleConverterJobIcoPack { id, pack } => {
+                let preset = self
+                    .jobs
+                    .iter()
+                    .find(|j| j.id == id)
+                    .and_then(|j| j.svg_preset.clone());
+                let detail = self
+                    .jobs
+                    .iter()
+                    .find(|j| j.id == id)
+                    .and_then(|j| j.svg_detail);
+                if let Some(updated) = converter::set_converter_job_options(
+                    &self.core,
+                    &id,
+                    preset,
+                    detail,
+                    pack,
+                ) {
+                    self.upsert_job(updated);
+                }
                 Task::none()
             }
 
@@ -2104,25 +2904,49 @@ impl App {
                 };
                 self.update_confirm_active = false;
                 self.update_installing = Some(0.0);
+                self.update_cancelling = false;
+                self.update_seq = self.update_seq.wrapping_add(1);
+                let seq = self.update_seq;
                 self.update_error = None;
                 let core = Arc::clone(&self.core);
+                let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+                self.update_cancel_tx = Some(cancel_tx.clone());
                 Task::perform(
-                    updater::download_and_launch_update(core, info),
-                    Message::UpdateLaunched,
+                    updater::download_and_launch_update_with_cancel(core, info, cancel_tx, cancel_rx),
+                    move |res| Message::UpdateLaunched { seq, res },
                 )
+            }
+            Message::CancelUpdateDownload => {
+                if self.update_installing.is_some() && !self.update_cancelling {
+                    self.update_cancelling = true;
+                    if let Some(tx) = self.update_cancel_tx.as_ref() {
+                        let _ = tx.send(true);
+                    }
+                    updater::cancel_update_download();
+                }
+                Task::none()
             }
             Message::CancelConvertJob(id) => {
                 converter::cancel_convert_job(&self.core, &id);
                 Task::none()
             }
-            Message::UpdateLaunched(res) => match res {
-                Ok(_) => self.begin_graceful_exit(),
-                Err(e) => {
-                    self.update_installing = None;
-                    self.update_error = Some(e);
-                    Task::none()
+            Message::UpdateLaunched { seq, res } => {
+                if seq != self.update_seq {
+                    return Task::none();
                 }
-            },
+                self.update_cancel_tx = None;
+                self.update_cancelling = false;
+                match res {
+                    Ok(_) => self.begin_graceful_exit(),
+                    Err(e) => {
+                        self.update_installing = None;
+                        if e != "Cancelled" {
+                            self.update_error = Some(e);
+                        }
+                        Task::none()
+                    }
+                }
+            }
         }
     }
 
@@ -2261,10 +3085,337 @@ impl App {
                 );
             }
 
+            let quick_sites = [
+                ("Pixiv", "https://www.pixiv.net/"),
+                ("X / Twitter", "https://x.com/"),
+                ("TikTok", "https://www.tiktok.com/"),
+                ("Instagram", "https://www.instagram.com/"),
+                ("Reddit", "https://www.reddit.com/"),
+                ("YouTube", "https://www.youtube.com/"),
+                ("Google Drive", "https://drive.google.com/"),
+            ];
+            let mut site_pills = row![].spacing(6).align_y(Alignment::Center);
+            for (label, url) in quick_sites {
+                let u = url.to_string();
+                site_pills = site_pills.push(
+                    button(text(label).size(11.0))
+                        .on_press_maybe((!self.signin_active).then_some(Message::OpenSignIn(u)))
+                        .padding(Padding::from([4, 9]))
+                        .style(theme::secondary_btn_style(p)),
+                );
+            }
+            modal_col = modal_col
+                .push(text("Sign in to…").size(11.5).color(p.muted))
+                .push(site_pills.wrap().vertical_spacing(6));
+
             let dialog = opaque(
                 mouse_area(
                     container(modal_col)
-                        .width(Length::Fixed(380.0))
+                        .width(Length::Fixed(400.0))
+                        .padding(Padding::from([16, 18]))
+                        .style(theme::card_style(p)),
+                )
+                .on_press(Message::Noop),
+            );
+            let centered = container(dialog)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .center_x(Length::Fill)
+                .center_y(Length::Fill);
+
+            stack![blocked_base, scrim, centered]
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into()
+        } else if self.settings_open {
+            let blocked_base = Element::from(base_layout).map(|_| Message::Noop);
+            let scrim = opaque(
+                mouse_area(
+                    container(space::horizontal())
+                        .width(Length::Fill)
+                        .height(Length::Fill)
+                        .style(theme::modal_scrim_style()),
+                )
+                .on_press(Message::CloseSettings),
+            );
+
+            let speed_label = match self.dl_speed_limit_kbs {
+                1024 => "1 MB/s",
+                5120 => "5 MB/s",
+                10240 => "10 MB/s",
+                25600 => "25 MB/s",
+                _ => "Unlimited",
+            };
+            let speed_opts: Vec<String> = ["Unlimited", "1 MB/s", "5 MB/s", "10 MB/s", "25 MB/s"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect();
+            let dl_conc_opts: Vec<u8> = (1..=6).collect();
+            let conv_conc_opts: Vec<u8> = (1..=4).collect();
+            let preset_opts: Vec<String> = ["Lossless", "Balanced", "Small"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect();
+            let cur_preset = match self.conv_preset.as_str() {
+                "balanced" => "Balanced",
+                "small" => "Small",
+                _ => "Lossless",
+            };
+
+            let mut s_col = Column::new().spacing(12).width(Length::Fill);
+            // General
+            s_col = s_col.push(text("General").size(12.5).color(p.text));
+            s_col = s_col.push(
+                checkbox(self.start_with_windows)
+                    .label("Start with Windows (minimized to tray)")
+                    .on_toggle(Message::ToggleStartWithWindows)
+                    .style(theme::checkbox_style(p))
+                    .text_size(12.0),
+            );
+            s_col = s_col.push(
+                checkbox(self.close_to_tray)
+                    .label("Close button hides to system tray")
+                    .on_toggle(Message::ToggleCloseToTray)
+                    .style(theme::checkbox_style(p))
+                    .text_size(12.0),
+            );
+            s_col = s_col.push(
+                checkbox(self.save_next_to_source)
+                    .label("Save converted/edited files next to source")
+                    .on_toggle(Message::ToggleSaveNextToSource)
+                    .style(theme::checkbox_style(p))
+                    .text_size(12.0),
+            );
+            s_col = s_col.push(
+                row![
+                    text(self.download_dir.as_str())
+                        .size(11.0)
+                        .color(p.muted)
+                        .width(Length::Fill),
+                    button(text("Change folder").size(11.5))
+                        .on_press_maybe((!self.dir_picking).then_some(Message::PickDownloadDir))
+                        .padding(Padding::from([5, 10]))
+                        .style(theme::secondary_btn_style(p)),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            );
+
+            // Downloads
+            s_col = s_col.push(container(space::horizontal()).height(1).width(Length::Fill).style(theme::divider_style(p)));
+            s_col = s_col.push(text("Downloads").size(12.5).color(p.text));
+            s_col = s_col.push(
+                row![
+                    text("Max concurrent").size(12.0).color(p.muted).width(Length::Fill),
+                    pick_list(
+                        dl_conc_opts,
+                        Some(self.dl_max_concurrent.clamp(1, 6)),
+                        Message::DlMaxConcurrentChanged,
+                    )
+                    .text_size(12.0)
+                    .padding(Padding::from([4, 10]))
+                    .width(72)
+                    .style(theme::pick_style(p))
+                    .menu_style(theme::menu_style(p)),
+                ]
+                .align_y(Alignment::Center),
+            );
+            s_col = s_col.push(
+                row![
+                    text("Speed limit").size(12.0).color(p.muted).width(Length::Fill),
+                    pick_list(
+                        speed_opts,
+                        Some(speed_label.to_string()),
+                        Message::DlSpeedLimitChanged,
+                    )
+                    .text_size(12.0)
+                    .padding(Padding::from([4, 10]))
+                    .width(120)
+                    .style(theme::pick_style(p))
+                    .menu_style(theme::menu_style(p)),
+                ]
+                .align_y(Alignment::Center),
+            );
+            s_col = s_col.push(
+                checkbox(self.dl_embed_metadata)
+                    .label("Embed metadata & thumbnail (yt-dlp + FFmpeg)")
+                    .on_toggle(Message::ToggleDlEmbedMetadata)
+                    .style(theme::checkbox_style(p))
+                    .text_size(12.0),
+            );
+            s_col = s_col.push(
+                checkbox(self.dl_embed_subs)
+                    .label("Embed EN/VI subtitles when available")
+                    .on_toggle(Message::ToggleDlEmbedSubs)
+                    .style(theme::checkbox_style(p))
+                    .text_size(12.0),
+            );
+
+            // Converter
+            s_col = s_col.push(container(space::horizontal()).height(1).width(Length::Fill).style(theme::divider_style(p)));
+            s_col = s_col.push(text("Converter").size(12.5).color(p.text));
+            s_col = s_col.push(
+                row![
+                    text("Quality preset").size(12.0).color(p.muted).width(Length::Fill),
+                    pick_list(
+                        preset_opts,
+                        Some(cur_preset.to_string()),
+                        Message::ConvPresetChanged,
+                    )
+                    .text_size(12.0)
+                    .padding(Padding::from([4, 10]))
+                    .width(120)
+                    .style(theme::pick_style(p))
+                    .menu_style(theme::menu_style(p)),
+                ]
+                .align_y(Alignment::Center),
+            );
+            s_col = s_col.push(
+                row![
+                    text("Max concurrent").size(12.0).color(p.muted).width(Length::Fill),
+                    pick_list(
+                        conv_conc_opts,
+                        Some(self.conv_max_concurrent.clamp(1, 4)),
+                        Message::ConvMaxConcurrentChanged,
+                    )
+                    .text_size(12.0)
+                    .padding(Padding::from([4, 10]))
+                    .width(72)
+                    .style(theme::pick_style(p))
+                    .menu_style(theme::menu_style(p)),
+                ]
+                .align_y(Alignment::Center),
+            );
+            s_col = s_col.push(
+                checkbox(self.conv_hw_accel)
+                    .label("Use GPU H.264 acceleration (auto CPU fallback)")
+                    .on_toggle(Message::ToggleConvHwAccel)
+                    .style(theme::checkbox_style(p))
+                    .text_size(12.0),
+            );
+
+            // Engines & Storage
+            s_col = s_col.push(container(space::horizontal()).height(1).width(Length::Fill).style(theme::divider_style(p)));
+            s_col = s_col.push(text("Engines & Storage").size(12.5).color(p.text));
+            if self.settings_sizes.is_empty() {
+                s_col = s_col.push(text("Measuring disk usage...").size(11.5).color(p.muted));
+            } else {
+                let ai_action_ok =
+                    !self.image_ws.is_installing_ai() && !self.image_ws.is_busy();
+                for (name, status, sz) in &self.settings_sizes {
+                    let installed = status == "Installed";
+                    let mut erow = row![
+                        text(name.as_str()).size(12.0).color(p.text).width(Length::Fill),
+                        text(if *sz > 0 {
+                            format!("{} · {}", status, format_bytes(*sz))
+                        } else {
+                            status.clone()
+                        })
+                        .size(11.0)
+                        .color(if installed { p.success } else { p.muted }),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center);
+                    match name.as_str() {
+                        "LibreOffice" => {
+                            erow = erow.push(
+                                button(text(if installed { "Repair" } else { "Install" }).size(10.5))
+                                    .on_press_maybe(
+                                        self.installing_tool
+                                            .is_none()
+                                            .then(|| Message::InstallEngine("LibreOffice".into())),
+                                    )
+                                    .padding(Padding::from([3, 8]))
+                                    .style(theme::secondary_btn_style(p)),
+                            );
+                        }
+                        "FFmpeg" => {
+                            erow = erow.push(
+                                button(text(if installed { "Repair" } else { "Install" }).size(10.5))
+                                    .on_press_maybe(
+                                        self.installing_tool
+                                            .is_none()
+                                            .then(|| Message::InstallEngine("FFmpeg".into())),
+                                    )
+                                    .padding(Padding::from([3, 8]))
+                                    .style(theme::secondary_btn_style(p)),
+                            );
+                        }
+                        "Remove BG AI" => {
+                            erow = erow.push(
+                                button(text(if installed { "Repair" } else { "Install" }).size(10.5))
+                                    .on_press_maybe(ai_action_ok.then(|| {
+                                        Message::SettingsInstallAi(if installed {
+                                            "Repair Remove Background".into()
+                                        } else {
+                                            "Remove Background".into()
+                                        })
+                                    }))
+                                    .padding(Padding::from([3, 8]))
+                                    .style(theme::secondary_btn_style(p)),
+                            );
+                        }
+                        "Upscale AI" => {
+                            erow = erow.push(
+                                button(text(if installed { "Repair" } else { "Install" }).size(10.5))
+                                    .on_press_maybe(ai_action_ok.then(|| {
+                                        Message::SettingsInstallAi("Upscale AI".into())
+                                    }))
+                                    .padding(Padding::from([3, 8]))
+                                    .style(theme::secondary_btn_style(p)),
+                            );
+                        }
+                        _ => {}
+                    }
+                    s_col = s_col.push(erow);
+                }
+                let has_ai = self
+                    .settings_sizes
+                    .iter()
+                    .any(|(n, _, sz)| (n == "Remove BG AI" || n == "Upscale AI") && *sz > 0);
+                if has_ai {
+                    s_col = s_col.push(
+                        row![
+                            space::horizontal(),
+                            button(text("Uninstall AI Models").size(11.0).color(p.error_fg))
+                                .on_press_maybe(
+                                    ai_action_ok.then_some(Message::SettingsUninstallAi),
+                                )
+                                .padding(Padding::from([4, 10]))
+                                .style(theme::secondary_btn_style(p)),
+                        ]
+                        .width(Length::Fill),
+                    );
+                }
+            }
+
+            let modal_col = column![
+                row![
+                    icons::settings(15.0, p.text),
+                    text("Settings").size(14.5).color(p.text).width(Length::Fill),
+                    button(icons::close(12.0, p.muted))
+                        .on_press(Message::CloseSettings)
+                        .padding(Padding::from([4, 6]))
+                        .style(theme::ghost_btn_style(p)),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+                container(
+                    scrollable(s_col)
+                        .height(Length::Shrink)
+                        .direction(theme::hidden_scroll_dir())
+                        .style(theme::scroll_style(p)),
+                )
+                .max_height((self.viewport_height - 140.0).clamp(240.0, 520.0))
+                .width(Length::Fill),
+            ]
+            .spacing(12)
+            .width(Length::Fill);
+
+            let dialog = opaque(
+                mouse_area(
+                    container(modal_col)
+                        .width(Length::Fixed(460.0))
                         .padding(Padding::from([16, 18]))
                         .style(theme::card_style(p)),
                 )
@@ -2380,6 +3531,16 @@ impl App {
             tooltip::Position::Bottom,
         );
 
+        let settings_icon_btn = icon_tooltip(
+            button(icons::settings(14.0, p.muted))
+                .on_press(Message::OpenSettings)
+                .padding(Padding::from([5, 5]))
+                .style(theme::ghost_btn_style(p)),
+            "Settings",
+            p,
+            tooltip::Position::Bottom,
+        );
+
         let top_bar = row![
             text("WORKSPACE").size(11.5).color(p.muted),
             space::horizontal(),
@@ -2387,8 +3548,9 @@ impl App {
             update_icon_btn,
             folder_icon_btn,
             cookie_icon_btn,
+            settings_icon_btn,
         ]
-        .spacing(2)
+        .spacing(1)
         .align_y(Alignment::Center);
 
         fn nav_item<'a>(
@@ -2409,7 +3571,7 @@ impl App {
                 content = content.push(space::horizontal()).push(
                     container(text(n.to_string()).size(11).color(p.muted))
                         .padding(Padding::from([1, 6]))
-                        .style(theme::pill_style(p, false)),
+                        .style(theme::pill_style(p)),
                 );
             }
 
@@ -2485,9 +3647,21 @@ impl App {
         if let Some(pct) = self.update_installing {
             col = col.push(
                 column![
-                    text(format!("Updating... {:.0}%", pct.clamp(0.0, 100.0)))
+                    row![
+                        text(if self.update_cancelling {
+                            "Cancelling...".into()
+                        } else {
+                            format!("Updating... {:.0}%", pct.clamp(0.0, 100.0))
+                        })
                         .size(11.0)
-                        .color(p.muted),
+                        .color(p.muted)
+                        .width(Length::Fill),
+                        button(text("Cancel").size(10.5))
+                            .on_press_maybe((!self.update_cancelling).then_some(Message::CancelUpdateDownload))
+                            .padding(Padding::from([2, 6]))
+                            .style(theme::ghost_btn_style(p)),
+                    ]
+                    .align_y(Alignment::Center),
                     progress_bar(0.0..=100.0, pct.clamp(0.0, 100.0))
                         .girth(4.0)
                         .style(theme::progress_style(p)),
@@ -2632,6 +3806,36 @@ impl App {
         let mut content = Column::new().spacing(14).width(Length::Fill);
         content = content.push(input_bar);
 
+        let multi_count = downloader::extract_all_url_tokens(&self.dl_url).len();
+        if multi_count >= 2 {
+            content = content.push(
+                container(
+                    row![
+                        text(format!("{} links detected", multi_count))
+                            .size(12.0)
+                            .color(p.text)
+                            .width(Length::Fill),
+                        button(
+                            text(if self.dl_multi_queueing {
+                                "Queueing..."
+                            } else {
+                                "Queue all"
+                            })
+                            .size(12.0),
+                        )
+                        .on_press_maybe((!self.dl_multi_queueing).then_some(Message::QueueMultiUrls))
+                        .padding(Padding::from([5, 12]))
+                        .style(theme::primary_btn_style(p)),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                )
+                .padding(Padding::from([8, 12]))
+                .width(Length::Fill)
+                .style(theme::card_style(p)),
+            );
+        }
+
         if let Some(preview) = &self.dl_preview {
             content = content.push(self.view_download_preview(preview, p, content_w));
         }
@@ -2707,8 +3911,34 @@ impl App {
         .spacing(6)
         .align_y(Alignment::Center);
 
+        let paused_count = self.downloads.iter().filter(|d| d.status == "paused").count();
+        let error_count = self.downloads.iter().filter(|d| d.status == "error").count();
         if active_count > 0 && total_speed > 1.0 {
             filters = filters.push(text(format_speed(total_speed)).size(11.5).color(p.muted));
+        }
+        if active_count > 0 || self.downloads.iter().any(|d| d.status == "queued") {
+            filters = filters.push(
+                button(text("Pause all").size(11.5))
+                    .on_press(Message::PauseAllDownloads)
+                    .padding(Padding::from([5, 9]))
+                    .style(theme::ghost_btn_style(p)),
+            );
+        }
+        if paused_count > 0 {
+            filters = filters.push(
+                button(text("Resume all").size(11.5))
+                    .on_press(Message::ResumeAllDownloads)
+                    .padding(Padding::from([5, 9]))
+                    .style(theme::ghost_btn_style(p)),
+            );
+        }
+        if error_count > 0 {
+            filters = filters.push(
+                button(text("Retry failed").size(11.5))
+                    .on_press(Message::RetryFailedDownloads)
+                    .padding(Padding::from([5, 9]))
+                    .style(theme::ghost_btn_style(p)),
+            );
         }
         filters = filters.push(
             button(text("Clear completed").size(12.0))
@@ -3240,6 +4470,29 @@ impl App {
                 ));
             }
             "done" if !item.file_path.is_empty() => {
+                let is_file = std::path::Path::new(&item.file_path).is_file();
+                if is_file && Self::is_image_handoff_path(&item.file_path) {
+                    actions = actions.push(icon_tooltip(
+                        button(text("Edit").size(11.0))
+                            .on_press(Message::HandoffToImage(item.file_path.clone()))
+                            .padding(Padding::from([5, 8]))
+                            .style(theme::secondary_btn_style(p)),
+                        "Open in Image tools",
+                        p,
+                        tooltip::Position::Top,
+                    ));
+                }
+                if is_file {
+                    actions = actions.push(icon_tooltip(
+                        button(text("Convert").size(11.0))
+                            .on_press(Message::HandoffToConverter(item.file_path.clone()))
+                            .padding(Padding::from([5, 8]))
+                            .style(theme::secondary_btn_style(p)),
+                        "Send to Convert",
+                        p,
+                        tooltip::Position::Top,
+                    ));
+                }
                 actions = actions.push(icon_tooltip(
                     button(icons::folder(14.0, p.text))
                         .on_press(Message::OpenPath(item.file_path.clone()))
@@ -3489,7 +4742,10 @@ impl App {
         .color(p.muted)]
         .spacing(8)
         .align_y(Alignment::Center);
-        summary_bar = summary_bar.push(space::horizontal());
+        let wide_summary = content_w >= 860.0;
+        if wide_summary {
+            summary_bar = summary_bar.push(space::horizontal());
+        }
         if !batch_targets.is_empty() {
             summary_bar = summary_bar.push(
                 pick_list(batch_targets, None::<String>, |upper| {
@@ -3503,11 +4759,60 @@ impl App {
                 .menu_style(theme::menu_style(p)),
             );
         }
+        let conv_active_count = self
+            .jobs
+            .iter()
+            .filter(|j| matches!(j.status.as_str(), "converting" | "queued"))
+            .count();
+        let conv_error_count = self.jobs.iter().filter(|j| j.status == "error").count();
+        let preset_opts: Vec<String> = ["Lossless", "Balanced", "Small"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let cur_preset = match self.conv_preset.as_str() {
+            "balanced" => "Balanced",
+            "small" => "Small",
+            _ => "Lossless",
+        };
+        summary_bar = summary_bar.push(
+            pick_list(
+                preset_opts,
+                Some(cur_preset.to_string()),
+                Message::ConvPresetChanged,
+            )
+            .text_size(11.5)
+            .padding(Padding::from([5, 9]))
+            .width(98)
+            .style(theme::pick_style(p))
+            .menu_style(theme::menu_style(p)),
+        );
+        if conv_active_count > 0 {
+            summary_bar = summary_bar.push(
+                button(text("Cancel all").size(11.5))
+                    .on_press(Message::CancelAllConverterJobs)
+                    .padding(Padding::from([6, 9]))
+                    .style(theme::ghost_btn_style(p)),
+            );
+        }
+        if conv_error_count > 0 {
+            summary_bar = summary_bar.push(
+                button(text("Retry failed").size(11.5))
+                    .on_press(Message::RetryFailedConverterJobs)
+                    .padding(Padding::from([6, 9]))
+                    .style(theme::ghost_btn_style(p)),
+            );
+        }
         summary_bar = summary_bar
             .push(
                 button(text("Clear done").size(12.0))
                     .on_press_maybe((done_count > 0).then_some(Message::ClearDoneConverterJobs))
                     .padding(Padding::from([6, 10]))
+                    .style(theme::ghost_btn_style(p)),
+            )
+            .push(
+                button(text("Clear all").size(11.5))
+                    .on_press_maybe((!self.jobs.is_empty()).then_some(Message::ClearAllConverterJobs))
+                    .padding(Padding::from([6, 9]))
                     .style(theme::ghost_btn_style(p)),
             )
             .push(
@@ -3547,7 +4852,11 @@ impl App {
             );
         }
 
-        content = content.push(summary_bar);
+        if wide_summary {
+            content = content.push(summary_bar);
+        } else {
+            content = content.push(summary_bar.wrap().vertical_spacing(6));
+        }
         if let Some(note) = &self.conv_drop_note {
             content = content.push(text(note.as_str()).size(11.5).color(p.muted));
         }
@@ -3611,11 +4920,7 @@ impl App {
             let note = row![
                 space::horizontal(),
                 button(text(hint).size(11.0).color(p.muted))
-                    .on_press_maybe(
-                        self.installing_tool
-                            .is_none()
-                            .then(|| Message::InstallEngine("Office".into())),
-                    )
+                    .on_press(Message::InstallEngine("Office".into()))
                     .padding(Padding::from([3, 8]))
                     .style(theme::ghost_btn_style(p)),
             ]
@@ -3678,21 +4983,33 @@ impl App {
             .spacing(8)
             .align_y(Alignment::Center)
             .into(),
-            "done" if !job.output_path.is_empty() => row![
-                text("Done").size(12.0).color(p.success),
-                icon_tooltip(
-                    button(icons::folder(14.0, p.text))
-                        .on_press(Message::OpenPath(job.output_path.clone()))
-                        .padding(Padding::from([6, 9]))
-                        .style(theme::secondary_btn_style(p)),
-                    "Open file location",
-                    p,
-                    tooltip::Position::Top,
-                ),
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center)
-            .into(),
+            "done" if !job.output_path.is_empty() => {
+                let mut done_row = row![text("Done").size(12.0).color(p.success)]
+                    .spacing(6)
+                    .align_y(Alignment::Center);
+                if Self::is_image_handoff_path(&job.output_path) {
+                    done_row = done_row.push(icon_tooltip(
+                        button(text("Edit").size(11.0))
+                            .on_press(Message::HandoffToImage(job.output_path.clone()))
+                            .padding(Padding::from([5, 8]))
+                            .style(theme::secondary_btn_style(p)),
+                        "Open in Image tools",
+                        p,
+                        tooltip::Position::Top,
+                    ));
+                }
+                done_row
+                    .push(icon_tooltip(
+                        button(icons::folder(14.0, p.text))
+                            .on_press(Message::OpenPath(job.output_path.clone()))
+                            .padding(Padding::from([6, 9]))
+                            .style(theme::secondary_btn_style(p)),
+                        "Open file location",
+                        p,
+                        tooltip::Position::Top,
+                    ))
+                    .into()
+            }
             "done" => text("Done").size(12.0).color(p.success).into(),
             "error" => row![
                 text("Failed").size(12.0).color(p.error_fg),
@@ -3825,6 +5142,62 @@ impl App {
                 .spacing(10)
                 .align_y(Alignment::Center),
             );
+        }
+
+        if !is_active && job.status != "done" && job.category == "Image" {
+            if job.to_ext == "svg" {
+                let presets: Vec<String> = hustfy_lib::image_tools::utilities::RasterSvgPreset::ALL
+                    .iter()
+                    .map(|pr| pr.label().to_string())
+                    .collect();
+                let cur_p = job
+                    .svg_preset
+                    .clone()
+                    .unwrap_or_else(|| "Poster".into());
+                let cur_d = job.svg_detail.unwrap_or(6);
+                let id_p = job.id.clone();
+                let id_d = job.id.clone();
+                card = card.push(
+                    row![
+                        text("SVG trace").size(11.0).color(p.muted),
+                        pick_list(presets, Some(cur_p), move |preset| {
+                            Message::SetConverterJobSvgPreset {
+                                id: id_p.clone(),
+                                preset,
+                            }
+                        })
+                        .text_size(11.0)
+                        .padding(Padding::from([3, 8]))
+                        .style(theme::pick_style(p))
+                        .menu_style(theme::menu_style(p)),
+                        text(format!("Detail {}", cur_d)).size(11.0).color(p.muted),
+                        container(
+                            slider(1..=10, cur_d, move |detail| {
+                                Message::SetConverterJobSvgDetail {
+                                    id: id_d.clone(),
+                                    detail,
+                                }
+                            })
+                            .style(theme::slider_style(p)),
+                        )
+                        .width(96),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                );
+            } else if job.to_ext == "ico" {
+                let id_i = job.id.clone();
+                card = card.push(
+                    checkbox(job.ico_web_pack)
+                        .label("Include web icon pack ZIP (Apple/Android/manifest)")
+                        .on_toggle(move |pack| Message::ToggleConverterJobIcoPack {
+                            id: id_i.clone(),
+                            pack,
+                        })
+                        .style(theme::checkbox_style(p))
+                        .text_size(11.0),
+                );
+            }
         }
 
         if job.status == "converting" {

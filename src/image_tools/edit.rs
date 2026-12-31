@@ -1,7 +1,7 @@
 use super::optimize::read_exif_datetime;
 use super::{
     blur_premultiplied_rgba, image_output_path, load_image_oriented, resize_premultiplied,
-    save_image_format, save_image_hq, source_stem,
+    save_image_hq, source_stem,
 };
 use ab_glyph::{Font, FontVec, PxScale, ScaleFont};
 use image::imageops::{self, FilterType};
@@ -628,17 +628,6 @@ pub fn apply_watermark_img_ex(
     Ok(DynamicImage::ImageRgba8(canvas))
 }
 
-pub fn apply_watermark_img(
-    img: &DynamicImage,
-    mode: &WatermarkMode,
-    opacity: f32,
-    scale_pct: f32,
-    pos: WatermarkPos,
-    color: [u8; 3],
-) -> Result<DynamicImage, String> {
-    apply_watermark_img_ex(img, mode, opacity, scale_pct, pos, color, 0.0, None)
-}
-
 #[allow(clippy::too_many_arguments)]
 fn stamp_logo(
     canvas: &mut RgbaImage,
@@ -755,6 +744,7 @@ pub fn apply_add_text_img(
     norm_x: f32,
     norm_y: f32,
     backdrop: bool,
+    opacity: f32,
 ) -> DynamicImage {
     let mut canvas = img.to_rgba8();
     let (tw, th) = measure_text(text, px_size);
@@ -767,14 +757,17 @@ pub fn apply_add_text_img(
     let slack_y = canvas.height() as i32 - box_h;
     let x = pad_x + (norm_x.clamp(0.0, 1.0) * slack_x as f32).round() as i32;
     let y = pad_y + (norm_y.clamp(0.0, 1.0) * slack_y as f32).round() as i32;
-    let bg = backdrop.then_some([0, 0, 0, 165]);
+    let alpha = opacity.clamp(0.05, 1.0);
+    let text_a = (255.0 * alpha).round().clamp(1.0, 255.0) as u8;
+    let bg_a = (165.0 * alpha).round().clamp(1.0, 255.0) as u8;
+    let bg = backdrop.then_some([0, 0, 0, bg_a]);
     draw_text_rgba(
         &mut canvas,
         text,
         x,
         y,
         px_size,
-        [color[0], color[1], color[2], 255],
+        [color[0], color[1], color[2], text_a],
         !backdrop,
         bg,
     );
@@ -794,7 +787,7 @@ pub fn add_text_to_image(
     out_ext: &str,
 ) -> Result<PathBuf, String> {
     let img = load_image_oriented(input)?;
-    let out = apply_add_text_img(&img, text, px_size, color, norm_x, norm_y, backdrop);
+    let out = apply_add_text_img(&img, text, px_size, color, norm_x, norm_y, backdrop, 1.0);
     let out_path = image_output_path(out_dir, &source_stem(input), "text", out_ext);
     save_image_hq(&out, &out_path, out_ext, 95)?;
     Ok(out_path)
@@ -1040,16 +1033,6 @@ pub fn apply_contrast_duotone_img_ex(
         }
     }
     DynamicImage::ImageRgba8(rgba)
-}
-
-pub fn apply_contrast_duotone_img(
-    img: &DynamicImage,
-    brightness: f32,
-    contrast: f32,
-    saturation: f32,
-    duotone: Option<([u8; 3], [u8; 3])>,
-) -> DynamicImage {
-    apply_contrast_duotone_img_ex(img, brightness, contrast, saturation, 0.0, 0.0, 0.0, false, duotone)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1479,165 +1462,4 @@ pub(crate) fn quantize_median_cut_kmeans(samples: &[[u8; 3]], target_k: usize) -
         .into_iter()
         .map(|c| [c[0].round().clamp(0.0, 255.0) as u8, c[1].round().clamp(0.0, 255.0) as u8, c[2].round().clamp(0.0, 255.0) as u8])
         .collect()
-}
-
-fn nearest_palette_rgb(palette: &[[u8; 3]], r: f32, g: f32, b: f32) -> [u8; 3] {
-    let mut best = palette[0];
-    let mut best_d = f32::INFINITY;
-    for &c in palette {
-        let dr = r - c[0] as f32;
-        let dg = g - c[1] as f32;
-        let db = b - c[2] as f32;
-        let d = dr * dr + dg * dg + db * db;
-        if d < best_d {
-            best_d = d;
-            best = c;
-        }
-    }
-    best
-}
-
-pub fn apply_pixel_art_img_ex(
-    img: &DynamicImage,
-    block_size: u32,
-    palette_colors: usize,
-    dither: bool,
-    target_grid_override: Option<(u32, u32)>,
-) -> (RgbaImage, u32, u32) {
-    let block = block_size.clamp(2, 48);
-    let (small_w, small_h) = target_grid_override.unwrap_or_else(|| {
-        (
-            ((img.width() as f32 / block as f32).round() as u32).max(1),
-            ((img.height() as f32 / block as f32).round() as u32).max(1),
-        )
-    });
-    let mut small = resize_premultiplied(img, small_w, small_h, FilterType::Triangle).to_rgba8();
-    let colors = palette_colors.clamp(2, 64);
-    let opaque_samples: Vec<[u8; 3]> = small
-        .pixels()
-        .filter(|px| px[3] >= 128)
-        .map(|px| [px[0], px[1], px[2]])
-        .collect();
-    if opaque_samples.is_empty() {
-        for px in small.pixels_mut() {
-            px.0 = [0, 0, 0, 0];
-        }
-        return (small, small_w, small_h);
-    }
-    if opaque_samples.len() <= colors {
-        for px in small.pixels_mut() {
-            if px[3] < 128 {
-                px.0 = [0, 0, 0, 0];
-            }
-        }
-        return (small, small_w, small_h);
-    }
-    let palette = quantize_median_cut_kmeans(&opaque_samples, colors);
-    const BAYER4: [[f32; 4]; 4] = [
-        [0.0, 8.0, 2.0, 10.0],
-        [12.0, 4.0, 14.0, 6.0],
-        [3.0, 11.0, 1.0, 9.0],
-        [15.0, 7.0, 13.0, 5.0],
-    ];
-    for (x, y, px) in small.enumerate_pixels_mut() {
-        if px[3] < 128 {
-            px.0 = [0, 0, 0, 0];
-            continue;
-        }
-        let bias = if dither {
-            (BAYER4[(y % 4) as usize][(x % 4) as usize] / 16.0 - 0.5) * 28.0
-        } else {
-            0.0
-        };
-        let q = nearest_palette_rgb(
-            &palette,
-            (px[0] as f32 + bias).clamp(0.0, 255.0),
-            (px[1] as f32 + bias).clamp(0.0, 255.0),
-            (px[2] as f32 + bias).clamp(0.0, 255.0),
-        );
-        px.0 = [q[0], q[1], q[2], px[3]];
-    }
-    (small, small_w, small_h)
-}
-
-pub fn apply_pixel_art_img(img: &DynamicImage, block_size: u32, palette_colors: usize) -> (RgbaImage, u32, u32) {
-    apply_pixel_art_img_ex(img, block_size, palette_colors, false, None)
-}
-
-pub fn image_to_pixel_art_ex(
-    input: &Path,
-    out_dir: &Path,
-    block_size: u32,
-    palette_colors: usize,
-    dither: bool,
-    export_svg: bool,
-) -> Result<PathBuf, String> {
-    let img = load_image_oriented(input)?;
-    let block = block_size.clamp(2, 48);
-    let (small, sw, sh) = apply_pixel_art_img_ex(&img, block, palette_colors, dither, None);
-    if export_svg {
-        const MAX_SVG_RECTS: usize = 100_000;
-        let mut rect_count = 0usize;
-        let mut svg = format!(
-            "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 {} {}\" width=\"{}\" height=\"{}\" shape-rendering=\"crispEdges\">",
-            sw,
-            sh,
-            sw * block,
-            sh * block
-        );
-        // Horizontal run-length merging shrinks SVGs 3-20x and avoids DOM bombs.
-        for y in 0..sh {
-            let mut x = 0u32;
-            while x < sw {
-                let px = small.get_pixel(x, y).0;
-                if px[3] < 10 {
-                    x += 1;
-                    continue;
-                }
-                let mut run = 1u32;
-                while x + run < sw && small.get_pixel(x + run, y).0 == px {
-                    run += 1;
-                }
-                rect_count += 1;
-                if rect_count > MAX_SVG_RECTS {
-                    return Err("Pixel Art SVG would exceed 100,000 shapes; increase Block size or export as PNG.".into());
-                }
-                if px[3] < 255 {
-                    svg.push_str(&format!(
-                        "<rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"1\" fill=\"#{:02x}{:02x}{:02x}\" fill-opacity=\"{:.2}\"/>",
-                        x, y, run, px[0], px[1], px[2], px[3] as f32 / 255.0
-                    ));
-                } else {
-                    svg.push_str(&format!(
-                        "<rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"1\" fill=\"#{:02x}{:02x}{:02x}\"/>",
-                        x, y, run, px[0], px[1], px[2]
-                    ));
-                }
-                x += run;
-            }
-        }
-        svg.push_str("</svg>");
-        let out_path = image_output_path(out_dir, &source_stem(input), "pixel", "svg");
-        crate::state::write_file_atomic(&out_path, svg.as_bytes())?;
-        Ok(out_path)
-    } else {
-        let up = DynamicImage::ImageRgba8(small).resize_exact(
-            sw * block,
-            sh * block,
-            FilterType::Nearest,
-        );
-        let out_path = image_output_path(out_dir, &source_stem(input), "pixel", "png");
-        save_image_format(&up, &out_path, "png", 100)?;
-        Ok(out_path)
-    }
-}
-
-pub fn image_to_pixel_art(
-    input: &Path,
-    out_dir: &Path,
-    block_size: u32,
-    palette_colors: usize,
-    export_svg: bool,
-) -> Result<PathBuf, String> {
-    image_to_pixel_art_ex(input, out_dir, block_size, palette_colors, false, export_svg)
 }

@@ -20,7 +20,6 @@ pub enum CoreEvent {
     },
     TrayShowWindow,
     TrayOpenFolder,
-    TrayToggleStartup(bool),
     TrayQuit,
 }
 

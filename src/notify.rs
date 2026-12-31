@@ -1,12 +1,35 @@
 #[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-#[cfg(windows)]
 pub fn show_background_toast(title: &str, body: &str) {
+    use std::collections::VecDeque;
     use std::os::windows::process::CommandExt;
+    use std::sync::{Mutex, OnceLock};
 
-    let title = title.to_string();
-    let body = body.to_string();
+    fn strip_xml_ctrl(s: &str) -> String {
+        s.chars()
+            .filter(|&c| {
+                let u = c as u32;
+                u == 0x9 || u == 0xA || u == 0xD || u >= 0x20
+            })
+            .collect()
+    }
+
+    type PendingToast = (bool, VecDeque<(String, String)>);
+    static PENDING: OnceLock<Mutex<PendingToast>> = OnceLock::new();
+    let state = PENDING.get_or_init(|| Mutex::new((false, VecDeque::new())));
+    let clean_t = strip_xml_ctrl(title);
+    let clean_b = strip_xml_ctrl(body);
+    {
+        let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.1.len() >= 8 {
+            guard.1.pop_front();
+        }
+        guard.1.push_back((clean_t, clean_b));
+        if guard.0 {
+            return;
+        }
+        guard.0 = true;
+    }
+
     std::thread::spawn(move || {
         let script = r#"
 try {
@@ -21,26 +44,35 @@ try {
     [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($appId).Show($toast)
 } catch {}
 "#;
-        let mut cmd = std::process::Command::new("powershell.exe");
-        cmd.creation_flags(CREATE_NO_WINDOW)
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-WindowStyle",
-                "Hidden",
-                "-Command",
-                script,
-            ])
-            .env("HUSTFY_TOAST_TITLE", title)
-            .env("HUSTFY_TOAST_BODY", body)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null());
-        let _ = hustfy_lib::state::run_command_with_timeout(
-            &mut cmd,
-            std::time::Duration::from_secs(15),
-            "Windows toast",
-        );
+        loop {
+            let next = {
+                let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                match guard.1.pop_front() {
+                    Some(msg) => msg,
+                    None => {
+                        guard.0 = false;
+                        return;
+                    }
+                }
+            };
+            let mut cmd = std::process::Command::new("powershell.exe");
+            cmd.creation_flags(hustfy_lib::state::CREATE_NO_WINDOW)
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-WindowStyle",
+                    "Hidden",
+                    "-Command",
+                    script,
+                ])
+                .env("HUSTFY_TOAST_TITLE", next.0)
+                .env("HUSTFY_TOAST_BODY", next.1);
+            let _ = hustfy_lib::state::run_command_with_timeout(
+                &mut cmd,
+                std::time::Duration::from_secs(15),
+                "Windows toast",
+            );
+        }
     });
 }
 

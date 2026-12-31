@@ -5,7 +5,7 @@
   #define OutputDir "dist"
 #endif
 #ifndef AppVersion
-  #define AppVersion "1.0.0"
+  #define AppVersion "2.0.0"
 #endif
 
 [Setup]
@@ -64,21 +64,31 @@ Type: dirifempty; Name: "{app}"
 procedure SHChangeNotify(wEventId: Longint; uFlags: Cardinal; dwItem1, dwItem2: Longint);
 external 'SHChangeNotify@shell32.dll stdcall';
 
-procedure StopHustfyProcesses(const TargetDir: string);
+function SetEnvironmentVariableW(lpName, lpValue: string): Boolean;
+external 'SetEnvironmentVariableW@kernel32.dll stdcall';
+
+procedure StopHustfyProcesses(const TargetDir, WaitPid: string);
 var
-  EscapedDir: string;
   Params: string;
   ResultCode: Integer;
 begin
-  EscapedDir := TargetDir;
-  StringChangeEx(EscapedDir, '''', '''''', True);
+  SetEnvironmentVariableW('HUSTFY_TARGET_DIR', TargetDir);
+  SetEnvironmentVariableW('HUSTFY_WAIT_PID', WaitPid);
   Params := '-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "' +
-    '$dir = ''' + EscapedDir + '''.TrimEnd(''\'', ''/'') + ''\''; ' +
-    'foreach ($n in @(''hustfy'',''ffmpeg'',''ffprobe'',''yt-dlp'',''soffice'',''soffice.bin'',''realesrgan-ncnn-vulkan'')) { ' +
-    '$procs = Get-Process -Name $n -ErrorAction SilentlyContinue | ' +
-    'Where-Object { $_.Path -and $_.Path.StartsWith($dir, [System.StringComparison]::OrdinalIgnoreCase) }; ' +
-    'if ($procs) { $procs | Stop-Process -Force -ErrorAction SilentlyContinue; $procs | Wait-Process -Timeout 5 -ErrorAction SilentlyContinue } }"';
+    '$wp = 0; if ($env:HUSTFY_WAIT_PID -and [int]::TryParse($env:HUSTFY_WAIT_PID, [ref]$wp) -and $wp -gt 0) { ' +
+    'for ($i = 0; $i -lt 16; $i++) { if (-not (Get-Process -Id $wp -ErrorAction SilentlyContinue)) { break }; Start-Sleep -Milliseconds 500 } }; ' +
+    '$dir = ([string]$env:HUSTFY_TARGET_DIR).TrimEnd(''\'', ''/'') + ''\''; ' +
+    '$names = @(''hustfy.exe'',''ffmpeg.exe'',''ffprobe.exe'',''yt-dlp.exe'',''soffice.exe'',''soffice.bin'',''realesrgan-ncnn-vulkan.exe''); ' +
+    'Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | ' +
+    'Where-Object { $_.ExecutablePath -and ($names -contains $_.Name.ToLowerInvariant()) -and $_.ExecutablePath.StartsWith($dir, [System.StringComparison]::OrdinalIgnoreCase) } | ' +
+    'ForEach-Object { $p = Get-Process -Id $_.ProcessId -ErrorAction SilentlyContinue; if ($p) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue; $p | Wait-Process -Timeout 5 -ErrorAction SilentlyContinue } }; ' +
+    '$prof = Join-Path $dir ''data\webview_profile''; ' +
+    'Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | ' +
+    'Where-Object { $_.Name -ieq ''msedgewebview2.exe'' -and $_.CommandLine -and $_.CommandLine.IndexOf($prof, [System.StringComparison]::OrdinalIgnoreCase) -ge 0 } | ' +
+    'ForEach-Object { $p = Get-Process -Id $_.ProcessId -ErrorAction SilentlyContinue; if ($p) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue; $p | Wait-Process -Timeout 5 -ErrorAction SilentlyContinue } }"';
   Exec('powershell.exe', Params, '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  SetEnvironmentVariableW('HUSTFY_TARGET_DIR', '');
+  SetEnvironmentVariableW('HUSTFY_WAIT_PID', '');
 end;
 
 procedure CleanTempArtifacts;
@@ -98,7 +108,7 @@ end;
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
   if CurStep = ssInstall then
-    StopHustfyProcesses(ExpandConstant('{app}'));
+    StopHustfyProcesses(ExpandConstant('{app}'), ExpandConstant('{param:waitpid|0}'));
   if CurStep = ssPostInstall then
     SHChangeNotify($08000000, $0000, 0, 0);
 end;
@@ -106,7 +116,7 @@ end;
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
   if CurUninstallStep = usUninstall then
-    StopHustfyProcesses(ExpandConstant('{app}'));
+    StopHustfyProcesses(ExpandConstant('{app}'), '0');
   if CurUninstallStep = usPostUninstall then
   begin
     RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'Hustfy');

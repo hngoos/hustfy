@@ -219,14 +219,11 @@ pub fn find_pdfium_dll() -> Option<PathBuf> {
     if let Some(p) = crate::state::find_binary("pdfium") {
         return Some(p);
     }
-    let data_dir = crate::state::resolve_data_dir();
-    let mut roots = crate::state::bundled_tool_search_dirs(Some(&data_dir));
     if let Some(exe_dir) = crate::state::exe_dir() {
-        roots.push(exe_dir.join("pdfium"));
-        roots.push(exe_dir);
-    }
-    for r in roots {
-        for cand in [r.join("pdfium").join("pdfium.dll"), r.join("pdfium.dll")] {
+        for cand in [
+            exe_dir.join("pdfium").join("pdfium.dll"),
+            exe_dir.join("pdfium.dll"),
+        ] {
             if cand.is_file() {
                 return Some(cand);
             }
@@ -507,15 +504,11 @@ pub fn parse_page_spec_checked(spec: &str, total_pages: usize) -> Result<Vec<usi
     Ok(pages)
 }
 
-pub fn parse_page_spec(spec: &str, total_pages: usize) -> Vec<usize> {
-    parse_page_spec_checked(spec, total_pages).unwrap_or_default()
-}
-
 pub fn pdf_render_pages_with_callback(
     input: &Path,
     dpi: u32,
     out_ext: &str,
-    cancel: Option<&AtomicBool>,
+    cancel: Option<&Arc<AtomicBool>>,
     mut on_page: impl FnMut(usize, usize, Vec<u8>) -> Result<(), String>,
 ) -> Result<usize, String> {
     if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
@@ -595,7 +588,7 @@ pub fn pdf_render_pages_with_callback(
                 (api.close_doc)(doc);
                 return Err("Bitmap buffer mismatch".into());
             };
-            let encoded = match encode_page_image(&DynamicImage::ImageRgba8(rgba_img), &ext, 95, None) {
+            let encoded = match encode_page_image(&DynamicImage::ImageRgba8(rgba_img), &ext, 95, cancel) {
                 Ok(b) => b,
                 Err(e) => {
                     (api.close_doc)(doc);

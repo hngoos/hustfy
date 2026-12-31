@@ -1,5 +1,5 @@
 use super::{
-    check_cancel, check_canvas_budget, create_zip_from_entries, encode_image_bytes,
+    check_cancel, check_canvas_budget,
     has_transparency, image_output_path, load_image_oriented, resize_premultiplied, save_image_hq,
     source_stem,
 };
@@ -886,46 +886,6 @@ pub fn straighten_image(
     out_ext: &str,
 ) -> Result<PathBuf, String> {
     straighten_image_ex(input, out_dir, angle_deg, auto_crop, None, out_ext)
-}
-
-pub fn split_image_grid(
-    input: &Path,
-    out_dir: &Path,
-    rows: u32,
-    cols: u32,
-    tile_ext: &str,
-) -> Result<PathBuf, String> {
-    let img = load_image_oriented(input)?;
-    let iw = img.width().max(1);
-    let ih = img.height().max(1);
-    let r = rows.clamp(1, 6).min(ih);
-    let c = cols.clamp(1, 6).min(iw);
-    let ext = tile_ext.trim_start_matches('.').to_ascii_lowercase();
-    let mut entries = Vec::with_capacity((r * c) as usize);
-
-    for row_i in 0..r {
-        let y0 = (row_i * ih) / r;
-        let y1 = ((row_i + 1) * ih) / r;
-        let th = y1.saturating_sub(y0).max(1);
-        for col_i in 0..c {
-            let x0 = (col_i * iw) / c;
-            let x1 = ((col_i + 1) * iw) / c;
-            let tw = x1.saturating_sub(x0).max(1);
-            let tile = img.crop_imm(x0, y0, tw, th);
-            let bytes = encode_image_bytes(&tile, &ext, 95)?;
-            let name = format!("tile_r{}_c{}.{}", row_i + 1, col_i + 1, ext);
-            entries.push((name, bytes));
-        }
-    }
-
-    let out_zip = image_output_path(
-        out_dir,
-        &source_stem(input),
-        &format!("grid_{}x{}", r, c),
-        "zip",
-    );
-    create_zip_from_entries(&out_zip, entries)?;
-    Ok(out_zip)
 }
 
 fn read_image_dims_fast(path: &Path) -> Result<(u32, u32), String> {

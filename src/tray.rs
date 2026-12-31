@@ -1,6 +1,5 @@
 use hustfy_lib::events::{CoreEvent, EventTx};
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 thread_local! {
@@ -152,6 +151,13 @@ pub fn set_start_with_windows(enabled: bool) -> Result<(), String> {
             }
         };
         let _ = RegCloseKey(hkey);
+        if res.is_ok() {
+            STARTUP_MENU_ITEM.with(|slot| {
+                if let Some(item) = slot.borrow().as_ref() {
+                    item.set_checked(enabled);
+                }
+            });
+        }
         res
     }
 }
@@ -259,7 +265,6 @@ pub fn init_tray(events: EventTx) -> Result<TrayGuard, String> {
         startup_initial,
         None,
     );
-    let startup_checked = Arc::new(AtomicBool::new(startup_initial));
     let quit_item = MenuItem::with_id("quit", "Quit", true, None);
 
     menu.append(&open_item).map_err(|e| e.to_string())?;
@@ -301,18 +306,14 @@ pub fn init_tray(events: EventTx) -> Result<TrayGuard, String> {
                 let _ = menu_tx.send(CoreEvent::TrayOpenFolder);
             }
             "startup" => {
-                let prev = startup_checked.fetch_xor(true, Ordering::AcqRel);
+                let prev = is_start_with_windows_enabled();
                 let enabled = !prev;
-                if set_start_with_windows(enabled).is_err() {
-                    startup_checked.store(prev, Ordering::Release);
-                    STARTUP_MENU_ITEM.with(|slot| {
-                        if let Some(item) = slot.borrow().as_ref() {
-                            item.set_checked(prev);
-                        }
-                    });
-                } else {
-                    let _ = menu_tx.send(CoreEvent::TrayToggleStartup(enabled));
-                }
+                let ok = set_start_with_windows(enabled).is_ok();
+                STARTUP_MENU_ITEM.with(|slot| {
+                    if let Some(item) = slot.borrow().as_ref() {
+                        item.set_checked(if ok { enabled } else { prev });
+                    }
+                });
             }
             "quit" => {
                 let _ = menu_tx.send(CoreEvent::TrayQuit);

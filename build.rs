@@ -69,32 +69,96 @@ END
     );
     fs::write(&rc_path, rc_content).expect("failed to write hustfy.rc");
 
-    let windres = ["windres", r"D:\Tools\MinGW\bin\windres.exe"]
-        .into_iter()
-        .find(|cand| {
+    let is_release = env::var("PROFILE").as_deref() == Ok("release");
+    let obj_rc_path = out_dir.join("hustfy_res.res");
+
+    let target_env = std::env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
+    if target_env != "msvc" {
+        let try_windres = |cand: &str| -> bool {
             Command::new(cand)
                 .arg("--version")
                 .output()
                 .map(|o| o.status.success())
                 .unwrap_or(false)
-        });
+        };
+        let windres = ["windres", r"D:\Tools\MinGW\bin\windres.exe"]
+            .into_iter()
+            .find(|cand| try_windres(cand));
 
-    let Some(windres) = windres else {
-        println!("cargo:warning=windres not found; hustfy.exe built without embedded icon");
-        return;
-    };
-
-    let status = Command::new(windres)
-        .args(["-O", "coff", "-i"])
-        .arg(&rc_path)
-        .arg("-o")
-        .arg(&obj_path)
-        .status()
-        .expect("failed to execute windres");
-
-    if status.success() {
-        println!("cargo:rustc-link-arg={}", obj_path.display());
-    } else {
-        println!("cargo:warning=windres exited with {}", status);
+        if let Some(windres) = windres {
+            let status = Command::new(windres)
+                .args(["-O", "coff", "-i"])
+                .arg(&rc_path)
+                .arg("-o")
+                .arg(&obj_path)
+                .status()
+                .expect("failed to execute windres");
+            if status.success() {
+                println!("cargo:rustc-link-arg-bin=hustfy={}", obj_path.display());
+                return;
+            }
+            if is_release {
+                panic!("windres failed with {}", status);
+            }
+            println!("cargo:warning=windres exited with {}", status);
+            return;
+        }
     }
+
+    if target_env == "msvc" {
+        let alt_rc = ["llvm-rc", "rc.exe"]
+            .into_iter()
+            .find(|cand| {
+                Command::new(cand)
+                    .arg("/?")
+                    .output()
+                    .map(|o| o.status.success() || !o.stdout.is_empty() || !o.stderr.is_empty())
+                    .unwrap_or(false)
+            });
+        if let Some(rc_bin) = alt_rc {
+            let status = Command::new(rc_bin)
+                .args(["/nologo", "/fo"])
+                .arg(&obj_rc_path)
+                .arg(&rc_path)
+                .status()
+                .expect("failed to execute rc tool");
+            if status.success() {
+                println!("cargo:rustc-link-arg-bin=hustfy={}", obj_rc_path.display());
+                return;
+            }
+            if is_release {
+                panic!("{} failed with {}", rc_bin, status);
+            }
+            println!("cargo:warning={} exited with {}", rc_bin, status);
+            return;
+        }
+    } else if Command::new("llvm-windres")
+        .arg("--version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+    {
+        let status = Command::new("llvm-windres")
+            .args(["-i"])
+            .arg(&rc_path)
+            .args(["-o"])
+            .arg(&obj_path)
+            .args(["-O", "coff"])
+            .status()
+            .expect("failed to execute llvm-windres");
+        if status.success() {
+            println!("cargo:rustc-link-arg-bin=hustfy={}", obj_path.display());
+            return;
+        }
+        if is_release {
+            panic!("llvm-windres failed with {}", status);
+        }
+        println!("cargo:warning=llvm-windres exited with {}", status);
+        return;
+    }
+
+    if is_release {
+        panic!("No Windows resource compiler (windres, llvm-rc, or rc.exe) found; refusing to build release hustfy.exe without embedded icon");
+    }
+    println!("cargo:warning=windres/llvm-rc/rc.exe not found; hustfy.exe built without embedded icon");
 }

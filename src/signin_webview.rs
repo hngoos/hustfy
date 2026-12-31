@@ -42,8 +42,10 @@ pub fn run_signin_window(
 
 #[cfg(windows)]
 mod imp {
-    use hustfy_lib::downloader::{format_netscape_cookies, registrable_host, NetscapeCookie};
-    use hustfy_lib::state::{bundled_tool_search_dirs, write_file_atomic};
+    use hustfy_lib::downloader::{
+        format_netscape_cookies, parse_netscape_cookies, registrable_host, NetscapeCookie,
+    };
+    use hustfy_lib::state::{is_dev_target_dir, write_file_atomic};
     use std::cell::{Cell, RefCell};
     use std::ffi::c_void;
     use std::fs;
@@ -83,7 +85,8 @@ mod imp {
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::System::WinRT::EventRegistrationToken;
     use windows::Win32::UI::HiDpi::{
-        GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+        GetDpiForSystem, GetDpiForWindow, SetProcessDpiAwarenessContext,
+        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
     };
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE,
@@ -95,8 +98,8 @@ mod imp {
         RegisterClassW, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
         CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HTCAPTION, HTCLIENT, IDC_ARROW, MSG, PM_REMOVE,
         QS_ALLINPUT, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_SHOW,
-        SW_SHOWNOACTIVATE, WM_APP, WM_CLOSE, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-        WM_NCHITTEST, WM_PAINT, WM_QUIT, WM_SETFOCUS, WM_SIZE, WM_TIMER, WNDCLASSW,
+        SW_SHOWNOACTIVATE, WM_APP, WM_CLOSE, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
+        WM_MOUSEMOVE, WM_NCHITTEST, WM_PAINT, WM_QUIT, WM_SETFOCUS, WM_SIZE, WM_TIMER, WNDCLASSW,
         WS_CLIPCHILDREN, WS_EX_TOOLWINDOW, WS_POPUP, WS_THICKFRAME, WS_VISIBLE,
     };
 
@@ -161,10 +164,11 @@ mod imp {
         }
     }
 
-    #[derive(Clone)]
+    #[derive(Clone, Debug)]
     enum SiteTarget {
         Known {
-            host_suffixes: &'static [&'static str],
+            cookie_host_suffixes: &'static [&'static str],
+            landing_host_suffixes: &'static [&'static str],
             auth_cookies: &'static [&'static str],
         },
         Other {
@@ -191,17 +195,20 @@ mod imp {
         let query = u.query().unwrap_or("").to_ascii_lowercase();
         if domain_matches(&host, "pixiv.net") {
             SiteTarget::Known {
-                host_suffixes: &["pixiv.net"],
+                cookie_host_suffixes: &["pixiv.net"],
+                landing_host_suffixes: &["pixiv.net"],
                 auth_cookies: &["PHPSESSID"],
             }
         } else if domain_matches(&host, "x.com") || domain_matches(&host, "twitter.com") {
             SiteTarget::Known {
-                host_suffixes: &["x.com", "twitter.com"],
+                cookie_host_suffixes: &["x.com", "twitter.com"],
+                landing_host_suffixes: &["x.com", "twitter.com"],
                 auth_cookies: &["auth_token"],
             }
         } else if domain_matches(&host, "tiktok.com") {
             SiteTarget::Known {
-                host_suffixes: &["tiktok.com"],
+                cookie_host_suffixes: &["tiktok.com"],
+                landing_host_suffixes: &["tiktok.com"],
                 auth_cookies: &["sessionid", "sid_tt", "sessionid_ss"],
             }
         } else if domain_matches(&host, "youtube.com")
@@ -209,17 +216,20 @@ mod imp {
             || query.contains("service=youtube")
         {
             SiteTarget::Known {
-                host_suffixes: &["youtube.com"],
+                cookie_host_suffixes: &["youtube.com", "google.com"],
+                landing_host_suffixes: &["youtube.com"],
                 auth_cookies: &["LOGIN_INFO", "SAPISID", "__Secure-3PAPISID"],
             }
         } else if domain_matches(&host, "instagram.com") {
             SiteTarget::Known {
-                host_suffixes: &["instagram.com"],
+                cookie_host_suffixes: &["instagram.com"],
+                landing_host_suffixes: &["instagram.com"],
                 auth_cookies: &["sessionid"],
             }
         } else if domain_matches(&host, "reddit.com") {
             SiteTarget::Known {
-                host_suffixes: &["reddit.com"],
+                cookie_host_suffixes: &["reddit.com"],
+                landing_host_suffixes: &["reddit.com"],
                 auth_cookies: &["reddit_session", "token_v2"],
             }
         } else if domain_matches(&host, "drive.google.com")
@@ -228,7 +238,8 @@ mod imp {
             || query.contains("service=wise")
         {
             SiteTarget::Known {
-                host_suffixes: &["drive.google.com", "docs.google.com", "google.com"],
+                cookie_host_suffixes: &["drive.google.com", "docs.google.com", "google.com"],
+                landing_host_suffixes: &["drive.google.com", "docs.google.com"],
                 auth_cookies: &["SID", "__Secure-3PSID", "SAPISID"],
             }
         } else {
@@ -246,6 +257,9 @@ mod imp {
         if host.is_empty()
             || host == "accounts.pixiv.net"
             || host == "accounts.google.com"
+            || host == "gds.google.com"
+            || host == "consent.google.com"
+            || host == "myaccount.google.com"
             || host == "appleid.apple.com"
             || host == "login.live.com"
             || host == "login.microsoftonline.com"
@@ -271,19 +285,79 @@ mod imp {
         .any(|p| path.contains(p))
     }
 
+    fn cookie_in_target_scope(cookie: &NetscapeCookie, target: &SiteTarget) -> bool {
+        match target {
+            SiteTarget::Known {
+                cookie_host_suffixes,
+                ..
+            } => cookie_host_suffixes
+                .iter()
+                .any(|s| domain_matches(&cookie.domain, s)),
+            SiteTarget::Other { host_suffix } => {
+                !host_suffix.is_empty() && domain_matches(&cookie.domain, host_suffix)
+            }
+        }
+    }
+
+    fn merge_scoped_cookies(
+        existing: Vec<NetscapeCookie>,
+        fresh: &[NetscapeCookie],
+        target: &SiteTarget,
+    ) -> (Vec<NetscapeCookie>, usize) {
+        let scoped: Vec<NetscapeCookie> = fresh
+            .iter()
+            .filter(|c| cookie_in_target_scope(c, target))
+            .cloned()
+            .collect();
+        let added = scoped.len();
+        let mut merged: Vec<NetscapeCookie> = existing
+            .into_iter()
+            .filter(|old| {
+                !scoped.iter().any(|nw| {
+                    old.domain
+                        .trim_start_matches('.')
+                        .eq_ignore_ascii_case(nw.domain.trim_start_matches('.'))
+                        && old.path == nw.path
+                        && old.name == nw.name
+                })
+            })
+            .collect();
+        merged.extend(scoped);
+        (merged, added)
+    }
+
+    fn write_scoped_cookies(
+        out_path: &Path,
+        fresh: &[NetscapeCookie],
+        target: &SiteTarget,
+    ) -> bool {
+        let existing = fs::read_to_string(out_path)
+            .map(|s| parse_netscape_cookies(&s))
+            .unwrap_or_default();
+        let (merged, added) = merge_scoped_cookies(existing, fresh, target);
+        if added == 0 {
+            return false;
+        }
+        let text = format_netscape_cookies(&merged);
+        write_file_atomic(out_path, text.as_bytes()).is_ok()
+    }
+
     fn snapshot_relevant_cookies(
         cookies: &[NetscapeCookie],
         target: &SiteTarget,
     ) -> Vec<(String, String)> {
         let mut pairs: Vec<(String, String)> = match target {
             SiteTarget::Known {
-                host_suffixes,
+                cookie_host_suffixes,
                 auth_cookies,
+                ..
             } => cookies
                 .iter()
                 .filter(|c| {
                     !c.value.is_empty()
-                        && host_suffixes.iter().any(|s| domain_matches(&c.domain, s))
+                        && cookie_host_suffixes
+                            .iter()
+                            .any(|s| domain_matches(&c.domain, s))
                         && auth_cookies.iter().any(|n| c.name == *n)
                 })
                 .map(|c| (c.name.clone(), c.value.clone()))
@@ -319,6 +393,7 @@ mod imp {
         font_title: Cell<HFONT>,
         font_btn: Cell<HFONT>,
         hovered: Cell<Option<HeaderBtn>>,
+        pressed_btn: Cell<Option<HeaderBtn>>,
         tracking_leave: Cell<bool>,
         closing: Cell<bool>,
         saved_flag: Rc<Cell<bool>>,
@@ -336,41 +411,34 @@ mod imp {
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
-    fn find_webview2_loader(profile_dir: &Path) -> Option<PathBuf> {
-        let data_dir = profile_dir.parent();
-        for dir in bundled_tool_search_dirs(data_dir) {
-            let cand = dir.join("webview2").join("WebView2Loader.dll");
-            if cand.is_file() {
-                return Some(cand);
+    fn find_webview2_loader() -> Option<PathBuf> {
+        let exe = std::env::current_exe().ok()?;
+        let dir = exe.parent()?;
+        for rel in [
+            dir.join("tools").join("webview2").join("WebView2Loader.dll"),
+            dir.join("WebView2Loader.dll"),
+        ] {
+            if rel.is_file() {
+                return Some(rel);
             }
         }
-        if let Ok(exe) = std::env::current_exe() {
-            if let Some(dir) = exe.parent() {
-                for rel in [
-                    dir.join("tools").join("webview2").join("WebView2Loader.dll"),
-                    dir.join("WebView2Loader.dll"),
-                ] {
-                    if rel.is_file() {
-                        return Some(rel);
-                    }
-                }
-                let build_dir = dir.join("build");
-                if let Ok(entries) = fs::read_dir(&build_dir) {
-                    for e in entries.flatten() {
-                        let name = e.file_name().to_string_lossy().into_owned();
-                        if name.starts_with("webview2-com-sys-") {
-                            let cand = e.path().join("out").join("x64").join("WebView2Loader.dll");
-                            if cand.is_file() {
-                                return Some(cand);
-                            }
-                        } else if name == "webview2-com-sys" {
-                            if let Ok(hashes) = fs::read_dir(e.path()) {
-                                for h in hashes.flatten() {
-                                    let cand =
-                                        h.path().join("out").join("x64").join("WebView2Loader.dll");
-                                    if cand.is_file() {
-                                        return Some(cand);
-                                    }
+        if is_dev_target_dir(dir) {
+            let build_dir = dir.join("build");
+            if let Ok(entries) = fs::read_dir(&build_dir) {
+                for e in entries.flatten() {
+                    let name = e.file_name().to_string_lossy().into_owned();
+                    if name.starts_with("webview2-com-sys-") {
+                        let cand = e.path().join("out").join("x64").join("WebView2Loader.dll");
+                        if cand.is_file() {
+                            return Some(cand);
+                        }
+                    } else if name == "webview2-com-sys" {
+                        if let Ok(hashes) = fs::read_dir(e.path()) {
+                            for h in hashes.flatten() {
+                                let cand =
+                                    h.path().join("out").join("x64").join("WebView2Loader.dll");
+                                if cand.is_file() {
+                                    return Some(cand);
                                 }
                             }
                         }
@@ -449,6 +517,7 @@ mod imp {
         let btn_h = scale_px(26, dpi).min((header_h - 8).max(18));
         let btn_y = (header_h - btn_h) / 2;
         let btn_w = scale_px(28, dpi);
+        let confirm_w = scale_px(64, dpi);
 
         let close_right = client_w - pad_x;
         let close = RECT {
@@ -458,12 +527,13 @@ mod imp {
             bottom: btn_y + btn_h,
         };
         let confirm = show_confirm.then_some(RECT {
-            left: close.left - gap - btn_w,
+            left: close.left - gap - confirm_w,
             top: btn_y,
             right: close.left - gap,
             bottom: btn_y + btn_h,
         });
-        let side_reserve = pad_x + btn_w + if show_confirm { gap + btn_w } else { 0 } + scale_px(8, dpi);
+        let side_reserve =
+            pad_x + btn_w + if show_confirm { gap + confirm_w } else { 0 } + scale_px(8, dpi);
         let title = RECT {
             left: side_reserve.min(client_w / 2),
             top: 0,
@@ -586,7 +656,7 @@ mod imp {
                     let _ = DeleteObject(brush);
                 }
                 SetTextColor(hdc, c.success);
-                let mut ok_txt: Vec<u16> = "\u{2713}".encode_utf16().collect();
+                let mut ok_txt: Vec<u16> = "Done \u{2713}".encode_utf16().collect();
                 let mut ok_rc = cf_rc;
                 DrawTextW(hdc, &mut ok_txt, &mut ok_rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
             }
@@ -822,8 +892,7 @@ mod imp {
         if cookies.is_empty() {
             return false;
         }
-        let text = format_netscape_cookies(&cookies);
-        write_file_atomic(&state.out_cookies, text.as_bytes()).is_ok()
+        write_scoped_cookies(&state.out_cookies, &cookies, &state.target)
     }
 
     fn current_source_url(wv: &ICoreWebView2) -> String {
@@ -867,7 +936,10 @@ mod imp {
             let cur_snap = snapshot_relevant_cookies(&cookies, &st.target);
             let pre_snap = st.pre_snapshot.borrow().clone();
             match &st.target {
-                SiteTarget::Known { host_suffixes, .. } => {
+                SiteTarget::Known {
+                    landing_host_suffixes,
+                    ..
+                } => {
                     let wv = st.webview.borrow().clone();
                     let on_target_non_login = wv
                         .as_ref()
@@ -879,25 +951,32 @@ mod imp {
                                     .ok()
                                     .and_then(|p| p.host_str().map(str::to_string))
                                     .is_some_and(|h| {
-                                        host_suffixes.iter().any(|s| domain_matches(&h, s))
+                                        landing_host_suffixes
+                                            .iter()
+                                            .any(|s| domain_matches(&h, s))
                                     })
                         });
-                    if on_target_non_login && !cur_snap.is_empty() && cur_snap != pre_snap {
-                        let hits = st.stable_auth_hits.get() + 1;
-                        st.stable_auth_hits.set(hits);
-                        if hits >= 2 {
-                            // Never close controller or pump nested GetCookies inside a COM callback.
-                            *st.pending_cookies.borrow_mut() = Some(cookies);
-                            let _ = unsafe {
-                                PostMessageW(st.hwnd, WM_APP_SAVE_AND_CLOSE, WPARAM(0), LPARAM(0))
-                            };
+                    if on_target_non_login && !cur_snap.is_empty() {
+                        if cur_snap != pre_snap {
+                            let hits = st.stable_auth_hits.get() + 1;
+                            st.stable_auth_hits.set(hits);
+                            if hits >= 2 {
+                                // Never close controller or pump nested GetCookies inside a COM callback.
+                                *st.pending_cookies.borrow_mut() = Some(cookies);
+                                let _ = unsafe {
+                                    PostMessageW(st.hwnd, WM_APP_SAVE_AND_CLOSE, WPARAM(0), LPARAM(0))
+                                };
+                            }
+                        } else if !st.can_confirm.replace(true) {
+                            // User already holds valid cookies on the target domain (e.g. Drive after YouTube login).
+                            invalidate_header(&st);
                         }
                     } else {
                         st.stable_auth_hits.set(0);
                     }
                 }
                 SiteTarget::Other { .. } => {
-                    let has_new = !cur_snap.is_empty() && cur_snap != pre_snap;
+                    let has_new = !cur_snap.is_empty();
                     if has_new && !st.can_confirm.replace(true) {
                         invalidate_header(&st);
                     }
@@ -938,8 +1017,7 @@ mod imp {
                 if cookies.is_empty() {
                     false
                 } else {
-                    let text = format_netscape_cookies(&cookies);
-                    write_file_atomic(&state.out_cookies, text.as_bytes()).is_ok()
+                    write_scoped_cookies(&state.out_cookies, &cookies, &state.target)
                 }
             } else {
                 export_cookies_before_close(state)
@@ -985,6 +1063,20 @@ mod imp {
                 WM_DPICHANGED => {
                     let new_dpi = (wparam.0 & 0xFFFF) as i32;
                     update_dpi_metrics(state, new_dpi);
+                    if state.owner.is_none() && lparam.0 != 0 {
+                        let suggested = unsafe { &*(lparam.0 as *const RECT) };
+                        let _ = unsafe {
+                            SetWindowPos(
+                                hwnd,
+                                HWND::default(),
+                                suggested.left,
+                                suggested.top,
+                                (suggested.right - suggested.left).max(320),
+                                (suggested.bottom - suggested.top).max(240),
+                                SWP_NOZORDER | SWP_NOACTIVATE,
+                            )
+                        };
+                    }
                     return LRESULT(0);
                 }
                 WM_PAINT => {
@@ -1032,9 +1124,18 @@ mod imp {
                 }
                 WM_MOUSELEAVE => {
                     state.tracking_leave.set(false);
+                    state.pressed_btn.set(None);
                     if state.hovered.replace(None).is_some() {
                         invalidate_header(state);
                     }
+                    return LRESULT(0);
+                }
+                WM_LBUTTONDOWN => {
+                    let mx = (lparam.0 & 0xFFFF) as i16 as i32;
+                    let my = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                    let mut cr = RECT::default();
+                    let _ = unsafe { GetClientRect(hwnd, &mut cr) };
+                    state.pressed_btn.set(hit_test_header(state, cr.right, mx, my));
                     return LRESULT(0);
                 }
                 WM_LBUTTONUP => {
@@ -1042,10 +1143,14 @@ mod imp {
                     let my = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
                     let mut cr = RECT::default();
                     let _ = unsafe { GetClientRect(hwnd, &mut cr) };
-                    if let Some(btn) = hit_test_header(state, cr.right, mx, my) {
-                        match btn {
-                            HeaderBtn::Confirm => close_window(state, true),
-                            HeaderBtn::Close => close_window(state, false),
+                    let released = hit_test_header(state, cr.right, mx, my);
+                    let pressed = state.pressed_btn.replace(None);
+                    if let Some(btn) = released {
+                        if pressed == Some(btn) {
+                            match btn {
+                                HeaderBtn::Confirm => close_window(state, true),
+                                HeaderBtn::Close => close_window(state, false),
+                            }
                         }
                     }
                     return LRESULT(0);
@@ -1137,10 +1242,16 @@ mod imp {
         site_name: &str,
         clear_domains_path: &str,
     ) -> Result<bool, String> {
+        let nav_target = initial_url.trim();
+        let parsed_init = Url::parse(nav_target).map_err(|_| "Invalid sign-in URL.".to_string())?;
+        if !matches!(parsed_init.scheme(), "http" | "https") || parsed_init.host_str().is_none() {
+            return Err("Sign-in URL must use http:// or https://.".into());
+        }
+
         let profile_path = PathBuf::from(profile_dir);
         fs::create_dir_all(&profile_path)
             .map_err(|e| format!("Failed to create sign-in profile directory: {}", e))?;
-        let loader_path = find_webview2_loader(&profile_path).ok_or_else(|| {
+        let loader_path = find_webview2_loader().ok_or_else(|| {
             "WebView2Loader.dll not found inside Hustfy tools folder.".to_string()
         })?;
 
@@ -1160,6 +1271,7 @@ mod imp {
 
         let saved_flag = Rc::new(Cell::new(false));
         let closing_flag = Rc::new(Cell::new(false));
+        let leak_lib = Rc::new(Cell::new(false));
         let res = (|| -> Result<(), String> {
             let hinst = unsafe { GetModuleHandleW(None) }
                 .map_err(|e| format!("GetModuleHandleW failed: {}", e))?;
@@ -1197,8 +1309,9 @@ mod imp {
             } else {
                 let sw = unsafe { GetSystemMetrics(SM_CXSCREEN) };
                 let sh = unsafe { GetSystemMetrics(SM_CYSCREEN) };
-                let pw = 820.min((sw - 40).max(460));
-                let ph = 620.min((sh - 60).max(420));
+                let sys_dpi = unsafe { GetDpiForSystem() }.max(96) as i32;
+                let pw = scale_px(820, sys_dpi).min((sw - 40).max(460));
+                let ph = scale_px(620, sys_dpi).min((sh - 60).max(420));
                 (
                     ((sw - pw) / 2).max(20),
                     ((sh - ph) / 2).max(20),
@@ -1258,11 +1371,6 @@ mod imp {
             let header_h = scale_px(42, dpi).max(38);
             let (font_title, font_btn) = create_header_fonts(dpi);
 
-            let nav_target = if initial_url.trim().is_empty() {
-                "https://accounts.pixiv.net/login"
-            } else {
-                initial_url.trim()
-            };
             let target = classify_target(nav_target);
 
             let state = Rc::new(WindowState {
@@ -1279,6 +1387,7 @@ mod imp {
                 font_title: Cell::new(font_title),
                 font_btn: Cell::new(font_btn),
                 hovered: Cell::new(None),
+                pressed_btn: Cell::new(None),
                 tracking_leave: Cell::new(false),
                 closing: Cell::new(false),
                 saved_flag: Rc::clone(&saved_flag),
@@ -1293,10 +1402,21 @@ mod imp {
             });
             unsafe {
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, Rc::into_raw(Rc::clone(&state)) as isize);
-                let _ = SetTimer(hwnd, TIMER_OWNER_TRACK, 50, None);
+                if owner_opt.is_some() {
+                    let _ = SetTimer(hwnd, TIMER_OWNER_TRACK, 50, None);
+                }
                 let _ = ShowWindow(hwnd, SW_SHOW);
                 let _ = UpdateWindow(hwnd);
             }
+
+            let cleanup_hwnd_and_brush = |hwnd: HWND, bg_brush: windows::Win32::Graphics::Gdi::HBRUSH| {
+                unsafe {
+                    if IsWindow(hwnd).as_bool() {
+                        let _ = DestroyWindow(hwnd);
+                    }
+                    let _ = DeleteObject(bg_brush);
+                }
+            };
 
             let user_data_w = to_wide(profile_dir);
             let (env_tx, env_rx) = mpsc::channel::<Result<ICoreWebView2Environment, String>>();
@@ -1320,26 +1440,31 @@ mod imp {
                 )
             };
             if hr.is_err() {
-                let _ = unsafe { DestroyWindow(hwnd) };
-                let _ = unsafe { DeleteObject(bg_brush) };
+                cleanup_hwnd_and_brush(hwnd, bg_brush);
                 return Err(
                     "Microsoft Edge WebView2 Runtime is required for built-in sign-in.".into(),
                 );
             }
             let env = match wait_with_pump(&env_rx, Duration::from_secs(20)) {
-                Ok(inner) => {
+                Ok(Ok(e)) => {
                     if closing_flag.get() || !unsafe { IsWindow(hwnd) }.as_bool() {
-                        let _ = unsafe { DeleteObject(bg_brush) };
+                        cleanup_hwnd_and_brush(hwnd, bg_brush);
                         return Ok(());
                     }
-                    inner?
+                    e
+                }
+                Ok(Err(e)) => {
+                    cleanup_hwnd_and_brush(hwnd, bg_brush);
+                    return Err(e);
                 }
                 Err(_) if closing_flag.get() => {
-                    let _ = unsafe { DeleteObject(bg_brush) };
+                    leak_lib.set(true);
+                    cleanup_hwnd_and_brush(hwnd, bg_brush);
                     return Ok(());
                 }
                 Err(e) => {
-                    let _ = unsafe { DeleteObject(bg_brush) };
+                    leak_lib.set(true);
+                    cleanup_hwnd_and_brush(hwnd, bg_brush);
                     return Err(e);
                 }
             };
@@ -1355,30 +1480,42 @@ mod imp {
                     let _ = ctrl_tx.send(out);
                     Ok(())
                 }));
-            unsafe { env.CreateCoreWebView2Controller(hwnd, &ctrl_handler) }
-                .map_err(|e| format!("Failed to create WebView2 controller: {}", e))?;
+            if let Err(e) = unsafe { env.CreateCoreWebView2Controller(hwnd, &ctrl_handler) } {
+                cleanup_hwnd_and_brush(hwnd, bg_brush);
+                return Err(format!("Failed to create WebView2 controller: {}", e));
+            }
             let controller = match wait_with_pump(&ctrl_rx, Duration::from_secs(20)) {
-                Ok(inner) => {
+                Ok(Ok(ctrl)) => {
                     if closing_flag.get() || !unsafe { IsWindow(hwnd) }.as_bool() {
-                        if let Ok(ctrl) = inner {
-                            let _ = unsafe { ctrl.Close() };
-                        }
-                        let _ = unsafe { DeleteObject(bg_brush) };
+                        let _ = unsafe { ctrl.Close() };
+                        cleanup_hwnd_and_brush(hwnd, bg_brush);
                         return Ok(());
                     }
-                    inner?
+                    ctrl
+                }
+                Ok(Err(e)) => {
+                    cleanup_hwnd_and_brush(hwnd, bg_brush);
+                    return Err(e);
                 }
                 Err(_) if closing_flag.get() => {
-                    let _ = unsafe { DeleteObject(bg_brush) };
+                    leak_lib.set(true);
+                    cleanup_hwnd_and_brush(hwnd, bg_brush);
                     return Ok(());
                 }
                 Err(e) => {
-                    let _ = unsafe { DeleteObject(bg_brush) };
+                    leak_lib.set(true);
+                    cleanup_hwnd_and_brush(hwnd, bg_brush);
                     return Err(e);
                 }
             };
-            let webview = unsafe { controller.CoreWebView2() }
-                .map_err(|e| format!("Failed to access WebView2 instance: {}", e))?;
+            let webview = match unsafe { controller.CoreWebView2() } {
+                Ok(wv) => wv,
+                Err(e) => {
+                    let _ = unsafe { controller.Close() };
+                    cleanup_hwnd_and_brush(hwnd, bg_brush);
+                    return Err(format!("Failed to access WebView2 instance: {}", e));
+                }
+            };
 
             // Eliminate bright white flash on dark mode open and hint site color scheme.
             if let Ok(ctrl2) = controller.cast::<ICoreWebView2Controller2>() {
@@ -1479,7 +1616,64 @@ mod imp {
         })();
 
         unsafe { CoUninitialize() };
-        drop(lib);
+        if leak_lib.get() {
+            // Keep WebView2Loader.dll mapped until process exit if an async init timed out in-flight.
+            std::mem::forget(lib);
+        } else {
+            drop(lib);
+        }
         res.map(|()| saved_flag.get())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn gdrive_target_separates_cookie_and_landing_hosts_and_blocks_interstitials() {
+            match classify_target("https://accounts.google.com/ServiceLogin?service=wise&continue=https://drive.google.com/") {
+                SiteTarget::Known {
+                    cookie_host_suffixes,
+                    landing_host_suffixes,
+                    ..
+                } => {
+                    assert!(cookie_host_suffixes.contains(&"google.com"));
+                    assert!(!landing_host_suffixes.contains(&"google.com"));
+                    assert!(landing_host_suffixes.contains(&"drive.google.com"));
+                }
+                SiteTarget::Other { .. } => panic!("expected Known Google Drive target"),
+            }
+            assert!(is_login_or_oauth_url("https://gds.google.com/web/chip"));
+            assert!(is_login_or_oauth_url("https://consent.google.com/m"));
+            assert!(is_login_or_oauth_url("https://myaccount.google.com/"));
+            assert!(!is_login_or_oauth_url("https://drive.google.com/drive/my-drive"));
+        }
+
+        #[test]
+        fn scoped_cookie_merge_drops_unrelated_oauth_sessions() {
+            let mk = |d: &str, n: &str, v: &str| NetscapeCookie {
+                domain: d.into(),
+                include_subdomains: true,
+                path: "/".into(),
+                secure: true,
+                http_only: false,
+                expires: 0,
+                name: n.into(),
+                value: v.into(),
+            };
+            let existing = vec![mk(".x.com", "auth_token", "old_x")];
+            let fresh = vec![
+                mk(".pixiv.net", "PHPSESSID", "pix123"),
+                mk(".google.com", "SID", "google_master"),
+                mk(".appleid.apple.com", "myacinfo", "apple_master"),
+            ];
+            let target = classify_target("https://accounts.pixiv.net/login");
+            let (merged, added) = merge_scoped_cookies(existing, &fresh, &target);
+            assert_eq!(added, 1);
+            assert!(merged.iter().any(|c| c.domain == ".x.com" && c.name == "auth_token"));
+            assert!(merged.iter().any(|c| c.domain == ".pixiv.net" && c.name == "PHPSESSID"));
+            assert!(!merged.iter().any(|c| c.domain.contains("google.com")));
+            assert!(!merged.iter().any(|c| c.domain.contains("appleid")));
+        }
     }
 }
