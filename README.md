@@ -9,14 +9,15 @@
 
 A lightweight, all-in-one desktop toolkit for everyday tasks — **Download Manager**, **File Converter**, and **Image Toolkit**.
 
-## Download
+> [!NOTE]
+> - **Platform:** Windows 10 / 11 (64-bit, x64)
+> - **Languages:** English, Vietnamese
+> - **Privacy:** Runs locally on your device — no cloud uploads required
+>
+> | Edition | Description | Download |
+> | :--- | :--- | :--- |
+> | **Installer (`.exe`)** | Standard setup with Start Menu shortcut and built-in updates | [**Download v2.1.2**](https://github.com/hngoos/hustfy/releases/download/v2.1.2/Hustfy-v2.1.2-Setup.exe) |
+> | **Portable (`.zip`)** | Extract and run anywhere — no installation required | [**Download v2.1.2**](https://github.com/hngoos/hustfy/releases/download/v2.1.2/Hustfy-v2.1.2-Portable.zip) |
 
-<p>
-  <img src="https://img.shields.io/badge/PLATFORM-WINDOWS%20X64-4c1?style=for-the-badge" alt="Platform Windows x64" />
-  <img src="https://img.shields.io/badge/LANGUAGE-EN%20%2F%20VI-d97706?style=for-the-badge" alt="Language EN / VI" />
-</p>
-
-- [**Hustfy v2.1.2 Installer (.exe)**](https://github.com/hngoos/hustfy/releases/download/v2.1.2/Hustfy-v2.1.2-Setup.exe)
-- [**Hustfy v2.1.2 Portable (.zip)**](https://github.com/hngoos/hustfy/releases/download/v2.1.2/Hustfy-v2.1.2-Portable.zip)
-
-> Because the `.exe` installer is not code-signed, Windows SmartScreen may show **"Windows protected your PC"** — click **More info → Run anyway**.
+> [!WARNING]
+> Because the `.exe` installer is not code-signed, Windows SmartScreen may show **"Windows protected your PC"**. Click **More info → Run anyway** to proceed.
