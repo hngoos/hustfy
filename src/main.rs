@@ -46,7 +46,7 @@ fn main() -> iced::Result {
     }
 
     #[cfg(debug_assertions)]
-    let qa_mode = args.iter().any(|a| a == "--qa-video");
+    let qa_mode = args.iter().any(|a| a == "--qa-video" || a == "--qa-image");
     #[cfg(not(debug_assertions))]
     let qa_mode = false;
 

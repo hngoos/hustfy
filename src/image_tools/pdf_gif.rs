@@ -56,11 +56,12 @@ impl PdfPageMode {
     }
 }
 
-pub fn write_images_to_pdf_path(
+pub fn write_images_to_pdf_path_cancel(
     inputs: &[PathBuf],
     dst: &Path,
     page_mode: PdfPageMode,
     margin_pt: f32,
+    cancel: Option<&Arc<AtomicBool>>,
 ) -> Result<(), String> {
     if inputs.is_empty() {
         return Err("Select at least one image to merge into PDF".into());
@@ -69,6 +70,7 @@ pub fn write_images_to_pdf_path(
     let mut doc = Document::new();
 
     for path in inputs {
+        check_cancel(cancel)?;
         let ext = path
             .extension()
             .and_then(|s| s.to_str())
@@ -177,19 +179,38 @@ pub fn write_images_to_pdf_path(
     crate::state::write_file_atomic(dst, &bytes)
 }
 
-pub fn images_to_pdf(
+pub fn write_images_to_pdf_path(
+    inputs: &[PathBuf],
+    dst: &Path,
+    page_mode: PdfPageMode,
+    margin_pt: f32,
+) -> Result<(), String> {
+    write_images_to_pdf_path_cancel(inputs, dst, page_mode, margin_pt, None)
+}
+
+pub fn images_to_pdf_cancel(
     inputs: &[PathBuf],
     out_dir: &Path,
     page_mode: PdfPageMode,
     margin_pt: f32,
+    cancel: Option<&Arc<AtomicBool>>,
 ) -> Result<PathBuf, String> {
     if inputs.is_empty() {
         return Err("Select at least one image to merge into PDF".into());
     }
     let stem = source_stem(&inputs[0]);
     let out_path = image_output_path(out_dir, &stem, "merged", "pdf");
-    write_images_to_pdf_path(inputs, &out_path, page_mode, margin_pt)?;
+    write_images_to_pdf_path_cancel(inputs, &out_path, page_mode, margin_pt, cancel)?;
     Ok(out_path)
+}
+
+pub fn images_to_pdf(
+    inputs: &[PathBuf],
+    out_dir: &Path,
+    page_mode: PdfPageMode,
+    margin_pt: f32,
+) -> Result<PathBuf, String> {
+    images_to_pdf_cancel(inputs, out_dir, page_mode, margin_pt, None)
 }
 
 /* ---------- PDFium dynamic loader for PDF -> Images ---------- */
@@ -476,21 +497,29 @@ pub fn parse_page_spec_checked(spec: &str, total_pages: usize) -> Result<Vec<usi
                 b_t.parse::<usize>()
                     .map_err(|_| format!("Invalid page number: '{}'", b_t))?
             };
-            let lo = start.min(end).max(1);
-            let hi = start.max(end).min(total_pages);
-            if lo > hi {
-                continue;
+            if start == 0 || end == 0 || start > total_pages || end > total_pages {
+                return Err(format!(
+                    "Page range '{}' is out of bounds (document has {} pages).",
+                    p, total_pages
+                ));
             }
-            for n in lo..=hi {
+            if start > end {
+                return Err(format!("Invalid page range '{}' (start > end).", p));
+            }
+            for n in start..=end {
                 set.insert(n - 1);
             }
         } else {
             let n = p
                 .parse::<usize>()
                 .map_err(|_| format!("Invalid page number: '{}'", p))?;
-            if n >= 1 && n <= total_pages {
-                set.insert(n - 1);
+            if n < 1 || n > total_pages {
+                return Err(format!(
+                    "Page {} is out of bounds (document has {} pages).",
+                    n, total_pages
+                ));
             }
+            set.insert(n - 1);
         }
     }
     if set.is_empty() {
@@ -1382,7 +1411,7 @@ pub fn extract_images_from_pdf_cancel(
     let pdf_bytes = read_pdf_bounded(input)?;
     let doc = LopdfDoc::load_mem(&pdf_bytes).map_err(|e| format!("Failed to read PDF: {}", e))?;
 
-    // Collect /SMask references so alpha masks aren't emitted as standalone images.
+    // Collect /SMask and explicit /Mask XObject references so alpha masks aren't emitted as standalone images.
     let mut smask_ids = HashSet::new();
     for object in doc.objects.values() {
         let Ok(stream) = object.as_stream() else {
@@ -1390,6 +1419,9 @@ pub fn extract_images_from_pdf_cancel(
         };
         if let Ok(Object::Reference(sm_id)) = stream.dict.get(b"SMask") {
             smask_ids.insert(*sm_id);
+        }
+        if let Ok(Object::Reference(m_id)) = stream.dict.get(b"Mask") {
+            smask_ids.insert(*m_id);
         }
     }
 
@@ -1441,11 +1473,22 @@ pub fn extract_images_from_pdf_cancel(
         }
         let max_stream = need.saturating_add(sh as usize).min(rem_budget);
         let inter_stream = max_stream.saturating_mul(2).saturating_add(4096).min(rem_budget);
-        let alpha_raw = decode_pdf_stream_bounded(&doc, sm, 0, sw, 1, inter_stream, max_stream).ok()?;
-        if alpha_raw.len() < need {
-            return None;
-        }
-        let mut g = image::GrayImage::from_raw(sw, sh, alpha_raw[..need].to_vec())?;
+        let sm_filters = parse_pdf_filters_strict(&doc, &sm.dict).unwrap_or_default();
+        let mut g = if sm_filters.len() == 1 && sm_filters[0].as_slice() == b"DCTDecode" {
+            let mut r = ImageReader::with_format(Cursor::new(&sm.content), ImageFormat::Jpeg);
+            let mut lim = image::Limits::default();
+            lim.max_image_width = Some(sw);
+            lim.max_image_height = Some(sh);
+            lim.max_alloc = Some((smask_mem as u64).saturating_mul(2).min(rem_budget as u64));
+            r.limits(lim);
+            r.decode().ok()?.into_luma8()
+        } else {
+            let alpha_raw = decode_pdf_stream_bounded(&doc, sm, 0, sw, 1, inter_stream, max_stream).ok()?;
+            if alpha_raw.len() < need {
+                return None;
+            }
+            image::GrayImage::from_raw(sw, sh, alpha_raw[..need].to_vec())?
+        };
         if let Some(dec) = read_decode_array(&doc, &sm.dict, 2) {
             for px in g.pixels_mut() {
                 let v = apply_decode_byte(px[0] as f32 / 255.0, dec[0], dec[1]);
@@ -1700,6 +1743,40 @@ pub fn extract_images_from_pdf_cancel(
                 .and_then(|o| resolve_obj(&doc, o))
                 .and_then(|o| o.as_i64().ok())
                 .unwrap_or(8);
+            if bpc == 1 && matches!(pdf_cs, PdfColorSpace::Gray) {
+                let row_bytes = (width as usize).div_ceil(8);
+                let max_raw = row_bytes.saturating_mul(height as usize).min(rem_budget);
+                let inter_raw = max_raw.saturating_mul(2).saturating_add(4096).min(rem_budget);
+                if let Ok(decoded) = decode_pdf_stream_bounded(&doc, stream, 0, width, 1, inter_raw, max_raw) {
+                    if decoded.len() >= row_bytes.saturating_mul(height as usize) {
+                        let dec = read_decode_array(&doc, &stream.dict, 2);
+                        let invert = dec.as_ref().is_some_and(|d| d[0] > d[1]);
+                        let mut rgb = Vec::with_capacity(expected_px * 3);
+                        for y in 0..height as usize {
+                            let row = &decoded[y * row_bytes..(y + 1) * row_bytes];
+                            for x in 0..width as usize {
+                                let bit = (row[x / 8] >> (7 - (x % 8))) & 1;
+                                let v = if (bit == 1) ^ invert { 255u8 } else { 0u8 };
+                                rgb.extend_from_slice(&[v, v, v]);
+                            }
+                        }
+                        if let Some(im) = image::RgbImage::from_raw(width, height, rgb) {
+                            let mut png_bytes = Vec::new();
+                            let mut cur = Cursor::new(&mut png_bytes);
+                            if DynamicImage::ImageRgb8(im).write_to(&mut cur, ImageFormat::Png).is_ok()
+                                && !png_bytes.is_empty()
+                            {
+                                total_decoded_bytes = total_decoded_bytes.saturating_add(img_mem_est);
+                                zip.start_file(format!("image_{:03}.png", idx), zip_opts)
+                                    .map_err(|e| e.to_string())?;
+                                zip.write_all(&png_bytes).map_err(|e| e.to_string())?;
+                                idx += 1;
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
             if bpc != 8 {
                 continue;
             }
@@ -1900,7 +1977,7 @@ pub fn make_gif_cancel(
         let ffmpeg = crate::state::find_binary("ffmpeg")
             .ok_or_else(|| "FFmpeg is required to turn video into GIF".to_string())?;
         let vf = format!(
-            "fps={},scale='min({},iw)':-1:flags=lanczos,split[s0][s1];[s0]palettegen=stats_mode=diff[p];[s1][p]paletteuse=dither=sierra2_4a",
+            "fps={},scale='min({},iw)':'min(1920,ih)':force_original_aspect_ratio=decrease:flags=lanczos,split[s0][s1];[s0]palettegen=stats_mode=diff[p];[s1][p]paletteuse=dither=sierra2_4a",
             safe_fps, safe_w
         );
         let mut cmd = std::process::Command::new(&ffmpeg);
@@ -1994,13 +2071,17 @@ pub fn make_gif_cancel(
                 fs::write(frame_dir.join(format!("frame_{:06}.png", idx)), png_bytes)
                     .map_err(|e| e.to_string())?;
             }
-            let vf = "format=rgba,split[s0][s1];[s0]palettegen=max_colors=256:stats_mode=diff:reserve_transparent=1[p];[s1][p]paletteuse=dither=sierra2_4a:alpha_threshold=128";
+            let stats_mode = if inputs.len() <= 1 { "full" } else { "diff" };
+            let vf = format!(
+                "format=rgba,split[s0][s1];[s0]palettegen=max_colors=256:stats_mode={}:reserve_transparent=1[p];[s1][p]paletteuse=dither=sierra2_4a:alpha_threshold=128",
+                stats_mode
+            );
             let mut cmd = std::process::Command::new(&ffmpeg);
             #[cfg(windows)]
             cmd.creation_flags(CREATE_NO_WINDOW);
             cmd.args(["-y", "-framerate", &safe_fps.to_string(), "-start_number", "0", "-i"])
                 .arg(frame_dir.join("frame_%06d.png"))
-                .args(["-vf", vf, "-loop", "0"])
+                .args(["-vf", &vf, "-loop", "0"])
                 .arg(&tmp_gif);
             let out = crate::state::run_command_with_timeout_cancel(
                 &mut cmd,

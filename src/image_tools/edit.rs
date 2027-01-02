@@ -486,7 +486,7 @@ fn anchor_origin(iw: u32, ih: u32, ow: u32, oh: u32, pos: WatermarkPos, margin: 
     (x, y)
 }
 
-fn rotate_patch_rgba(src: &RgbaImage, angle_deg: f32) -> RgbaImage {
+pub(crate) fn rotate_patch_rgba(src: &RgbaImage, angle_deg: f32) -> RgbaImage {
     let clamped = if angle_deg.is_finite() {
         angle_deg.clamp(-180.0, 180.0)
     } else {
@@ -511,11 +511,30 @@ fn rotate_patch_rgba(src: &RgbaImage, angle_deg: f32) -> RgbaImage {
         let dy = y as f32 - dcy;
         let sx = dx * cos_a + dy * sin_a + cx;
         let sy = -dx * sin_a + dy * cos_a + cy;
-        if sx < -0.5 || sy < -0.5 || sx > w as f32 - 0.5 || sy > h as f32 - 0.5 {
+        let max_x = (w.saturating_sub(1)) as f32;
+        let max_y = (h.saturating_sub(1)) as f32;
+        if sx <= -1.0 || sy <= -1.0 || sx >= max_x + 1.0 || sy >= max_y + 1.0 {
             continue;
         }
-        let x0 = sx.floor().clamp(0.0, w as f32 - 1.0) as u32;
-        let y0 = sy.floor().clamp(0.0, h as f32 - 1.0) as u32;
+        let cov_x = if sx < 0.0 {
+            sx + 1.0
+        } else if sx > max_x {
+            max_x + 1.0 - sx
+        } else {
+            1.0
+        }
+        .clamp(0.0, 1.0);
+        let cov_y = if sy < 0.0 {
+            sy + 1.0
+        } else if sy > max_y {
+            max_y + 1.0 - sy
+        } else {
+            1.0
+        }
+        .clamp(0.0, 1.0);
+        let edge_cov = cov_x * cov_y;
+        let x0 = sx.floor().clamp(0.0, max_x) as u32;
+        let y0 = sy.floor().clamp(0.0, max_y) as u32;
         let x1 = (x0 + 1).min(w - 1);
         let y1 = (y0 + 1).min(h - 1);
         let fx = (sx - x0 as f32).clamp(0.0, 1.0);
@@ -534,12 +553,13 @@ fn rotate_patch_rgba(src: &RgbaImage, angle_deg: f32) -> RgbaImage {
             prem[2] += p[2] as f32 * a * wt;
             prem[3] += a * wt;
         }
-        if prem[3] > 1e-4 {
+        let out_a = prem[3] * edge_cov;
+        if out_a > 1e-4 {
             *px = Rgba([
-                (prem[0] / prem[3]).round().clamp(0.0, 255.0) as u8,
-                (prem[1] / prem[3]).round().clamp(0.0, 255.0) as u8,
-                (prem[2] / prem[3]).round().clamp(0.0, 255.0) as u8,
-                (prem[3] * 255.0).round().clamp(0.0, 255.0) as u8,
+                (prem[0] / prem[3].max(1e-4)).round().clamp(0.0, 255.0) as u8,
+                (prem[1] / prem[3].max(1e-4)).round().clamp(0.0, 255.0) as u8,
+                (prem[2] / prem[3].max(1e-4)).round().clamp(0.0, 255.0) as u8,
+                (out_a * 255.0).round().clamp(0.0, 255.0) as u8,
             ]);
         }
     }
@@ -609,8 +629,10 @@ pub fn apply_watermark_img_ex(
                     y += step_y;
                 }
             } else if let Some((nx, ny)) = custom_norm_pos {
-                let x = (nx.clamp(0.0, 1.0) * (iw as f32 - sw as f32)).round() as i64;
-                let y = (ny.clamp(0.0, 1.0) * (ih as f32 - sh as f32)).round() as i64;
+                let cx = nx.clamp(0.0, 1.0) * iw as f32;
+                let cy = ny.clamp(0.0, 1.0) * ih as f32;
+                let x = (cx - sw as f32 * 0.5).clamp(0.0, (iw as f32 - sw as f32).max(0.0)).round() as i64;
+                let y = (cy - sh as f32 * 0.5).clamp(0.0, (ih as f32 - sh as f32).max(0.0)).round() as i64;
                 imageops::overlay(&mut canvas, &stamp, x, y);
             } else {
                 let (x, y) = anchor_origin(iw, ih, sw, sh, pos, margin);
@@ -681,8 +703,10 @@ fn stamp_logo(
             y += step_y;
         }
     } else if let Some((nx, ny)) = custom_norm_pos {
-        let x = (nx.clamp(0.0, 1.0) * (iw as f32 - lw as f32)).round() as i64;
-        let y = (ny.clamp(0.0, 1.0) * (ih as f32 - lh as f32)).round() as i64;
+        let cx = nx.clamp(0.0, 1.0) * iw as f32;
+        let cy = ny.clamp(0.0, 1.0) * ih as f32;
+        let x = (cx - lw as f32 * 0.5).clamp(0.0, (iw as f32 - lw as f32).max(0.0)).round() as i64;
+        let y = (cy - lh as f32 * 0.5).clamp(0.0, (ih as f32 - lh as f32).max(0.0)).round() as i64;
         imageops::overlay(canvas, &stamp, x, y);
     } else {
         let (x, y) = anchor_origin(iw, ih, lw, lh, pos, margin);
@@ -1021,7 +1045,8 @@ pub fn apply_contrast_duotone_img_ex(
 
     let sh = sharpen.clamp(0.0, 2.0);
     if sh > 0.01 && rgba.width() >= 3 && rgba.height() >= 3 {
-        let blurred = blur_premultiplied_rgba(&rgba, 1.0);
+        let sigma = (rgba.width().max(rgba.height()) as f32 / 960.0).clamp(0.8, 4.0);
+        let blurred = blur_premultiplied_rgba(&rgba, sigma);
         for (px, bp) in rgba.pixels_mut().zip(blurred.pixels()) {
             if px[3] == 0 {
                 continue;
@@ -1274,7 +1299,7 @@ pub fn apply_beautify_img_scaled(
                 );
                 if sd < spread {
                     let t = 1.0 - sd.max(0.0) / spread;
-                    blend_pixel(canvas.get_pixel_mut(px, py), 0, 0, 0, t * t * 0.42 * (1.0 - inside));
+                    blend_pixel(canvas.get_pixel_mut(px, py), 0, 0, 0, t * t * 0.42);
                 }
             }
         }

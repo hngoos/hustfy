@@ -412,23 +412,41 @@ fn write_qr_vector_pdf(
         let bg_side = logo_box + pad * 2.0;
         let bx = (page_side - bg_side) * 0.5;
         let by = (page_side - bg_side) * 0.5;
-        if let Some(rect) = Rect::from_xywh(bx, by, bg_side, bg_side) {
-            let mut lpb = PathBuilder::new();
-            lpb.push_rect(rect);
-            if let Some(lp) = lpb.finish() {
-                surface.set_fill(Some(Fill {
-                    paint: PdfRgb::new(bg[0], bg[1], bg[2]).into(),
-                    ..Default::default()
-                }));
-                surface.draw_path(&lp);
-            }
+        let r = (bg_side * 0.18).min(bg_side * 0.5);
+        let k = 0.552_284_8 * r;
+        let mut lpb = PathBuilder::new();
+        lpb.move_to(bx + r, by);
+        lpb.line_to(bx + bg_side - r, by);
+        lpb.cubic_to(bx + bg_side - r + k, by, bx + bg_side, by + r - k, bx + bg_side, by + r);
+        lpb.line_to(bx + bg_side, by + bg_side - r);
+        lpb.cubic_to(bx + bg_side, by + bg_side - r + k, bx + bg_side - r + k, by + bg_side, bx + bg_side - r, by + bg_side);
+        lpb.line_to(bx + r, by + bg_side);
+        lpb.cubic_to(bx + r - k, by + bg_side, bx, by + bg_side - r + k, bx, by + bg_side - r);
+        lpb.line_to(bx, by + r);
+        lpb.cubic_to(bx, by + r - k, bx + r - k, by, bx + r, by);
+        lpb.close();
+        if let Some(lp) = lpb.finish() {
+            surface.set_fill(Some(Fill {
+                paint: PdfRgb::new(bg[0], bg[1], bg[2]).into(),
+                ..Default::default()
+            }));
+            surface.draw_path(&lp);
         }
-        if let Ok(png_bytes) = encode_image_bytes(logo_img, "png", 100) {
+        let max_logo_px = (logo_box.ceil() as u32).clamp(64, 512);
+        let scaled_logo = if logo_img.width().max(logo_img.height()) > max_logo_px {
+            let s = max_logo_px as f32 / logo_img.width().max(logo_img.height()) as f32;
+            let nw = (logo_img.width() as f32 * s).round().max(1.0) as u32;
+            let nh = (logo_img.height() as f32 * s).round().max(1.0) as u32;
+            resize_premultiplied(logo_img, nw, nh, FilterType::Lanczos3)
+        } else {
+            logo_img.clone()
+        };
+        if let Ok(png_bytes) = encode_image_bytes(&scaled_logo, "png", 100) {
             if let Ok(kimg) = KrillaImage::from_png(png_bytes.into(), true) {
-                let s = (logo_box / logo_img.width().max(1) as f32)
-                    .min(logo_box / logo_img.height().max(1) as f32);
-                let dw = (logo_img.width() as f32 * s).max(1.0);
-                let dh = (logo_img.height() as f32 * s).max(1.0);
+                let s = (logo_box / scaled_logo.width().max(1) as f32)
+                    .min(logo_box / scaled_logo.height().max(1) as f32);
+                let dw = (scaled_logo.width() as f32 * s).max(1.0);
+                let dh = (scaled_logo.height() as f32 * s).max(1.0);
                 surface.push_transform(&krilla::geom::Transform::from_translate(
                     (page_side - dw) * 0.5,
                     (page_side - dh) * 0.5,
@@ -535,11 +553,20 @@ pub fn generate_qr_code_ex(
             .quiet_zone(true)
             .build();
         if let Some(ref logo) = logo_img {
-            let png_bytes = encode_image_bytes(logo, "png", 100)?;
+            let side = target_px as f32;
+            let lb = side * 0.22;
+            let max_logo_px = (lb.ceil() as u32).clamp(64, 512);
+            let scaled_logo = if logo.width().max(logo.height()) > max_logo_px {
+                let s = max_logo_px as f32 / logo.width().max(logo.height()) as f32;
+                let nw = (logo.width() as f32 * s).round().max(1.0) as u32;
+                let nh = (logo.height() as f32 * s).round().max(1.0) as u32;
+                resize_premultiplied(logo, nw, nh, FilterType::Lanczos3)
+            } else {
+                logo.clone()
+            };
+            let png_bytes = encode_image_bytes(&scaled_logo, "png", 100)?;
             let b64 = B64_STD.encode(&png_bytes);
             if let Some(end_idx) = svg_markup.rfind("</svg>") {
-                let side = target_px as f32;
-                let lb = side * 0.22;
                 let pad = lb * 0.14;
                 let bg_s = lb + pad * 2.0;
                 let bx = (side - bg_s) * 0.5;
@@ -653,10 +680,10 @@ fn sniff_image_mime(bytes: &[u8], fallback_ext: &str) -> &'static str {
 }
 
 pub fn encode_image_base64(input: &Path, fmt: Base64Format) -> Result<String, String> {
-    const MAX_ENCODE_BYTES: u64 = 50 * 1024 * 1024;
+    const MAX_ENCODE_BYTES: u64 = 32 * 1024 * 1024;
     let meta = fs::metadata(input).map_err(|e| format!("Failed to read image: {}", e))?;
     if meta.len() > MAX_ENCODE_BYTES {
-        return Err("Image exceeds the 50 MB Base64 encoding limit.".into());
+        return Err("Image exceeds the 32 MB Base64 round-trip limit.".into());
     }
     let bytes = fs::read(input).map_err(|e| format!("Failed to read image: {}", e))?;
     let ext = input
@@ -986,8 +1013,12 @@ pub fn sample_color_at(img: &DynamicImage, norm_x: f32, norm_y: f32) -> SampledC
             contrast_black: 1.0,
         };
     }
-    let x = (norm_x.clamp(0.0, 1.0) * (w - 1) as f32).round() as u32;
-    let y = (norm_y.clamp(0.0, 1.0) * (h - 1) as f32).round() as u32;
+    let x = (norm_x.clamp(0.0, 1.0) * w as f32)
+        .floor()
+        .clamp(0.0, (w - 1) as f32) as u32;
+    let y = (norm_y.clamp(0.0, 1.0) * h as f32)
+        .floor()
+        .clamp(0.0, (h - 1) as f32) as u32;
     let px = img.get_pixel(x.min(w - 1), y.min(h - 1));
     let rgb = [px[0], px[1], px[2]];
     SampledColor {

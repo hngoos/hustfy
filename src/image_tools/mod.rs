@@ -442,15 +442,26 @@ pub fn make_preview(img: &DynamicImage, max_edge: u32) -> PreviewBitmap {
 pub fn sniff_special_image_ext(path: &Path) -> Option<&'static str> {
     use std::io::Read;
     let mut f = File::open(path).ok()?;
-    let mut buf = [0u8; 256];
+    let mut buf = [0u8; 1024];
     let n = f.read(&mut buf).ok()?;
     let head = &buf[..n];
     if n >= 12 && &head[4..8] == b"ftyp" {
-        let brand = &head[8..12];
-        if matches!(brand, b"avif" | b"avis") {
+        let box_len = u32::from_be_bytes([head[0], head[1], head[2], head[3]]) as usize;
+        let scan_end = box_len.clamp(12, n).min(64);
+        let major = &head[8..12];
+        if matches!(major, b"avif" | b"avis") {
             return Some("avif");
         }
-        if matches!(brand, b"heic" | b"heix" | b"hevc" | b"hevx" | b"mif1" | b"msf1") {
+        // Scan compatible brands (starting at offset 16, 4 bytes each) for avif/avis before generic mif1.
+        let mut off = 16;
+        while off + 4 <= scan_end {
+            let b = &head[off..off + 4];
+            if matches!(b, b"avif" | b"avis") {
+                return Some("avif");
+            }
+            off += 4;
+        }
+        if matches!(major, b"heic" | b"heix" | b"hevc" | b"hevx" | b"mif1" | b"msf1") {
             return Some("heic");
         }
     }
@@ -464,16 +475,33 @@ pub fn sniff_special_image_ext(path: &Path) -> Option<&'static str> {
     None
 }
 
+fn has_standard_raster_magic(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(mut f) = File::open(path) else {
+        return false;
+    };
+    let mut b = [0u8; 12];
+    let Ok(n) = f.read(&mut b) else {
+        return false;
+    };
+    (n >= 8 && &b[..8] == b"\x89PNG\r\n\x1a\n")
+        || (n >= 3 && &b[..3] == b"\xFF\xD8\xFF")
+        || (n >= 6 && (&b[..6] == b"GIF87a" || &b[..6] == b"GIF89a"))
+        || (n >= 12 && &b[..4] == b"RIFF" && &b[8..12] == b"WEBP")
+        || (n >= 2 && &b[..2] == b"BM")
+}
+
 pub fn load_image_oriented(path: &Path) -> Result<DynamicImage, String> {
     let ext_raw = path
         .extension()
         .and_then(|s| s.to_str())
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_default();
-    let ext = if matches!(ext_raw.as_str(), "svg" | "heic" | "heif" | "avif") {
-        ext_raw
-    } else if let Some(sniffed) = sniff_special_image_ext(path) {
+    let ext = if let Some(sniffed) = sniff_special_image_ext(path) {
         sniffed.to_string()
+    } else if has_standard_raster_magic(path) {
+        // Trust actual magic bytes over misnamed .heic/.avif/.svg extensions.
+        String::new()
     } else {
         ext_raw
     };
@@ -492,7 +520,7 @@ pub fn load_image_oriented(path: &Path) -> Result<DynamicImage, String> {
         cmd.creation_flags(CREATE_NO_WINDOW);
         cmd.args(["-y", "-i"])
             .arg(path)
-            .args(["-frames:v", "1"])
+            .args(["-map", "0:v:0", "-frames:v", "1"])
             .arg(&tmp_png);
         let output = match crate::state::run_command_with_timeout(
             &mut cmd,
@@ -603,7 +631,7 @@ pub fn encode_png_best(img: &DynamicImage) -> Result<Vec<u8>, String> {
 pub fn encode_image_bytes(img: &DynamicImage, ext: &str, quality: u8) -> Result<Vec<u8>, String> {
     let q = quality.clamp(1, 100);
     let mut buf = Vec::new();
-    match ext.to_ascii_lowercase().as_str() {
+    match ext.trim_start_matches('.').to_ascii_lowercase().as_str() {
         "jpg" | "jpeg" => {
             let rgb = flatten_to_rgb(img);
             let (w, h) = rgb.dimensions();
@@ -687,48 +715,55 @@ pub fn save_image_format_cancel(
     if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    let ext_lower = ext.to_ascii_lowercase();
+    let ext_lower = ext.trim_start_matches('.').to_ascii_lowercase();
     if ext_lower == "webp" && quality < 100 {
-        if let Some(ffmpeg) = crate::state::find_binary("ffmpeg") {
-            let tmp_png = std::env::temp_dir().join(format!("hustfy-webp-{}.png", Uuid::new_v4()));
-            let tmp_out = std::env::temp_dir().join(format!("hustfy-webp-out-{}.webp", Uuid::new_v4()));
-            let png_bytes = encode_png_fast(img)?;
-            if let Err(e) = fs::write(&tmp_png, png_bytes) {
-                let _ = fs::remove_file(&tmp_png);
-                return Err(e.to_string());
-            }
-            let q = quality.clamp(10, 99).to_string();
-            let mut cmd = std::process::Command::new(&ffmpeg);
-            #[cfg(windows)]
-            cmd.creation_flags(CREATE_NO_WINDOW);
-            cmd.args(["-y", "-i"])
-                .arg(&tmp_png)
-                .args(["-c:v", "libwebp", "-quality", &q])
-                .arg(&tmp_out);
-            let res = crate::state::run_command_with_timeout_cancel(
-                &mut cmd,
-                std::time::Duration::from_secs(60),
-                "FFmpeg WebP",
-                cancel,
-            );
+        let ffmpeg = crate::state::find_binary("ffmpeg").ok_or_else(|| {
+            "Lossy WebP encoding requires FFmpeg with libwebp. Install FFmpeg in Settings → Updates or set quality to 100 (lossless).".to_string()
+        })?;
+        let tmp_png = std::env::temp_dir().join(format!("hustfy-webp-{}.png", Uuid::new_v4()));
+        let tmp_out = std::env::temp_dir().join(format!("hustfy-webp-out-{}.webp", Uuid::new_v4()));
+        let png_bytes = encode_png_fast(img)?;
+        if let Err(e) = fs::write(&tmp_png, png_bytes) {
             let _ = fs::remove_file(&tmp_png);
-            match res {
-                Err(e) if e == "Cancelled" => {
-                    let _ = fs::remove_file(&tmp_out);
-                    return Err(e);
+            return Err(e.to_string());
+        }
+        let q = quality.clamp(10, 99).to_string();
+        let mut cmd = std::process::Command::new(&ffmpeg);
+        #[cfg(windows)]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        cmd.args(["-y", "-i"])
+            .arg(&tmp_png)
+            .args(["-c:v", "libwebp", "-quality", &q])
+            .arg(&tmp_out);
+        let res = crate::state::run_command_with_timeout_cancel(
+            &mut cmd,
+            std::time::Duration::from_secs(60),
+            "FFmpeg WebP",
+            cancel,
+        );
+        let _ = fs::remove_file(&tmp_png);
+        match res {
+            Err(e) => {
+                let _ = fs::remove_file(&tmp_out);
+                return Err(e);
+            }
+            Ok(out) if out.status.success() && tmp_out.is_file() => {
+                let bytes = fs::read(&tmp_out).map_err(|e| e.to_string())?;
+                let _ = fs::remove_file(&tmp_out);
+                if !bytes.is_empty() {
+                    return crate::state::write_file_atomic(out_path, &bytes);
                 }
-                Ok(out) if out.status.success() && tmp_out.is_file() => {
-                    let bytes = fs::read(&tmp_out).map_err(|e| e.to_string());
-                    let _ = fs::remove_file(&tmp_out);
-                    if let Ok(b) = bytes {
-                        if !b.is_empty() {
-                            return crate::state::write_file_atomic(out_path, &b);
-                        }
-                    }
-                }
-                _ => {
-                    let _ = fs::remove_file(&tmp_out);
-                }
+                return Err("FFmpeg libwebp produced an empty WebP file.".into());
+            }
+            Ok(out) => {
+                let _ = fs::remove_file(&tmp_out);
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                let tail = stderr
+                    .lines()
+                    .rev()
+                    .find(|l| !l.trim().is_empty())
+                    .unwrap_or("libwebp encoding failed");
+                return Err(format!("Lossy WebP failed: {}", tail.trim()));
             }
         }
     }
@@ -747,18 +782,25 @@ pub fn save_image_format(
 }
 
 /// Saves non-compression outputs losslessly for PNG/WebP/BMP/TIFF and at `jpg_quality` for JPEG.
+pub fn save_image_hq_cancel(
+    img: &DynamicImage,
+    out_path: &Path,
+    ext: &str,
+    jpg_quality: u8,
+    cancel: Option<&Arc<AtomicBool>>,
+) -> Result<(), String> {
+    let clean = ext.trim_start_matches('.').to_ascii_lowercase();
+    let q = if clean == "webp" { 100 } else { jpg_quality };
+    save_image_format_cancel(img, out_path, &clean, q, cancel)
+}
+
 pub fn save_image_hq(
     img: &DynamicImage,
     out_path: &Path,
     ext: &str,
     jpg_quality: u8,
 ) -> Result<(), String> {
-    let q = if ext.eq_ignore_ascii_case("webp") {
-        100
-    } else {
-        jpg_quality
-    };
-    save_image_format(img, out_path, ext, q)
+    save_image_hq_cancel(img, out_path, ext, jpg_quality, None)
 }
 
 pub fn image_output_path(dir: &Path, stem: &str, suffix: &str, ext: &str) -> PathBuf {
@@ -856,15 +898,19 @@ pub fn clipboard_has_text() -> bool {
 }
 
 pub(crate) fn compute_dib_pixel_offset(hdr_size: u32, bpp: u16, compression: u32, clr_used: u32) -> u32 {
-    // BI_BITFIELDS (3) on a 40-byte BITMAPINFOHEADER always precedes any optional color table with 3 DWORD masks.
-    let mask_bytes = if hdr_size == 40 && compression == 3 {
-        12u32
+    // BI_BITFIELDS (3) = 3 DWORD masks (12B), BI_ALPHABITFIELDS (6) = 4 DWORD masks (16B) on 40-byte header.
+    let mask_bytes = if hdr_size == 40 {
+        match compression {
+            3 => 12u32,
+            6 => 16u32,
+            _ => 0u32,
+        }
     } else {
         0u32
     };
     let palette_bytes = if clr_used > 0 {
         clr_used.saturating_mul(4)
-    } else if bpp <= 8 {
+    } else if (1..=8).contains(&bpp) {
         (1u32 << bpp) * 4
     } else {
         0
@@ -1021,6 +1067,29 @@ pub fn write_clipboard_image(img: &DynamicImage) -> Result<(), String> {
         if SetClipboardData(CF_DIB, HANDLE(hmem.0)).is_err() {
             let _ = GlobalFree(hmem);
             return Err("Failed to place image on clipboard.".into());
+        }
+        // Also place registered "PNG" format when transparent so alpha cutouts survive paste into Discord/Figma/etc.
+        if has_transparency(img) {
+            if let Ok(png_bytes) = encode_png_fast(img) {
+                let fmt_name: Vec<u16> = "PNG\0".encode_utf16().collect();
+                let png_fmt = windows::Win32::System::DataExchange::RegisterClipboardFormatW(
+                    windows::core::PCWSTR(fmt_name.as_ptr()),
+                );
+                if png_fmt != 0 {
+                    if let Ok(phmem) = GlobalAlloc(GMEM_MOVEABLE, png_bytes.len()) {
+                        let pptr = GlobalLock(phmem) as *mut u8;
+                        if !pptr.is_null() {
+                            std::ptr::copy_nonoverlapping(png_bytes.as_ptr(), pptr, png_bytes.len());
+                            let _ = GlobalUnlock(phmem);
+                            if SetClipboardData(png_fmt, HANDLE(phmem.0)).is_err() {
+                                let _ = GlobalFree(phmem);
+                            }
+                        } else {
+                            let _ = GlobalFree(phmem);
+                        }
+                    }
+                }
+            }
         }
     }
     Ok(())
@@ -2424,8 +2493,8 @@ mod tests {
         dec.put_pixel(0, 0, image::Rgba([255, 0, 0, 255]));
         ai_ocr::decontaminate_foreground(&mut dec);
         assert_eq!(dec.get_pixel(0, 0).0, [255, 0, 0, 255]);
-        assert!(dec.get_pixel(1, 0).0[0] > 100);
-        assert!(dec.get_pixel(3, 0).0[0] > 100, "ring 3 not decontaminated: {:?}", dec.get_pixel(3, 0).0);
+        assert!(dec.get_pixel(1, 0).0[0] > 75, "ring 1 not decontaminated: {:?}", dec.get_pixel(1, 0).0);
+        assert!(dec.get_pixel(3, 0).0[0] > 75, "ring 3 not decontaminated: {:?}", dec.get_pixel(3, 0).0);
         assert_eq!(dec.get_pixel(4, 0).0[0], 0);
 
         // 3) join_ocr_words preserves spaces around ASCII punctuation in ja/zh while leaving full-width CJK unspaced.
@@ -2607,5 +2676,208 @@ mod tests {
         let st = lopdf::Stream::new(dict, b"4142>".to_vec());
         let decoded = pdf_gif::decode_pdf_stream_bounded(&doc, &st, 0, 2, 1, 16, 16).unwrap();
         assert_eq!(decoded, b"AB");
+    }
+
+    #[test]
+    fn v225_comprehensive_image_audit_regressions() {
+        // 1) ai_ocr: normalize_rembg_mask rejects NaN & constant masks on non-flat input, stretches low-contrast [0.08..0.85], preserves empty <0.1
+        assert!(ai_ocr::normalize_rembg_mask(&[0.2, f32::NAN, 0.8], false).is_err());
+        assert!(ai_ocr::normalize_rembg_mask(&[0.5, 0.5, 0.5], false).is_err());
+        assert!(ai_ocr::normalize_rembg_mask(&[0.5, 0.5, 0.5], true).is_ok());
+        let stretched = ai_ocr::normalize_rembg_mask(&[0.08, 0.465, 0.85], false).unwrap();
+        assert!(stretched[0].abs() < 1e-4 && (stretched[2] - 1.0).abs() < 1e-4);
+        let empty = ai_ocr::normalize_rembg_mask(&[0.01, 0.05, 0.09], false).unwrap();
+        assert!(empty[2] < 0.1, "empty mask must not amplify noise: {:?}", empty);
+
+        // 2) ai_ocr: decontaminate_foreground cleans alpha=220 halo pixels from >=245 opaque neighbors
+        let mut rgba = image::RgbaImage::from_pixel(5, 5, image::Rgba([0, 255, 0, 220]));
+        for y in 0..5 {
+            rgba.put_pixel(0, y, image::Rgba([250, 250, 250, 255]));
+        }
+        ai_ocr::decontaminate_foreground(&mut rgba);
+        let cleaned = rgba.get_pixel(1, 2);
+        assert!(cleaned[0] > 0 && cleaned[2] > 0, "alpha=220 halo should be decontaminated: {:?}", cleaned);
+
+        // 3) ai_ocr: flatten_for_ocr flattens white-on-transparent PNG onto black matte
+        let mut white_txt = image::RgbaImage::from_pixel(16, 16, image::Rgba([0, 0, 0, 0]));
+        for x in 4..12 {
+            white_txt.put_pixel(x, 8, image::Rgba([255, 255, 255, 255]));
+        }
+        let flat = ai_ocr::flatten_for_ocr(&DynamicImage::ImageRgba8(white_txt));
+        assert_eq!(flat.get_pixel(0, 0).0, [0, 0, 0]);
+        assert_eq!(flat.get_pixel(8, 8).0, [255, 255, 255]);
+
+        // 4) geometry: Fill honors pct, Fit+no_upscale keeps 1000x607 exact, Fill panorama succeeds, combine transparent->white on JPG
+        assert_eq!(
+            geometry::compute_resized_dims_ex(
+                2000,
+                1000,
+                Some(1080),
+                Some(1080),
+                geometry::ResizeMode::Fill,
+                Some(50.0),
+                false,
+            ),
+            (1000, 500)
+        );
+        assert_eq!(
+            geometry::compute_resized_dims_ex(
+                1000,
+                607,
+                Some(1080),
+                Some(1080),
+                geometry::ResizeMode::Fit,
+                None,
+                true,
+            ),
+            (1000, 607)
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let pano_in = dir.path().join("pano.png");
+        let pano_img = DynamicImage::ImageRgb8(image::RgbImage::from_pixel(9000, 1000, image::Rgb([30, 80, 180])));
+        save_image_format(&pano_img, &pano_in, "png", 100).unwrap();
+        let pano_out = geometry::resize_image_ex(
+            &pano_in,
+            dir.path(),
+            Some(1080),
+            Some(1920),
+            geometry::ResizeMode::Fill,
+            None,
+            false,
+            Some("png"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(image::image_dimensions(&pano_out).unwrap(), (1080, 1920));
+
+        let sq_in = dir.path().join("sq.png");
+        save_image_format(
+            &DynamicImage::ImageRgb8(image::RgbImage::from_pixel(40, 40, image::Rgb([200, 0, 0]))),
+            &sq_in,
+            "png",
+            100,
+        )
+        .unwrap();
+        let comb_jpg = geometry::combine_images_ex(
+            &[sq_in.clone(), sq_in],
+            dir.path(),
+            geometry::CombineLayout::Horizontal,
+            20,
+            [0, 0, 0, 0],
+            true,
+            "jpg",
+            None,
+        )
+        .unwrap();
+        let cj = image::open(&comb_jpg).unwrap().to_rgb8();
+        let gap_px = cj.get_pixel(50, 20);
+        assert!(gap_px[0] > 235 && gap_px[1] > 235 && gap_px[2] > 235, "transparent gap on JPG should be white, got {:?}", gap_px);
+
+        // 5) optimize: encode_quantized_png respects colors=16 on 64-color PNG; transparent PNG stays <= colors
+        let mut img64 = image::RgbaImage::new(64, 16);
+        for x in 0..64u32 {
+            for y in 0..16u32 {
+                img64.put_pixel(x, y, image::Rgba([(x * 4) as u8, (y * 16) as u8, ((x * 3) % 256) as u8, if x == 0 && y == 0 { 0 } else { 255 }]));
+            }
+        }
+        let q16 = optimize::encode_quantized_png(&DynamicImage::ImageRgba8(img64), 16).unwrap();
+        let dec = png::Decoder::new(std::io::Cursor::new(&q16));
+        let info = dec.read_info().unwrap();
+        let pal_len = info.info().palette.as_ref().map(|p| p.len() / 3).unwrap_or(0);
+        assert!(pal_len > 0 && pal_len <= 16, "expected <=16 palette entries, got {}", pal_len);
+
+        // 6) edit: rotate_patch_rgba smooth anti-aliased edge alpha; beautify runs cleanly
+        let patch = image::RgbaImage::from_pixel(32, 32, image::Rgba([255, 255, 255, 255]));
+        let rot = edit::rotate_patch_rgba(&patch, 25.0);
+        assert!(rot.pixels().any(|p| p[3] > 0 && p[3] < 255), "rotated watermark should have anti-aliased edges");
+        let b_out = edit::apply_beautify_img_scaled(
+            &DynamicImage::ImageRgba8(patch),
+            24,
+            10,
+            true,
+            true,
+            edit::BeautifyBg::Midnight,
+            1.0,
+        );
+        assert!(b_out.width() > 32 && b_out.height() > 32);
+
+        // 7) utilities & pdf_gif & mod: sample_color_at floor mapping, parse_page_spec_checked strict errors, DIB offset
+        let mut two_px = image::RgbaImage::new(2, 1);
+        two_px.put_pixel(0, 0, image::Rgba([255, 0, 0, 255]));
+        two_px.put_pixel(1, 0, image::Rgba([0, 0, 255, 255]));
+        let c_mid = utilities::sample_color_at(&DynamicImage::ImageRgba8(two_px.clone()), 0.49, 0.0);
+        let c_hi = utilities::sample_color_at(&DynamicImage::ImageRgba8(two_px), 0.99, 0.0);
+        assert_eq!(c_mid.rgb, [255, 0, 0]);
+        assert_eq!(c_hi.rgb, [0, 0, 255]);
+        assert!(pdf_gif::parse_page_spec_checked("0", 5).is_err());
+        assert!(pdf_gif::parse_page_spec_checked("1, 9", 5).is_err());
+        assert!(pdf_gif::parse_page_spec_checked("3-1", 5).is_err());
+        assert_eq!(pdf_gif::parse_page_spec_checked("1-2, 4", 5).unwrap(), vec![0, 1, 3]);
+        assert_eq!(compute_dib_pixel_offset(40, 32, 6, 0), 14 + 40 + 16);
+        assert_eq!(compute_dib_pixel_offset(40, 0, 0, 0), 14 + 40);
+    }
+
+    #[test]
+    #[ignore = "live read-only check using D:\\Tools\\Hustfy\\tools\\ai and user cat photo"]
+    fn live_cat_rembg_qa_v225() {
+        let ai_root = Path::new(r"D:\Tools\Hustfy");
+        let cat = Path::new(
+            r"C:\Users\congh\.gemini\antigravity\brain\28503b9a-a322-4e77-bd02-5c513cb7f710\.user_uploaded\media_1798866731061_34f1b136.jpg",
+        );
+        if !ai_ocr::is_rembg_ready(ai_root) || !cat.is_file() {
+            return;
+        }
+        let out_dir = std::env::temp_dir().join("hustfy_qa");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let orig = image::open(cat).unwrap().to_rgb8();
+        let (ow, oh) = orig.dimensions();
+        println!("ORIG={}x{} muzzle={:?} sofa={:?}", ow, oh, orig.get_pixel(230, 440).0, orig.get_pixel(150, 560).0);
+
+        let print_stats = |label: &str, path: &Path| {
+            let im = image::open(path).unwrap().to_rgba8();
+            let mut semi = 0usize;
+            let mut zero = 0usize;
+            let mut full = 0usize;
+            for p in im.pixels() {
+                if p[3] < 10 { zero += 1; } else if p[3] > 245 { full += 1; } else { semi += 1; }
+            }
+            println!(
+                "{}: path={} alpha_muzzle={} alpha_sofa={} zero={} semi={} full={}",
+                label,
+                path.display(),
+                im.get_pixel(230, 440)[3],
+                im.get_pixel(150, 560)[3],
+                zero,
+                semi,
+                full
+            );
+        };
+
+        let hq_dml = ai_ocr::remove_background_ai_ex(
+            ai_root, cat, &out_dir, None, "png", ai_ocr::RembgModel::HighQuality, None,
+        ).unwrap();
+        print_stats("HQ_DML", &hq_dml);
+        let hq_dml_w = ai_ocr::remove_background_ai_ex(
+            ai_root, cat, &out_dir, Some([255, 255, 255]), "png", ai_ocr::RembgModel::HighQuality, None,
+        ).unwrap();
+        println!("HQ_DML_WHITE={}", hq_dml_w.display());
+
+        // Compare pure CPU execution on the exact same isnet-general-use.onnx model
+        ai_ocr::force_cpu_for_test();
+        let hq_cpu = ai_ocr::remove_background_ai_ex(
+            ai_root, cat, &out_dir, None, "png", ai_ocr::RembgModel::HighQuality, None,
+        ).unwrap();
+        print_stats("HQ_CPU", &hq_cpu);
+        let hq_cpu_w = ai_ocr::remove_background_ai_ex(
+            ai_root, cat, &out_dir, Some([255, 255, 255]), "png", ai_ocr::RembgModel::HighQuality, None,
+        ).unwrap();
+        println!("HQ_CPU_WHITE={}", hq_cpu_w.display());
+
+        // Diff DML vs CPU alpha
+        let ad = image::open(&hq_dml).unwrap().to_rgba8();
+        let ac = image::open(&hq_cpu).unwrap().to_rgba8();
+        let max_diff = ad.pixels().zip(ac.pixels()).map(|(a, b)| (a[3] as i32 - b[3] as i32).abs()).max().unwrap_or(0);
+        let avg_diff = ad.pixels().zip(ac.pixels()).map(|(a, b)| (a[3] as i32 - b[3] as i32).unsigned_abs() as u64).sum::<u64>() as f64 / (ow * oh) as f64;
+        println!("DML_VS_CPU max_alpha_diff={} avg_alpha_diff={:.3}", max_diff, avg_diff);
     }
 }

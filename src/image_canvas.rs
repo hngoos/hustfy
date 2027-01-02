@@ -19,6 +19,9 @@ pub enum CanvasMode {
     },
     ColorPick {
         point: Option<[f32; 2]>,
+        hover_point: Option<[f32; 2]>,
+        hover_color: Option<[u8; 3]>,
+        hover_hex: Option<String>,
     },
     DragPoint {
         point: [f32; 2],
@@ -37,6 +40,7 @@ pub enum CanvasEvent {
     RedactBoxAdded([f32; 4]),
     RedactTooSmall,
     ColorPicked([f32; 2]),
+    ColorHovered(Option<[f32; 2]>),
     PointMoved([f32; 2]),
     CompareSplitChanged(f32),
     PanSet([f32; 2]),
@@ -652,10 +656,39 @@ impl canvas::Program<CanvasEvent> for OverlayProgram {
                 Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
                     let pos = cursor.position_in(bounds)?;
                     if fitted.contains(pos) {
+                        state.dragging = true;
                         let norm = to_norm(pos, fitted);
                         return Some(canvas::Action::publish(CanvasEvent::ColorPicked(norm)));
                     }
                     None
+                }
+                Event::Mouse(mouse::Event::CursorMoved { .. }) => {
+                    if let Some(pos) = cursor.position_in(bounds) {
+                        if fitted.contains(pos) {
+                            let norm = to_norm(pos, fitted);
+                            if state.dragging {
+                                return Some(canvas::Action::publish(CanvasEvent::ColorPicked(norm)));
+                            }
+                            return Some(canvas::Action::publish(CanvasEvent::ColorHovered(Some(norm))));
+                        }
+                    }
+                    if state.dragging {
+                        if let Some(pos) = cursor.position() {
+                            let local = Point::new(pos.x - bounds.x, pos.y - bounds.y);
+                            let norm = to_norm(local, fitted);
+                            return Some(canvas::Action::publish(CanvasEvent::ColorPicked(norm)));
+                        }
+                        None
+                    } else {
+                        Some(canvas::Action::publish(CanvasEvent::ColorHovered(None)))
+                    }
+                }
+                Event::Mouse(mouse::Event::CursorLeft) if !state.dragging => {
+                    Some(canvas::Action::publish(CanvasEvent::ColorHovered(None)))
+                }
+                Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) if state.dragging => {
+                    state.dragging = false;
+                    Some(canvas::Action::capture())
                 }
                 _ => None,
             },
@@ -1088,7 +1121,12 @@ impl canvas::Program<CanvasEvent> for OverlayProgram {
                         }
                     }
                 }
-                CanvasMode::ColorPick { point } => {
+                CanvasMode::ColorPick {
+                    point,
+                    hover_point,
+                    hover_color,
+                    hover_hex,
+                } => {
                     if let Some([nx, ny]) = point {
                         let px = fitted.x + nx * fitted.width;
                         let py = fitted.y + ny * fitted.height;
@@ -1101,6 +1139,66 @@ impl canvas::Program<CanvasEvent> for OverlayProgram {
                             &ring,
                             Stroke::default().with_color(Color::WHITE).with_width(1.6),
                         );
+                        let dot = Path::circle(Point::new(px, py), 1.8);
+                        frame.fill(&dot, Color::WHITE);
+                    }
+                    if let (Some([hx, hy]), Some([r, g, b])) = (hover_point, hover_color) {
+                        let px = fitted.x + hx * fitted.width;
+                        let py = fitted.y + hy * fitted.height;
+                        // Precision crosshair at cursor pixel
+                        let ch_h = Path::line(Point::new(px - 6.0, py), Point::new(px + 6.0, py));
+                        let ch_v = Path::line(Point::new(px, py - 6.0), Point::new(px, py + 6.0));
+                        let ch_bg = Stroke::default().with_color(Color::BLACK).with_width(2.6);
+                        let ch_fg = Stroke::default().with_color(Color::WHITE).with_width(1.2);
+                        frame.stroke(&ch_h, ch_bg);
+                        frame.stroke(&ch_v, ch_bg);
+                        frame.stroke(&ch_h, ch_fg);
+                        frame.stroke(&ch_v, ch_fg);
+
+                        // Floating eyedropper loupe + HEX pill (auto-flips near canvas edges)
+                        let pill_w = 88.0_f32;
+                        let pill_h = 30.0_f32;
+                        let off_x = if px + 16.0 + pill_w > bounds.width {
+                            -(16.0 + pill_w)
+                        } else {
+                            16.0
+                        };
+                        let off_y = if py - 14.0 - pill_h < 0.0 {
+                            16.0
+                        } else {
+                            -(14.0 + pill_h)
+                        };
+                        let bx = (px + off_x).clamp(4.0, (bounds.width - pill_w - 4.0).max(4.0));
+                        let by = (py + off_y).clamp(4.0, (bounds.height - pill_h - 4.0).max(4.0));
+                        frame.fill_rectangle(
+                            Point::new(bx, by),
+                            Size::new(pill_w, pill_h),
+                            Color::from_rgba(0.06, 0.06, 0.08, 0.92),
+                        );
+                        frame.stroke_rectangle(
+                            Point::new(bx, by),
+                            Size::new(pill_w, pill_h),
+                            Stroke::default()
+                                .with_color(Color::from_rgba(1.0, 1.0, 1.0, 0.28))
+                                .with_width(1.0),
+                        );
+                        let sw = Path::circle(Point::new(bx + 15.0, by + pill_h * 0.5), 9.0);
+                        frame.fill(&sw, Color::from_rgb8(*r, *g, *b));
+                        frame.stroke(
+                            &sw,
+                            Stroke::default().with_color(Color::WHITE).with_width(1.4),
+                        );
+                        let hex_txt = hover_hex
+                            .clone()
+                            .unwrap_or_else(|| format!("#{:02X}{:02X}{:02X}", r, g, b));
+                        frame.fill_text(canvas::Text {
+                            content: hex_txt,
+                            position: Point::new(bx + 29.0, by + pill_h * 0.5),
+                            color: Color::WHITE,
+                            size: 11.0.into(),
+                            align_y: iced::alignment::Vertical::Center,
+                            ..canvas::Text::default()
+                        });
                     }
                 }
                 CanvasMode::DragPoint { point, .. } => {

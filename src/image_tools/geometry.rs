@@ -1,6 +1,6 @@
 use super::{
     check_cancel, check_canvas_budget,
-    has_transparency, image_output_path, load_image_oriented, resize_premultiplied, save_image_hq,
+    image_output_path, load_image_oriented, resize_premultiplied, save_image_hq,
     source_stem,
 };
 use image::imageops::{self, FilterType};
@@ -207,6 +207,44 @@ pub fn resize_image(
     )
 }
 
+pub fn compute_resized_dims_ex(
+    ow: u32,
+    oh: u32,
+    target_w: Option<u32>,
+    target_h: Option<u32>,
+    mode: ResizeMode,
+    pct: Option<f32>,
+    no_upscale: bool,
+) -> (u32, u32) {
+    let ow = ow.max(1);
+    let oh = oh.max(1);
+    let valid_pct = pct.filter(|p| p.is_finite() && *p > 0.0);
+    if mode == ResizeMode::Fill && valid_pct.is_none() {
+        if let (Some(tw), Some(th)) = (target_w.filter(|&v| v > 0), target_h.filter(|&v| v > 0)) {
+            let mut dst_w = tw.min(super::MAX_CANVAS_DIM);
+            let mut dst_h = th.min(super::MAX_CANVAS_DIM);
+            if no_upscale && (dst_w > ow || dst_h > oh) {
+                let s = (ow as f64 / dst_w as f64).min(oh as f64 / dst_h as f64);
+                dst_w = ((dst_w as f64 * s).round().max(1.0) as u32).min(ow);
+                dst_h = ((dst_h as f64 * s).round().max(1.0) as u32).min(oh);
+            }
+            return (dst_w, dst_h);
+        }
+    }
+    let keep_aspect = mode != ResizeMode::Stretch;
+    let (mut nw, mut nh) = compute_resized_dims(ow, oh, target_w, target_h, keep_aspect, valid_pct);
+    if no_upscale && (nw > ow || nh > oh) {
+        if keep_aspect {
+            nw = ow;
+            nh = oh;
+        } else {
+            nw = nw.min(ow);
+            nh = nh.min(oh);
+        }
+    }
+    (nw, nh)
+}
+
 fn apply_resize_mode(
     img: &DynamicImage,
     target_w: Option<u32>,
@@ -217,40 +255,29 @@ fn apply_resize_mode(
 ) -> Result<DynamicImage, String> {
     let ow = img.width().max(1);
     let oh = img.height().max(1);
-    if mode == ResizeMode::Fill {
+    let valid_pct = pct.filter(|p| p.is_finite() && *p > 0.0);
+    if mode == ResizeMode::Fill && valid_pct.is_none() {
         if let (Some(tw), Some(th)) = (target_w.filter(|&v| v > 0), target_h.filter(|&v| v > 0)) {
-            let mut dst_w = tw.min(super::MAX_CANVAS_DIM);
-            let mut dst_h = th.min(super::MAX_CANVAS_DIM);
-            if no_upscale && (dst_w > ow || dst_h > oh) {
-                let s = (ow as f64 / dst_w as f64).min(oh as f64 / dst_h as f64);
-                dst_w = ((dst_w as f64 * s).round().max(1.0) as u32).min(ow);
-                dst_h = ((dst_h as f64 * s).round().max(1.0) as u32).min(oh);
-            }
+            let (dst_w, dst_h) =
+                compute_resized_dims_ex(ow, oh, Some(tw), Some(th), mode, None, no_upscale);
             check_canvas_budget(dst_w, dst_h)?;
             let scale = (dst_w as f64 / ow as f64).max(dst_h as f64 / oh as f64);
-            let sw = (ow as f64 * scale).round().max(dst_w as f64) as u32;
-            let sh = (oh as f64 * scale).round().max(dst_h as f64) as u32;
-            if sw > super::MAX_CANVAS_DIM || sh > super::MAX_CANVAS_DIM || (sw as u64) * (sh as u64) > super::MAX_CANVAS_PIXELS {
-                return Err(format!("Intermediate fill resize {}×{} exceeds safety limit.", sw, sh));
-            }
-            let scaled = resize_premultiplied(img, sw, sh, FilterType::Lanczos3);
+            // Crop centered source ROI (with 8px Lanczos tap margin) so wide/tall panoramas never overflow MAX_CANVAS_DIM.
+            let roi_w = ((dst_w as f64 / scale).ceil() as u32 + 8).min(ow).max(1);
+            let roi_h = ((dst_h as f64 / scale).ceil() as u32 + 8).min(oh).max(1);
+            let roi_x = ow.saturating_sub(roi_w) / 2;
+            let roi_y = oh.saturating_sub(roi_h) / 2;
+            let roi = img.crop_imm(roi_x, roi_y, roi_w, roi_h);
+            let sw = (roi_w as f64 * scale).round().max(dst_w as f64) as u32;
+            let sh = (roi_h as f64 * scale).round().max(dst_h as f64) as u32;
+            check_canvas_budget(sw, sh)?;
+            let scaled = resize_premultiplied(&roi, sw, sh, FilterType::Lanczos3);
             let cx = sw.saturating_sub(dst_w) / 2;
             let cy = sh.saturating_sub(dst_h) / 2;
             return Ok(scaled.crop_imm(cx, cy, dst_w, dst_h));
         }
     }
-    let keep_aspect = mode != ResizeMode::Stretch;
-    let (mut nw, mut nh) = compute_resized_dims(ow, oh, target_w, target_h, keep_aspect, pct);
-    if no_upscale && (nw > ow || nh > oh) {
-        if keep_aspect {
-            let s = (ow as f64 / nw as f64).min(oh as f64 / nh as f64).min(1.0);
-            nw = ((nw as f64 * s).round().max(1.0) as u32).min(ow);
-            nh = ((nh as f64 * s).round().max(1.0) as u32).min(oh);
-        } else {
-            nw = nw.min(ow);
-            nh = nh.min(oh);
-        }
-    }
+    let (nw, nh) = compute_resized_dims_ex(ow, oh, target_w, target_h, mode, valid_pct, no_upscale);
     check_canvas_budget(nw, nh)?;
     Ok(resize_premultiplied(img, nw, nh, FilterType::Lanczos3))
 }
@@ -1045,7 +1072,20 @@ pub fn combine_images_ex(
     };
 
     check_canvas_budget(canvas_w, canvas_h)?;
-    let eff_bg = if has_transparency_bg(bg, out_ext) { bg } else { [bg[0], bg[1], bg[2], 255] };
+    let eff_bg = if has_transparency_bg(bg, out_ext) {
+        bg
+    } else if bg[3] < 255 {
+        let a = bg[3] as f32 / 255.0;
+        let inv = 1.0 - a;
+        [
+            (bg[0] as f32 * a + 255.0 * inv).round().clamp(0.0, 255.0) as u8,
+            (bg[1] as f32 * a + 255.0 * inv).round().clamp(0.0, 255.0) as u8,
+            (bg[2] as f32 * a + 255.0 * inv).round().clamp(0.0, 255.0) as u8,
+            255,
+        ]
+    } else {
+        bg
+    };
     let mut canvas = RgbaImage::from_pixel(canvas_w, canvas_h, Rgba(eff_bg));
     // Stream one image at a time onto the canvas so peak RAM drops ~60%.
     for (p, (x, y, dw, dh)) in inputs.iter().zip(placements) {
@@ -1056,7 +1096,6 @@ pub fn combine_images_ex(
         } else {
             img
         };
-        let _ = has_transparency(&fitted);
         imageops::overlay(&mut canvas, &fitted.to_rgba8(), x, y);
     }
     let stem = source_stem(&inputs[0]);

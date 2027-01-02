@@ -766,6 +766,26 @@ impl App {
                             .map(Message::Video),
                     );
                 }
+            } else if let Some(pos) = args.iter().position(|a| a == "--qa-image") {
+                if let Some(ip) = args.get(pos + 1) {
+                    let tool = args
+                        .iter()
+                        .position(|a| a == "--qa-tool")
+                        .and_then(|i| args.get(i + 1))
+                        .map(String::as_str)
+                        .unwrap_or("hub");
+                    let demo = args.iter().any(|a| a == "--qa-demo");
+                    if args.iter().any(|a| a == "--qa-vi") {
+                        app.lang = Lang::Vi;
+                    }
+                    app.route = Route::Image;
+                    app.last_workspace_route = Route::Image;
+                    tasks.push(
+                        app.image_ws
+                            .qa_open_image(std::path::PathBuf::from(ip), tool, demo)
+                            .map(Message::Image),
+                    );
+                }
             }
         }
         let auto_resume_ids = downloader::take_pending_auto_resume_ids(&app.core.app_data_dir);

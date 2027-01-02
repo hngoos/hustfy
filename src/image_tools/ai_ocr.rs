@@ -1,6 +1,6 @@
 use super::{
     check_cancel, encode_png_fast, flatten_to_rgb, has_transparency, image_output_path,
-    load_image_oriented, save_image_hq, source_stem, CREATE_NO_WINDOW,
+    load_image_oriented, source_stem, CREATE_NO_WINDOW,
 };
 use crate::events::CoreEvent;
 use crate::state::AppCore;
@@ -286,11 +286,17 @@ impl RembgModel {
 /* ---------- Native in-process WinRT OCR (no PowerShell!) ---------- */
 #[cfg(windows)]
 fn ensure_winrt_init() {
-    unsafe {
-        let _ = windows::Win32::System::WinRT::RoInitialize(
-            windows::Win32::System::WinRT::RO_INIT_MULTITHREADED,
-        );
+    thread_local! {
+        static INIT: bool = {
+            unsafe {
+                let _ = windows::Win32::System::WinRT::RoInitialize(
+                    windows::Win32::System::WinRT::RO_INIT_MULTITHREADED,
+                );
+            }
+            true
+        };
     }
+    INIT.with(|_| ());
 }
 
 #[cfg(windows)]
@@ -326,6 +332,26 @@ pub fn list_windows_ocr_languages() -> Vec<(String, String)> {
     vec![("en-US".into(), "English (United States)".into())]
 }
 
+/// Flattens images for OCR, choosing black matte when transparent PNG contains light/white text.
+pub(crate) fn flatten_for_ocr(raw_img: &DynamicImage) -> image::RgbImage {
+    if has_transparency(raw_img) {
+        let rgba = raw_img.to_rgba8();
+        let mut luma_sum = 0u64;
+        let mut cnt = 0u64;
+        for px in rgba.pixels() {
+            if px[3] > 128 {
+                let luma = (px[0] as u64 * 77 + px[1] as u64 * 150 + px[2] as u64 * 29) >> 8;
+                luma_sum += luma;
+                cnt += 1;
+            }
+        }
+        if cnt > 0 && luma_sum / cnt > 160 {
+            return super::flatten_to_rgb_with_bg(raw_img, [0, 0, 0]);
+        }
+    }
+    flatten_to_rgb(raw_img)
+}
+
 #[cfg(windows)]
 pub fn run_windows_ocr_ex(input: &Path, lang_tag: Option<&str>) -> Result<(String, String), String> {
     use windows::core::HSTRING;
@@ -337,8 +363,7 @@ pub fn run_windows_ocr_ex(input: &Path, lang_tag: Option<&str>) -> Result<(Strin
     ensure_winrt_init();
 
     let raw_img = load_image_oriented(input)?;
-    // Flatten transparent PNGs onto white so dark ink stays legible against white background.
-    let rgb = flatten_to_rgb(&raw_img);
+    let rgb = flatten_for_ocr(&raw_img);
     let mut img = DynamicImage::ImageRgb8(rgb);
 
     // 2x upscale small text screenshots for much higher WinRT OCR accuracy.
@@ -680,6 +705,7 @@ pub fn uninstall_ai_upscale(app_data_dir: &Path) -> Result<String, String> {
     if !ai_dir.exists() {
         return Ok("Uninstalled Upscale AI.".into());
     }
+    cleanup_stale_ai_files(&ai_dir);
     let esrgan_dir = ai_dir.join("realesrgan");
     if esrgan_dir.exists() {
         remove_ignore_not_found(&esrgan_dir, true)?;
@@ -878,6 +904,7 @@ async fn install_ai_rembg_ex(
                 sout.flush().map_err(|e| e.to_string())?;
             }
             clear_rembg_session();
+            DML_DISABLED.store(false, Ordering::Release);
             let retired_main = backup_dll_file(&ai_dir_c, &dll_c)?;
             let shared_dst = ai_dir_c.join("onnxruntime_providers_shared.dll");
             let retired_shared = if idx_shared.is_some() {
@@ -1131,6 +1158,12 @@ pub fn clear_rembg_session() {
     *REMBG_SESSION.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
+#[cfg(test)]
+pub(crate) fn force_cpu_for_test() {
+    DML_DISABLED.store(true, Ordering::Release);
+    clear_rembg_session();
+}
+
 pub fn try_clear_rembg_session() {
     match REMBG_SESSION.try_lock() {
         Ok(mut g) => *g = None,
@@ -1320,7 +1353,37 @@ fn guided_filter_alpha(guide_luma: &[f32], alpha: &[f32], w: usize, h: usize, ra
         .collect()
 }
 
-/// Bleeds nearby opaque foreground RGB outward across 3 edge rings without over-blending inner pixels.
+/// Normalizes rembg sigmoid output probabilities with guarded min-max scaling and NaN/flat checks.
+pub(crate) fn normalize_rembg_mask(mask: &[f32], src_is_flat: bool) -> Result<Vec<f32>, String> {
+    let mut mi = f32::INFINITY;
+    let mut ma = f32::NEG_INFINITY;
+    for &v in mask {
+        if !v.is_finite() {
+            return Err("ONNX inference error: non-finite mask output".into());
+        }
+        if v < mi {
+            mi = v;
+        }
+        if v > ma {
+            ma = v;
+        }
+    }
+    let span = ma - mi;
+    if !src_is_flat && span < 1e-6 {
+        return Err("ONNX inference error: degenerate constant mask output".into());
+    }
+    // Preserve empty/no-subject masks instead of amplifying background noise.
+    if mi >= 0.0 && ma < 0.1 {
+        return Ok(mask.iter().map(|&v| v.clamp(0.0, 1.0)).collect());
+    }
+    if span > 1e-6 {
+        Ok(mask.iter().map(|&v| ((v - mi) / span).clamp(0.0, 1.0)).collect())
+    } else {
+        Ok(mask.iter().map(|&v| v.clamp(0.0, 1.0)).collect())
+    }
+}
+
+/// Bleeds truly opaque foreground RGB outward across 3 edge rings to eliminate background halos.
 pub(crate) fn decontaminate_foreground(rgba: &mut RgbaImage) {
     let (w, h) = rgba.dimensions();
     let wu = w as usize;
@@ -1328,11 +1391,12 @@ pub(crate) fn decontaminate_foreground(rgba: &mut RgbaImage) {
     let orig_raw = rgba.as_raw().clone();
     let mut fg_rgb = orig_raw.clone();
     let mut work = orig_raw.clone();
+    // Seed strictly from truly opaque pixels so 200..244 halo pixels get cleaned instead of bleeding tint.
     let mut known_fg: Vec<bool> = orig_raw
         .as_chunks::<4>()
         .0
         .iter()
-        .map(|px| px[3] >= 200)
+        .map(|px| px[3] >= 245)
         .collect();
 
     for _pass in 0..3 {
@@ -1344,7 +1408,7 @@ pub(crate) fn decontaminate_foreground(rgba: &mut RgbaImage) {
                 let p = y * wu + x;
                 let idx = p * 4;
                 let orig_a = orig_raw[idx + 3];
-                if orig_a == 0 || orig_a >= 245 || known_fg[p] {
+                if orig_a == 0 || known_fg[p] {
                     continue;
                 }
                 let mut sum_r = 0.0f32;
@@ -1364,7 +1428,7 @@ pub(crate) fn decontaminate_foreground(rgba: &mut RgbaImage) {
                         let np = ny as usize * wu + nx as usize;
                         if known_fg[np] {
                             let ni = np * 4;
-                            let wt = if orig_raw[ni + 3] >= 200 {
+                            let wt = if orig_raw[ni + 3] >= 245 {
                                 orig_raw[ni + 3] as f32 / 255.0
                             } else {
                                 1.0
@@ -1384,7 +1448,7 @@ pub(crate) fn decontaminate_foreground(rgba: &mut RgbaImage) {
                     next_fg[idx + 1] = est_g.round().clamp(0.0, 255.0) as u8;
                     next_fg[idx + 2] = est_b.round().clamp(0.0, 255.0) as u8;
                     next_known[p] = true;
-                    let mix = (1.0 - (orig_a as f32 / 255.0)).clamp(0.25, 0.9);
+                    let mix = (1.0 - orig_a as f32 / 255.0).powf(1.5).clamp(0.0, 0.9);
                     work[idx] = (orig_raw[idx] as f32 * (1.0 - mix) + est_r * mix)
                         .round()
                         .clamp(0.0, 255.0) as u8;
@@ -1420,6 +1484,7 @@ pub fn remove_background_ai_ex(
     let img = load_image_oriented(input)?;
     let (ow, oh) = (img.width(), img.height());
     super::check_canvas_budget(ow, oh)?;
+    let src_is_flat = luma_span(&img) < 8;
     let model_in = model_kind.input_size();
     let guide_rgb = flatten_to_rgb(&img);
     let resized = image::imageops::resize(
@@ -1430,20 +1495,25 @@ pub fn remove_background_ai_ex(
     );
 
     let (mean, std) = model_kind.norm_params();
+    // Silueta (rembg base.py) normalizes by max pixel value; ISNet (DIS Inference.py) divides by 255.
+    let denom = match model_kind {
+        RembgModel::Fast => resized.as_raw().iter().copied().max().unwrap_or(1).max(1) as f32,
+        RembgModel::HighQuality => 255.0,
+    };
     let mut tensor = vec![0.0f32; 3 * model_in * model_in];
     let plane = model_in * model_in;
     for y in 0..model_in {
         for x in 0..model_in {
             let px = resized.get_pixel(x as u32, y as u32).0;
             let idx = y * model_in + x;
-            tensor[idx] = (px[0] as f32 / 255.0 - mean[0]) / std[0];
-            tensor[plane + idx] = (px[1] as f32 / 255.0 - mean[1]) / std[1];
-            tensor[2 * plane + idx] = (px[2] as f32 / 255.0 - mean[2]) / std[2];
+            tensor[idx] = (px[0] as f32 / denom - mean[0]) / std[0];
+            tensor[plane + idx] = (px[1] as f32 / denom - mean[1]) / std[1];
+            tensor[2 * plane + idx] = (px[2] as f32 / denom - mean[2]) / std[2];
         }
     }
 
     check_cancel(cancel)?;
-    let mask_img = with_rembg_session(app_data_dir, model_kind, |session| {
+    let mask_u16 = with_rembg_session(app_data_dir, model_kind, |session| {
         let input_tensor =
             TensorRef::from_array_view(([1usize, 3, model_in, model_in], tensor.as_slice()))
                 .map_err(|e| format!("Tensor error: {}", e))?;
@@ -1451,49 +1521,45 @@ pub fn remove_background_ai_ex(
         let outputs = session
             .run(ort::inputs![input_name => input_tensor])
             .map_err(|e| format!("ONNX inference error: {}", e))?;
-        let (_, mask_slice) = outputs[0]
+        let (shape, mask_slice) = outputs[0]
             .try_extract_tensor::<f32>()
             .map_err(|e| format!("Output tensor error: {}", e))?;
-        if mask_slice.len() < plane {
-            return Err("Unexpected mask output size".into());
+        let expected_h = shape.iter().rev().nth(1).copied().unwrap_or(0) as usize;
+        let expected_w = shape.iter().next_back().copied().unwrap_or(0) as usize;
+        if mask_slice.len() < plane || (expected_w > 0 && expected_h > 0 && (expected_w != model_in || expected_h != model_in)) {
+            return Err("ONNX inference error: unexpected mask output shape".into());
         }
-
-        // Preserve calibrated [0, 1] probabilities without min-max noise stretching.
-        let mut need_sigmoid = false;
-        for &v in &mask_slice[..plane] {
-            if !(-0.05..=1.05).contains(&v) {
-                need_sigmoid = true;
-                break;
-            }
-        }
-        let mut mask_img = image::GrayImage::new(model_in as u32, model_in as u32);
-        for (i, &v) in mask_slice[..plane].iter().enumerate() {
-            let prob = if need_sigmoid {
-                1.0 / (1.0 + (-v).exp())
-            } else {
-                v.clamp(0.0, 1.0)
-            };
+        let probs = normalize_rembg_mask(&mask_slice[..plane], src_is_flat)?;
+        let mut mask_img = image::ImageBuffer::<image::Luma<u16>, Vec<u16>>::new(model_in as u32, model_in as u32);
+        for (i, prob) in probs.into_iter().enumerate() {
             let x = (i % model_in) as u32;
             let y = (i / model_in) as u32;
-            mask_img.put_pixel(x, y, image::Luma([(prob * 255.0).round() as u8]));
+            mask_img.put_pixel(x, y, image::Luma([(prob * 65535.0).round() as u16]));
         }
         Ok(mask_img)
     })?;
 
     check_cancel(cancel)?;
-    let upsampled = image::imageops::resize(&mask_img, ow, oh, FilterType::CatmullRom);
-    let mut guide = Vec::with_capacity((ow as usize) * (oh as usize));
-    let mut alpha_f = Vec::with_capacity((ow as usize) * (oh as usize));
-    for (p, a) in guide_rgb.pixels().zip(upsampled.pixels()) {
-        guide.push((0.2126 * p[0] as f32 + 0.7152 * p[1] as f32 + 0.0722 * p[2] as f32) / 255.0);
-        alpha_f.push(a[0] as f32 / 255.0);
-    }
-    drop(guide_rgb);
+    let upsampled = image::imageops::resize(&mask_u16, ow, oh, FilterType::Triangle);
+    let alpha_f: Vec<f32> = upsampled.pixels().map(|a| a[0] as f32 / 65535.0).collect();
     drop(upsampled);
-    let radius = ((ow.max(oh) / 360) as usize).clamp(2, 6);
-    let refined = guided_filter_alpha(&guide, &alpha_f, ow as usize, oh as usize, radius, 1e-3);
-    drop(guide);
-    drop(alpha_f);
+
+    // ISNet 1024px already produces a native high-detail matte; only mildly refine upscaled Silueta 320px masks.
+    let refined = if model_kind == RembgModel::Fast && ow.max(oh) > 320 {
+        let guide: Vec<f32> = guide_rgb
+            .pixels()
+            .map(|p| (0.2126 * p[0] as f32 + 0.7152 * p[1] as f32 + 0.0722 * p[2] as f32) / 255.0)
+            .collect();
+        drop(guide_rgb);
+        let radius = ((ow.max(oh) / 512) as usize).clamp(1, 3);
+        let out = guided_filter_alpha(&guide, &alpha_f, ow as usize, oh as usize, radius, 1e-4);
+        drop(guide);
+        drop(alpha_f);
+        out
+    } else {
+        drop(guide_rgb);
+        alpha_f
+    };
 
     let mut out_rgba: RgbaImage = match img {
         DynamicImage::ImageRgba8(b) => b,
@@ -1508,27 +1574,31 @@ pub fn remove_background_ai_ex(
         } else {
             (((raw_a - 0.03) / 0.94) * 255.0).round().clamp(0.0, 255.0) as u8
         };
-        let eff_a = ((px[3] as u16 * alpha as u16) / 255) as u8;
-        if let Some(bg) = bg_color {
-            let a = eff_a as f32 / 255.0;
+        let eff_a = ((px[3] as u16 * alpha as u16 + 127) / 255) as u8;
+        px[3] = eff_a;
+    }
+
+    // Decontaminate straight-alpha foreground edges BEFORE solid-BG compositing so halos never bake in.
+    check_cancel(cancel)?;
+    decontaminate_foreground(&mut out_rgba);
+
+    if let Some(bg) = bg_color {
+        for px in out_rgba.pixels_mut() {
+            let a = px[3] as f32 / 255.0;
             let inv = 1.0 - a;
             px[0] = (px[0] as f32 * a + bg[0] as f32 * inv).round().clamp(0.0, 255.0) as u8;
             px[1] = (px[1] as f32 * a + bg[1] as f32 * inv).round().clamp(0.0, 255.0) as u8;
             px[2] = (px[2] as f32 * a + bg[2] as f32 * inv).round().clamp(0.0, 255.0) as u8;
             px[3] = 255;
-        } else {
-            px[3] = eff_a;
-            if eff_a == 0 {
+        }
+    } else {
+        for px in out_rgba.pixels_mut() {
+            if px[3] == 0 {
                 px[0] = 0;
                 px[1] = 0;
                 px[2] = 0;
             }
         }
-    }
-
-    if bg_color.is_none() {
-        check_cancel(cancel)?;
-        decontaminate_foreground(&mut out_rgba);
     }
 
     let req_ext = out_ext.trim_start_matches('.').to_ascii_lowercase();
@@ -1544,7 +1614,7 @@ pub fn remove_background_ai_ex(
         "png"
     };
     let out_path = image_output_path(out_dir, &source_stem(input), "nobg", final_ext);
-    save_image_hq(&DynamicImage::ImageRgba8(out_rgba), &out_path, final_ext, 98)?;
+    super::save_image_hq_cancel(&DynamicImage::ImageRgba8(out_rgba), &out_path, final_ext, 98, cancel)?;
     Ok(out_path)
 }
 
@@ -1704,7 +1774,7 @@ pub fn upscale_image_ai_ex(
             // Pre-downscaling soft/blurry high-res images lets x4plus synthesize crisp edges.
             let (pw, ph) = compute_restore_blurry_prep_dims(orig_w, orig_h);
             let prep = if pw != orig_w || ph != orig_h {
-                src_img.resize_exact(pw, ph, FilterType::Lanczos3)
+                super::resize_premultiplied(&src_img, pw, ph, FilterType::Lanczos3)
             } else {
                 src_img.clone()
             };
@@ -1712,6 +1782,10 @@ pub fn upscale_image_ai_ex(
         }
         _ => ("realesrgan-x4plus", 4, src_img.clone()),
     };
+    let model_bin = exe_dir.join("models").join(format!("{}.bin", model_name));
+    if model_name != "realesr-animevideov3" && !model_bin.is_file() {
+        return Err(format!("Upscale model file is missing: {}.bin", model_name));
+    }
     let (in_w, in_h) = (prep_img.width(), prep_img.height());
     let (target_w, target_h) = match mode {
         UpscaleMode::Fast2x => (orig_w.saturating_mul(2), orig_h.saturating_mul(2)),
@@ -1727,6 +1801,13 @@ pub fn upscale_image_ai_ex(
     let target_out_px = (target_w as u64).saturating_mul(target_h as u64);
     const MAX_UPSCALE_PIXELS: u64 = 68_000_000;
     if raw_out_px.max(target_out_px) > MAX_UPSCALE_PIXELS {
+        if native_s == 4 && req_scale == 2 && target_out_px <= MAX_UPSCALE_PIXELS {
+            return Err(format!(
+                "4× AI model intermediate ({}×{}) exceeds the 68 MP memory safety limit. Switch to Fast 2x or resize input below 2048 px.",
+                in_w.saturating_mul(native_s),
+                in_h.saturating_mul(native_s),
+            ));
+        }
         return Err(format!(
             "Upscaled output exceeds the 68 MP memory safety limit ({}×{} → {}×{}). Use 2x or resize the input first.",
             orig_w, orig_h, target_w, target_h
@@ -1813,17 +1894,17 @@ pub fn upscale_image_ai_ex(
     }
 
     if upscaled.width() != target_w || upscaled.height() != target_h {
-        upscaled = upscaled.resize_exact(target_w, target_h, FilterType::Lanczos3);
+        upscaled = super::resize_premultiplied(&upscaled, target_w, target_h, FilterType::Lanczos3);
     }
 
     if let Some(ref s_rgba) = src_rgba {
         let mut up_rgba = upscaled.to_rgba8();
-        if !up_rgba.pixels().any(|p| p[3] < 255) {
+        if mode == UpscaleMode::RestoreBlurry || !up_rgba.pixels().any(|p| p[3] < 255) {
             let src_alpha = image::GrayImage::from_fn(orig_w, orig_h, |x, y| {
                 image::Luma([s_rgba.get_pixel(x, y).0[3]])
             });
             let up_alpha =
-                image::imageops::resize(&src_alpha, target_w, target_h, FilterType::CatmullRom);
+                image::imageops::resize(&src_alpha, target_w, target_h, FilterType::Triangle);
             for (x, y, px) in up_rgba.enumerate_pixels_mut() {
                 px[3] = up_alpha.get_pixel(x, y).0[0];
             }
@@ -1838,8 +1919,9 @@ pub fn upscale_image_ai_ex(
     } else {
         format!("{}x", req_scale)
     };
-    let out_path = image_output_path(out_dir, &source_stem(input), &suffix, out_ext);
-    save_image_hq(&upscaled, &out_path, out_ext, 98)?;
+    let clean_ext = out_ext.trim_start_matches('.').to_ascii_lowercase();
+    let out_path = image_output_path(out_dir, &source_stem(input), &suffix, &clean_ext);
+    super::save_image_hq_cancel(&upscaled, &out_path, &clean_ext, 98, cancel)?;
     Ok(out_path)
 }
 
@@ -1853,8 +1935,6 @@ pub fn upscale_image_ai(
 ) -> Result<PathBuf, String> {
     let mode = if anime {
         UpscaleMode::Anime
-    } else if scale <= 2 {
-        UpscaleMode::Fast2x
     } else {
         UpscaleMode::Photo
     };

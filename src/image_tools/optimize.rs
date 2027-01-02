@@ -87,15 +87,16 @@ fn nearest_palette_rgb(r: f32, g: f32, b: f32, palette: &[[u8; 3]]) -> (usize, [
     (best_i, palette[best_i])
 }
 
-fn encode_quantized_png(img: &DynamicImage, colors: usize) -> Result<Vec<u8>, String> {
+pub(crate) fn encode_quantized_png(img: &DynamicImage, colors: usize) -> Result<Vec<u8>, String> {
     let rgba = img.to_rgba8();
     let (w, h) = rgba.dimensions();
     let px_count = (w as usize).saturating_mul(h as usize);
     let raw = rgba.as_raw();
 
-    // Exact-palette fast path: lossless indexed PNG when <= 256 unique RGBA colors exist.
-    let mut exact: HashMap<[u8; 4], u8> = HashMap::with_capacity(256);
-    let mut exact_pal: Vec<[u8; 4]> = Vec::with_capacity(256);
+    // Exact-palette fast path: lossless indexed PNG when <= requested `colors` unique RGBA colors exist.
+    let color_limit = colors.clamp(2, 256);
+    let mut exact: HashMap<[u8; 4], u8> = HashMap::with_capacity(color_limit);
+    let mut exact_pal: Vec<[u8; 4]> = Vec::with_capacity(color_limit);
     let mut has_alpha = false;
     let mut has_semi_alpha = false;
     let mut overflow = false;
@@ -109,7 +110,7 @@ fn encode_quantized_png(img: &DynamicImage, colors: usize) -> Result<Vec<u8>, St
         }
         if !overflow {
             if let std::collections::hash_map::Entry::Vacant(v) = exact.entry(*px) {
-                if exact_pal.len() < 256 {
+                if exact_pal.len() < color_limit {
                     let idx = exact_pal.len() as u8;
                     exact_pal.push(*px);
                     v.insert(idx);
@@ -147,11 +148,11 @@ fn encode_quantized_png(img: &DynamicImage, colors: usize) -> Result<Vec<u8>, St
         return write_indexed_png(w, h, &indices, &pal_vec);
     }
 
-    // Opaque or binary-alpha: Median-Cut + K-means++ with pinned transparent index 0 and Floyd-Steinberg dithering.
+    // Opaque or binary-alpha: Median-Cut + K-means++ with pinned transparent index 0 (reserving 1 slot so total <= colors).
     let max_opaque = if has_alpha {
-        colors.clamp(2, 255)
+        color_limit.saturating_sub(1).clamp(1, 255)
     } else {
-        colors.clamp(2, 256)
+        color_limit
     };
     let stride = (px_count / 16_384).max(1);
     let mut samples = Vec::with_capacity(px_count.min(16_384));
@@ -414,19 +415,34 @@ pub fn reduce_image_to_kb(
             } else {
                 resize_premultiplied(&base_img, nw, nh, FilterType::Lanczos3)
             };
+            if step == 0 {
+                if let Ok(lossless) = encode_png_best(&img) {
+                    if lossless.len() <= target_bytes {
+                        best_bytes = Some((lossless, "PNG Lossless".into(), img.width(), img.height()));
+                        break;
+                    }
+                }
+            }
             let mut fit = None;
+            let mut last_16: Option<Vec<u8>> = None;
             for colors in [256usize, 128, 64, 32, 16] {
                 let bytes = encode_quantized_png(&img, colors)?;
                 if bytes.len() <= target_bytes {
                     fit = Some((bytes, format!("PNG {} colors", colors)));
                     break;
                 }
+                if colors == 16 {
+                    last_16 = Some(bytes);
+                }
             }
             if let Some((bytes, lbl)) = fit {
                 best_bytes = Some((bytes, lbl, img.width(), img.height()));
                 break;
             }
-            let fallback = encode_quantized_png(&img, 16)?;
+            let fallback = match last_16 {
+                Some(b) => b,
+                None => encode_quantized_png(&img, 16)?,
+            };
             best_bytes = Some((fallback, "PNG 16 colors".into(), img.width(), img.height()));
             if nw.max(nh) <= 32 || nw == 1 || nh == 1 {
                 break;
@@ -703,7 +719,7 @@ pub fn compress_gif(
                 }
             }
             let max_opaque = if has_alpha {
-                (safe_colors as usize).clamp(2, 255)
+                (safe_colors as usize).saturating_sub(1).clamp(2, 255)
             } else {
                 (safe_colors as usize).clamp(8, 256)
             };
@@ -1533,7 +1549,7 @@ pub fn strip_exif_metadata(input: &Path, out_dir: &Path) -> Result<PathBuf, Stri
         }
     }
 
-    if out_ext == "png" {
+    if out_ext == "png" && read_exif_orientation(input).ok() == Some(Orientation::NoTransforms) {
         if let Ok(raw) = fs::read(input) {
             if let Some(stripped) = strip_png_metadata_lossless(&raw) {
                 crate::state::write_file_atomic(&out_path, &stripped)?;
