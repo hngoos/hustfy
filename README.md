@@ -7,7 +7,7 @@
   </p>
 </div>
 
-A lightweight, all-in-one desktop toolkit for everyday tasks — **Download Manager**, **File Converter**, and **Image Toolkit**.
+A lightweight, all-in-one desktop toolkit for everyday tasks — **Download Manager**, **File Converter**, **Image Toolkit**, and **Video Editor**.
 
 > [!NOTE]
 > - **Platform:** Windows 10 / 11 (x64)
@@ -16,8 +16,8 @@ A lightweight, all-in-one desktop toolkit for everyday tasks — **Download Mana
 >
 > | Edition | Description | Download |
 > | :--- | :--- | :--- |
-> | **Installer** | Standard setup with Start Menu shortcut and built-in updates | [**Hustfy.exe**](https://github.com/hngoos/hustfy/releases/download/v2.1.3/Hustfy-v2.1.3-Setup.exe) |
-> | **Portable** | Extract and run anywhere — no installation required | [**Hustfy.zip**](https://github.com/hngoos/hustfy/releases/download/v2.1.3/Hustfy-v2.1.3-Portable.zip) |
+> | **Installer** | Standard setup with Start Menu shortcut and built-in updates | [**Hustfy.exe**](https://github.com/hngoos/hustfy/releases/download/v2.2.0/Hustfy-v2.2.0-Setup.exe) |
+> | **Portable** | Extract and run anywhere — no installation required | [**Hustfy.zip**](https://github.com/hngoos/hustfy/releases/download/v2.2.0/Hustfy-v2.2.0-Portable.zip) |
 
 > [!WARNING]
 > Because the `.exe` installer is not code-signed, Windows SmartScreen may show **"Windows protected your PC"**. Click **More info → Run anyway** to proceed.

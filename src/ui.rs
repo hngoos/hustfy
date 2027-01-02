@@ -3,6 +3,7 @@ use crate::image_ui::{ImageMessage, ImageWorkspace};
 use crate::notify;
 use crate::theme;
 use crate::tray;
+use crate::video_ui::{VideoMessage, VideoWorkspace};
 use futures_util::stream;
 use hustfy_lib::converter::{self, ConverterJob, EngineStatus};
 use hustfy_lib::downloader::{self, DownloadItem, LinkKind, LinkPreview, SignedInSite};
@@ -10,6 +11,7 @@ use hustfy_lib::events::CoreEvent;
 use hustfy_lib::i18n::Lang;
 use hustfy_lib::state::AppCore;
 use hustfy_lib::updater::{self, UpdateInfo};
+use hustfy_lib::video_tools;
 use iced::widget::{
     button, checkbox, column, container, image as iced_image, mouse_area, opaque, operation,
     pick_list, progress_bar, row, scrollable, slider, space, stack, text, text_input, tooltip,
@@ -48,6 +50,7 @@ pub enum Route {
     Downloads,
     Converter,
     Image,
+    Video,
     Settings,
 }
 
@@ -56,6 +59,7 @@ impl Route {
         match s {
             "converter" => Self::Converter,
             "image" => Self::Image,
+            "video" => Self::Video,
             _ => Self::Downloads,
         }
     }
@@ -65,6 +69,7 @@ impl Route {
             Self::Downloads => "downloads",
             Self::Converter => "converter",
             Self::Image => "image",
+            Self::Video => "video",
             Self::Settings => "downloads",
         }
     }
@@ -202,6 +207,12 @@ pub enum Message {
     // Cross-tab handoff
     HandoffToConverter(String),
     HandoffToImage(String),
+    HandoffToVideo(String),
+    Video(VideoMessage),
+    VideoPlaybackTick,
+    VideoKeySplit,
+    VideoKeyDelete,
+    VideoKeyNudge(f64),
 
     // Downloads (2-step: inspect -> confirm)
     DownloadUrlChanged(String),
@@ -412,6 +423,9 @@ pub struct App {
     // Image toolkit state
     image_ws: ImageWorkspace,
 
+    // Video editor state
+    video_ws: VideoWorkspace,
+
     // Auto-updater state
     update_checking: bool,
     update_manual: bool,
@@ -581,6 +595,7 @@ impl App {
         downloader::set_dl_speed_limit_kbs(cfg.dl_speed_limit_kbs);
         converter::sync_converter_settings(&cfg.conv_preset, cfg.conv_hw_accel);
         let image_ws = ImageWorkspace::new(Arc::clone(&core));
+        let video_ws = VideoWorkspace::new(Arc::clone(&core));
         let mut app = Self {
             core,
             main_window: None,
@@ -667,6 +682,7 @@ impl App {
             conv_drop_cap: false,
             conv_drop_last_at: None,
             image_ws,
+            video_ws,
             update_checking: false,
             update_manual: false,
             update_available: None,
@@ -785,6 +801,7 @@ impl App {
                 "1" => Some(Message::SelectRoute(Route::Downloads)),
                 "2" => Some(Message::SelectRoute(Route::Converter)),
                 "3" => Some(Message::SelectRoute(Route::Image)),
+                "4" => Some(Message::SelectRoute(Route::Video)),
                 "z" | "Z" => Some(Message::CtrlZPressed),
                 "v" | "V" => Some(Message::CtrlVPressed),
                 "k" | "K" => Some(Message::CtrlKPressed),
@@ -828,10 +845,46 @@ impl App {
                 key: keyboard::Key::Named(keyboard::key::Named::Space),
                 ..
             }) => Some(Message::SpacePeekChanged(false)),
+            iced::Event::Keyboard(keyboard::Event::KeyPressed {
+                key: keyboard::Key::Character(ref c),
+                modifiers,
+                ..
+            }) if status == iced::event::Status::Ignored
+                && !modifiers.control()
+                && !modifiers.alt()
+                && !modifiers.shift()
+                && c.eq_ignore_ascii_case("s") =>
+            {
+                Some(Message::VideoKeySplit)
+            }
+            iced::Event::Keyboard(keyboard::Event::KeyPressed {
+                key: keyboard::Key::Named(keyboard::key::Named::Delete),
+                ..
+            }) if status == iced::event::Status::Ignored => Some(Message::VideoKeyDelete),
+            iced::Event::Keyboard(keyboard::Event::KeyPressed {
+                key: keyboard::Key::Named(keyboard::key::Named::ArrowLeft),
+                ..
+            }) if status == iced::event::Status::Ignored => {
+                Some(Message::VideoKeyNudge(-0.5))
+            }
+            iced::Event::Keyboard(keyboard::Event::KeyPressed {
+                key: keyboard::Key::Named(keyboard::key::Named::ArrowRight),
+                ..
+            }) if status == iced::event::Status::Ignored => {
+                Some(Message::VideoKeyNudge(0.5))
+            }
             _ => None,
         });
         let core_sub = Subscription::run(core_event_stream).map(Message::Core);
-        Subscription::batch([close_sub, resize_sub, win_events, key_sub, space_sub, core_sub])
+        if self.route == Route::Video && self.video_ws.is_playing() {
+            let tick_sub =
+                iced::time::every(Duration::from_millis(33)).map(|_| Message::VideoPlaybackTick);
+            Subscription::batch([
+                close_sub, resize_sub, win_events, key_sub, space_sub, core_sub, tick_sub,
+            ])
+        } else {
+            Subscription::batch([close_sub, resize_sub, win_events, key_sub, space_sub, core_sub])
+        }
     }
 
     fn save_config(&self) {
@@ -1193,6 +1246,8 @@ impl App {
         converter::cancel_all_conversions(&self.core);
         converter::cancel_tool_install();
         self.image_ws.cancel_active_work();
+        self.video_ws.stop_playback();
+        self.video_ws.cancel_export();
         hustfy_lib::image_tools::ai_ocr::cancel_ai_install();
         Task::perform(
             async {
@@ -1218,6 +1273,7 @@ impl App {
             || self.image_ws.is_installing_ai()
             || hustfy_lib::image_tools::ai_ocr::is_ai_install_active()
             || self.image_ws.is_busy()
+            || self.video_ws.is_busy()
             || self
                 .downloads
                 .iter()
@@ -1373,6 +1429,8 @@ impl App {
             Message::SpacePeekChanged(pressed) => {
                 if !pressed {
                     self.image_ws.set_peek_original(false);
+                } else if !self.signin_active && self.route == Route::Video {
+                    return self.video_ws.shortcut_toggle_play().map(Message::Video);
                 } else if !self.signin_active
                     && self.route == Route::Image
                     && self.image_ws.can_peek_with_space()
@@ -1404,6 +1462,7 @@ impl App {
                 self.dl_gallery_thumbs.clear();
                 self.drag_hover = false;
                 self.image_ws.release_memory();
+                self.video_ws.release_memory();
                 self.save_config();
                 let close_task = window::close(id);
                 let trim_task = Task::perform(
@@ -1438,6 +1497,12 @@ impl App {
                 }
                 if self.route == Route::Image {
                     return self.image_ws.handle_file_dropped(path).map(Message::Image);
+                }
+                if self.route == Route::Video {
+                    return self
+                        .video_ws
+                        .handle_dropped_paths(vec![path])
+                        .map(Message::Video);
                 }
                 if self.route != Route::Converter {
                     self.route = Route::Converter;
@@ -1569,6 +1634,14 @@ impl App {
                         .on_batch_progress(session, done, total, current);
                     Task::none()
                 }
+                CoreEvent::VideoExportProgress {
+                    session,
+                    pct,
+                    stage,
+                } => {
+                    self.video_ws.on_export_progress(session, pct, stage);
+                    Task::none()
+                }
                 CoreEvent::TrayShowWindow => {
                     if self.exiting {
                         return Task::none();
@@ -1594,6 +1667,9 @@ impl App {
                 }
                 if self.route == Route::Image && route != Route::Image {
                     self.image_ws.release_memory();
+                }
+                if self.route == Route::Video && route != Route::Video {
+                    self.video_ws.release_memory();
                 }
                 self.route = route;
                 self.last_workspace_route = route;
@@ -1637,6 +1713,9 @@ impl App {
                 if !self.signin_active && self.route == Route::Image {
                     return self.image_ws.handle_undo().map(Message::Image);
                 }
+                if !self.signin_active && self.route == Route::Video {
+                    return self.video_ws.shortcut_undo().map(Message::Video);
+                }
                 Task::none()
             }
             Message::CtrlVPressed => {
@@ -1677,6 +1756,9 @@ impl App {
                 }
                 if self.route == Route::Image {
                     self.image_ws.release_memory();
+                }
+                if self.route == Route::Video {
+                    self.video_ws.release_memory();
                 }
                 self.route = Route::Settings;
                 self.temp_cleared_note = None;
@@ -1891,6 +1973,7 @@ impl App {
             Message::SettingsInstallAi(which) => {
                 if self.tool_uninstall_busy
                     || self.image_ws.is_busy()
+            || self.video_ws.is_busy()
                     || self.image_ws.is_installing_ai()
                 {
                     return Task::none();
@@ -1919,6 +2002,7 @@ impl App {
                     || self.installing_tool.is_some()
                     || self.image_ws.is_installing_ai()
                     || self.image_ws.is_busy()
+            || self.video_ws.is_busy()
                 {
                     return Task::none();
                 }
@@ -1931,7 +2015,8 @@ impl App {
                         .jobs
                         .iter()
                         .any(|j| matches!(j.status.as_str(), "converting" | "queued"));
-                    if dl_busy || conv_busy {
+                    let vid_busy = self.video_ws.is_busy() || self.video_ws.is_playing();
+                    if dl_busy || conv_busy || vid_busy {
                         self.settings_tool_note = Some((
                             self.lang
                                 .pick(
@@ -2743,7 +2828,7 @@ impl App {
                     Err(e) => match self.route {
                         Route::Converter => self.conv_error = Some(e),
                         Route::Image => self.image_ws.set_error(e),
-                        Route::Downloads | Route::Settings => self.dl_error = Some(e),
+                        Route::Video | Route::Downloads | Route::Settings => self.dl_error = Some(e),
                     },
                 }
                 Task::none()
@@ -2759,7 +2844,7 @@ impl App {
                     match self.route {
                         Route::Converter => self.conv_error = Some(e),
                         Route::Image => self.image_ws.set_error(e),
-                        Route::Downloads | Route::Settings => self.dl_error = Some(e),
+                        Route::Video | Route::Downloads | Route::Settings => self.dl_error = Some(e),
                     }
                 }
                 Task::none()
@@ -2778,7 +2863,7 @@ impl App {
                     match self.route {
                         Route::Converter => self.conv_error = Some(e),
                         Route::Image => self.image_ws.set_error(e),
-                        Route::Downloads | Route::Settings => self.dl_error = Some(e),
+                        Route::Video | Route::Downloads | Route::Settings => self.dl_error = Some(e),
                     }
                 }
                 Task::none()
@@ -3122,6 +3207,43 @@ impl App {
 
             // Image toolkit
             Message::Image(im) => self.image_ws.update(im).map(Message::Image),
+            Message::HandoffToVideo(path) => {
+                let p = std::path::PathBuf::from(&path);
+                if !p.is_file() {
+                    self.missing_paths.insert(path);
+                    return Task::none();
+                }
+                if self.route == Route::Image {
+                    self.image_ws.release_memory();
+                }
+                self.route = Route::Video;
+                self.last_workspace_route = Route::Video;
+                self.save_config();
+                self.video_ws.open_with_files(vec![p]).map(Message::Video)
+            }
+            Message::Video(vm) => self.video_ws.update(vm).map(Message::Video),
+            Message::VideoPlaybackTick => {
+                self.video_ws.on_playback_tick();
+                Task::none()
+            }
+            Message::VideoKeySplit => {
+                if !self.signin_active && self.route == Route::Video {
+                    return self.video_ws.shortcut_split().map(Message::Video);
+                }
+                Task::none()
+            }
+            Message::VideoKeyDelete => {
+                if !self.signin_active && self.route == Route::Video {
+                    return self.video_ws.shortcut_delete().map(Message::Video);
+                }
+                Task::none()
+            }
+            Message::VideoKeyNudge(d) => {
+                if !self.signin_active && self.route == Route::Video {
+                    return self.video_ws.shortcut_nudge(d).map(Message::Video);
+                }
+                Task::none()
+            }
 
             // Auto-updater
             Message::StartDeferredUpdateCheck => {
@@ -3343,6 +3465,10 @@ impl App {
                 .image_ws
                 .view(p, self.dark, content_w, self.drag_hover, self.lang)
                 .map(Message::Image),
+            Route::Video => self
+                .video_ws
+                .view(p, self.dark, self.drag_hover, self.lang)
+                .map(Message::Video),
             Route::Settings => self.view_settings(p, content_w),
         };
 
@@ -4251,6 +4377,15 @@ impl App {
             },
         )
         .into();
+        let vid_icon = icons::video(
+            15.0,
+            if self.route == Route::Video {
+                p.text
+            } else {
+                p.muted
+            },
+        )
+        .into();
         let settings_icon = icons::settings(
             15.0,
             if self.route == Route::Settings {
@@ -4288,6 +4423,15 @@ impl App {
                 lang.pick("Image", "Ảnh"),
                 Route::Image,
                 img_icon,
+                None,
+                false,
+            ),
+            nav_item(
+                self.route,
+                p,
+                lang.pick("Video", "Video"),
+                Route::Video,
+                vid_icon,
                 None,
                 false,
             ),
@@ -5236,6 +5380,16 @@ impl App {
                         p,
                         tooltip::Position::Top,
                     ));
+                } else if is_file && video_tools::is_video_path(std::path::Path::new(&item.file_path)) {
+                    actions = actions.push(icon_tooltip(
+                        button(text(self.lang.pick("Edit", "Chỉnh sửa")).size(11.0))
+                            .on_press(Message::HandoffToVideo(item.file_path.clone()))
+                            .padding(Padding::from([5, 8]))
+                            .style(theme::secondary_btn_style(p)),
+                        self.lang.pick("Open in Video Editor", "Mở trong mục Video"),
+                        p,
+                        tooltip::Position::Top,
+                    ));
                 }
                 if is_file {
                     actions = actions.push(icon_tooltip(
@@ -5776,6 +5930,18 @@ impl App {
                             .padding(Padding::from([5, 8]))
                             .style(theme::secondary_btn_style(p)),
                         self.lang.pick("Open in Image tools", "Mở trong mục Ảnh"),
+                        p,
+                        tooltip::Position::Top,
+                    ));
+                } else if std::path::Path::new(&job.output_path).is_file()
+                    && video_tools::is_video_path(std::path::Path::new(&job.output_path))
+                {
+                    done_row = done_row.push(icon_tooltip(
+                        button(text(self.lang.pick("Edit", "Chỉnh sửa")).size(11.0))
+                            .on_press(Message::HandoffToVideo(job.output_path.clone()))
+                            .padding(Padding::from([5, 8]))
+                            .style(theme::secondary_btn_style(p)),
+                        self.lang.pick("Open in Video Editor", "Mở trong mục Video"),
                         p,
                         tooltip::Position::Top,
                     ));

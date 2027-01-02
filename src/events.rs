@@ -18,6 +18,11 @@ pub enum CoreEvent {
         total: usize,
         current: String,
     },
+    VideoExportProgress {
+        session: u64,
+        pct: f32,
+        stage: String,
+    },
     TrayShowWindow,
     TrayQuit,
 }

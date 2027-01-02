@@ -944,7 +944,7 @@ impl AppConfig {
             self.language = Self::default_language();
         }
         self.last_route = match self.last_route.as_str() {
-            "downloads" | "converter" | "image" => self.last_route,
+            "downloads" | "converter" | "image" | "video" => self.last_route,
             _ => Self::default_last_route(),
         };
         if self.download_dir.trim().is_empty() {

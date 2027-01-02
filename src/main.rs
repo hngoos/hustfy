@@ -9,6 +9,9 @@ mod single_instance;
 mod theme;
 mod tray;
 mod ui;
+mod video_player;
+mod video_timeline;
+mod video_ui;
 
 use hustfy_lib::events::CoreEvent;
 use hustfy_lib::state::AppCore;

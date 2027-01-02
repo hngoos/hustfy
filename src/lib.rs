@@ -5,3 +5,4 @@ pub mod i18n;
 pub mod image_tools;
 pub mod state;
 pub mod updater;
+pub mod video_tools;
