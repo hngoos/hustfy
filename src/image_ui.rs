@@ -25,7 +25,7 @@ use iced::widget::{
 };
 use iced::{clipboard, Alignment, Element, Length, Padding, Task};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use uuid::Uuid;
@@ -475,6 +475,7 @@ pub struct ImageWorkspace {
     gif_scale: u8,
     exif_rows: Vec<(String, String)>,
     compress_est_seq: u64,
+    compress_est_latest: Arc<AtomicU64>,
     compress_est: Option<(u64, u64)>,
     compress_est_loading: bool,
     compress_source_cache: CompressSourceCache,
@@ -940,6 +941,7 @@ impl ImageWorkspace {
             gif_scale: 100,
             exif_rows: Vec::new(),
             compress_est_seq: 0,
+            compress_est_latest: Arc::new(AtomicU64::new(0)),
             compress_est: None,
             compress_est_loading: false,
             compress_source_cache: Arc::new(std::sync::Mutex::new(None)),
@@ -1424,6 +1426,8 @@ impl ImageWorkspace {
 
     fn schedule_compress_estimate(&mut self) -> Task<ImageMessage> {
         self.compress_est_seq = self.compress_est_seq.wrapping_add(1);
+        self.compress_est_latest
+            .store(self.compress_est_seq, Ordering::Release);
         if self.active_tool != Some(ToolId::Compress) || self.compress_mode != "Quality %" {
             self.compress_est = None;
             self.compress_est_loading = false;
@@ -1447,6 +1451,7 @@ impl ImageWorkspace {
             return Task::none();
         }
         let seq = self.compress_est_seq;
+        let latest = Arc::clone(&self.compress_est_latest);
         let quality = self.opt_quality;
         let fmt_override = (self.opt_format != "original" && !self.opt_format.is_empty())
             .then(|| self.opt_format.clone());
@@ -1455,7 +1460,13 @@ impl ImageWorkspace {
         Task::perform(
             async move {
                 tokio::time::sleep(Duration::from_millis(160)).await;
+                if latest.load(Ordering::Acquire) != seq {
+                    return (seq, None);
+                }
                 let res = tokio::task::spawn_blocking(move || {
+                    if latest.load(Ordering::Acquire) != seq {
+                        return None;
+                    }
                     let cached_full = hustfy_lib::state::lock_unpoison(&cache_slot)
                         .as_ref()
                         .filter(|(p, sz, _)| *p == path && *sz == orig_bytes)
@@ -1497,6 +1508,9 @@ impl ImageWorkspace {
         self.orig_preview_size = (0, 0);
         self.peek_original = false;
         *hustfy_lib::state::lock_unpoison(&self.compress_source_cache) = None;
+        self.compress_est_seq = self.compress_est_seq.wrapping_add(1);
+        self.compress_est_latest
+            .store(self.compress_est_seq, Ordering::Release);
         self.compress_est = None;
         self.compress_est_loading = false;
         self.preview_handle = None;
@@ -1563,6 +1577,8 @@ impl ImageWorkspace {
         self.orig_preview_size = (0, 0);
         self.peek_original = false;
         self.compress_est_seq = self.compress_est_seq.wrapping_add(1);
+        self.compress_est_latest
+            .store(self.compress_est_seq, Ordering::Release);
         self.compress_est = None;
         self.compress_est_loading = false;
         *hustfy_lib::state::lock_unpoison(&self.compress_source_cache) = None;
@@ -2263,6 +2279,8 @@ impl ImageWorkspace {
                 self.orig_preview_size = (0, 0);
                 self.peek_original = false;
                 self.compress_est_seq = self.compress_est_seq.wrapping_add(1);
+                self.compress_est_latest
+                    .store(self.compress_est_seq, Ordering::Release);
                 self.compress_est = None;
                 self.compress_est_loading = false;
                 *hustfy_lib::state::lock_unpoison(&self.compress_source_cache) = None;
@@ -2315,6 +2333,8 @@ impl ImageWorkspace {
                 self.orig_preview_size = (0, 0);
                 self.peek_original = false;
                 self.compress_est_seq = self.compress_est_seq.wrapping_add(1);
+                self.compress_est_latest
+                    .store(self.compress_est_seq, Ordering::Release);
                 self.compress_est = None;
                 self.compress_est_loading = false;
                 *hustfy_lib::state::lock_unpoison(&self.compress_source_cache) = None;
@@ -2725,6 +2745,8 @@ impl ImageWorkspace {
                 self.orig_preview_size = (0, 0);
                 self.peek_original = false;
                 self.compress_est_seq = self.compress_est_seq.wrapping_add(1);
+                self.compress_est_latest
+                    .store(self.compress_est_seq, Ordering::Release);
                 self.compress_est = None;
                 self.compress_est_loading = false;
                 *hustfy_lib::state::lock_unpoison(&self.compress_source_cache) = None;
@@ -2755,6 +2777,8 @@ impl ImageWorkspace {
                 self.orig_preview_size = (0, 0);
                 self.peek_original = false;
                 self.compress_est_seq = self.compress_est_seq.wrapping_add(1);
+                self.compress_est_latest
+                    .store(self.compress_est_seq, Ordering::Release);
                 self.compress_est = None;
                 self.compress_est_loading = false;
                 *hustfy_lib::state::lock_unpoison(&self.compress_source_cache) = None;

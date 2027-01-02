@@ -1,11 +1,6 @@
 use hustfy_lib::events::{CoreEvent, EventTx};
-use std::cell::RefCell;
 use std::sync::Arc;
-
-thread_local! {
-    static STARTUP_MENU_ITEM: RefCell<Option<CheckMenuItem>> = const { RefCell::new(None) };
-}
-use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+use tray_icon::menu::{Menu, MenuEvent, MenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 pub struct TrayGuard {
@@ -151,13 +146,6 @@ pub fn set_start_with_windows(enabled: bool) -> Result<(), String> {
             }
         };
         let _ = RegCloseKey(hkey);
-        if res.is_ok() {
-            STARTUP_MENU_ITEM.with(|slot| {
-                if let Some(item) = slot.borrow().as_ref() {
-                    item.set_checked(enabled);
-                }
-            });
-        }
         res
     }
 }
@@ -256,24 +244,9 @@ fn decode_tray_icon() -> Result<Icon, String> {
 pub fn init_tray(events: EventTx) -> Result<TrayGuard, String> {
     let menu = Menu::new();
     let open_item = MenuItem::with_id("open", "Open Hustfy", true, None);
-    let folder_item = MenuItem::with_id("open_folder", "Open Save Folder", true, None);
-    let startup_initial = is_start_with_windows_enabled();
-    let startup_item = CheckMenuItem::with_id(
-        "startup",
-        "Start with Windows",
-        true,
-        startup_initial,
-        None,
-    );
-    let quit_item = MenuItem::with_id("quit", "Quit", true, None);
+    let quit_item = MenuItem::with_id("quit", "Quit Hustfy", true, None);
 
     menu.append(&open_item).map_err(|e| e.to_string())?;
-    menu.append(&folder_item).map_err(|e| e.to_string())?;
-    menu.append(&PredefinedMenuItem::separator())
-        .map_err(|e| e.to_string())?;
-    menu.append(&startup_item).map_err(|e| e.to_string())?;
-    menu.append(&PredefinedMenuItem::separator())
-        .map_err(|e| e.to_string())?;
     menu.append(&quit_item).map_err(|e| e.to_string())?;
 
     let icon_tx = events.clone();
@@ -292,28 +265,11 @@ pub fn init_tray(events: EventTx) -> Result<TrayGuard, String> {
         _ => {}
     }));
 
-    // muda CheckMenuItem is !Send, so stash it in main-thread TLS (where Win32 WM_COMMAND fires).
-    STARTUP_MENU_ITEM.with(|slot| {
-        *slot.borrow_mut() = Some(startup_item.clone());
-    });
     let menu_tx = events;
     MenuEvent::set_event_handler(Some(Arc::new(move |event: MenuEvent| {
         match event.id.0.as_str() {
             "open" => {
                 let _ = menu_tx.send(CoreEvent::TrayShowWindow);
-            }
-            "open_folder" => {
-                let _ = menu_tx.send(CoreEvent::TrayOpenFolder);
-            }
-            "startup" => {
-                let prev = is_start_with_windows_enabled();
-                let enabled = !prev;
-                let ok = set_start_with_windows(enabled).is_ok();
-                STARTUP_MENU_ITEM.with(|slot| {
-                    if let Some(item) = slot.borrow().as_ref() {
-                        item.set_checked(if ok { enabled } else { prev });
-                    }
-                });
             }
             "quit" => {
                 let _ = menu_tx.send(CoreEvent::TrayQuit);

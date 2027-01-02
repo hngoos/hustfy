@@ -4679,10 +4679,54 @@ pub fn open_path_in_explorer(path: &str) -> Result<(), String> {
     Err("File was moved or deleted".into())
 }
 
+pub fn is_safe_direct_open_path(path: &str) -> bool {
+    let ext = Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase());
+    !matches!(
+        ext.as_deref(),
+        Some(
+            "exe"
+                | "msi"
+                | "msp"
+                | "bat"
+                | "cmd"
+                | "ps1"
+                | "psm1"
+                | "psd1"
+                | "vbs"
+                | "vbe"
+                | "js"
+                | "jse"
+                | "wsf"
+                | "wsh"
+                | "scr"
+                | "com"
+                | "pif"
+                | "hta"
+                | "cpl"
+                | "msc"
+                | "reg"
+                | "lnk"
+                | "inf"
+                | "dll"
+                | "sys"
+                | "drv"
+                | "ocx"
+                | "jar"
+                | "sh"
+        )
+    )
+}
+
 pub fn open_file_default(path: &str) -> Result<(), String> {
     let p = Path::new(path);
     if !p.is_file() {
         return Err("File was moved or deleted".into());
+    }
+    if !is_safe_direct_open_path(path) {
+        return open_path_in_explorer(path);
     }
     #[cfg(windows)]
     {
@@ -11705,5 +11749,42 @@ mod tests {
             (720, 30.0, 0),
         ]);
         assert_eq!(labels, vec!["1080p60 (~84 MB)", "720p"]);
+    }
+
+    #[test]
+    fn v213_safe_direct_open_path_blocks_executables() {
+        for blocked in [
+            "setup.exe",
+            "install.MSI",
+            "script.bat",
+            "run.ps1",
+            "shortcut.lnk",
+            "evil.cmd",
+            "lib.dll",
+            "macro.vbs",
+            "app.jar",
+            "dropper.hta",
+        ] {
+            assert!(
+                !is_safe_direct_open_path(blocked),
+                "expected blocked: {}",
+                blocked
+            );
+        }
+        for allowed in [
+            "video.mp4",
+            "photo.png",
+            "doc.pdf",
+            "audio.mp3",
+            "archive.zip",
+            "notes.docx",
+            "song.wav",
+        ] {
+            assert!(
+                is_safe_direct_open_path(allowed),
+                "expected allowed: {}",
+                allowed
+            );
+        }
     }
 }

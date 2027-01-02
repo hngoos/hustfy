@@ -19,7 +19,6 @@ pub enum CoreEvent {
         current: String,
     },
     TrayShowWindow,
-    TrayOpenFolder,
     TrayQuit,
 }
 

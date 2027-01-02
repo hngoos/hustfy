@@ -194,7 +194,10 @@ pub enum Message {
     ToggleConvHwAccel(bool),
     SettingsInstallAi(String),
     SettingsUninstallTool(String),
-    SettingsToolUninstalled(Result<String, String>),
+    SettingsToolUninstalled {
+        name: String,
+        res: Result<String, String>,
+    },
 
     // Cross-tab handoff
     HandoffToConverter(String),
@@ -683,7 +686,9 @@ impl App {
         };
 
         if !app.startup_initialized {
-            let _ = tray::set_start_with_windows(true);
+            if !Self::is_dev_build() {
+                let _ = tray::set_start_with_windows(true);
+            }
             app.start_with_windows = tray::is_start_with_windows_enabled();
             app.startup_initialized = true;
             app.save_config();
@@ -802,24 +807,31 @@ impl App {
                 Some(Message::CtrlRunPressed)
             }
             keyboard::Event::KeyPressed {
-                key: keyboard::Key::Named(keyboard::key::Named::Space),
-                modifiers,
-                ..
-            } if !modifiers.control() && !modifiers.alt() && !modifiers.shift() => {
-                Some(Message::SpacePeekChanged(true))
-            }
-            keyboard::Event::KeyReleased {
-                key: keyboard::Key::Named(keyboard::key::Named::Space),
-                ..
-            } => Some(Message::SpacePeekChanged(false)),
-            keyboard::Event::KeyPressed {
                 key: keyboard::Key::Named(keyboard::key::Named::Escape),
                 ..
             } => Some(Message::EscapePressed),
             _ => None,
         });
+        let space_sub = iced::event::listen_with(|ev, status, _id| match ev {
+            iced::Event::Keyboard(keyboard::Event::KeyPressed {
+                key: keyboard::Key::Named(keyboard::key::Named::Space),
+                modifiers,
+                ..
+            }) if status == iced::event::Status::Ignored
+                && !modifiers.control()
+                && !modifiers.alt()
+                && !modifiers.shift() =>
+            {
+                Some(Message::SpacePeekChanged(true))
+            }
+            iced::Event::Keyboard(keyboard::Event::KeyReleased {
+                key: keyboard::Key::Named(keyboard::key::Named::Space),
+                ..
+            }) => Some(Message::SpacePeekChanged(false)),
+            _ => None,
+        });
         let core_sub = Subscription::run(core_event_stream).map(Message::Core);
-        Subscription::batch([close_sub, resize_sub, win_events, key_sub, core_sub])
+        Subscription::batch([close_sub, resize_sub, win_events, key_sub, space_sub, core_sub])
     }
 
     fn save_config(&self) {
@@ -1076,6 +1088,11 @@ impl App {
         )
     }
 
+    fn is_dev_build() -> bool {
+        hustfy_lib::state::exe_dir()
+            .is_some_and(|d| hustfy_lib::state::is_dev_target_dir(&d))
+    }
+
     fn load_settings_sizes_task(&self) -> Task<Message> {
         let data_dir = self.core.app_data_dir.clone();
         Task::perform(
@@ -1097,7 +1114,13 @@ impl App {
                                 .into_iter()
                                 .flatten()
                                 .flatten()
-                                .filter(|e| e.path().is_file())
+                                .filter(|e| {
+                                    if !e.path().is_file() {
+                                        return false;
+                                    }
+                                    let n = e.file_name().to_string_lossy().to_ascii_lowercase();
+                                    !n.ends_with(".del") && !n.ends_with(".tmp")
+                                })
                                 .map(|e| e.metadata().map(|m| m.len()).unwrap_or(0))
                                 .sum::<u64>()
                         })
@@ -1559,16 +1582,6 @@ impl App {
                         open_task
                     }
                 }
-                CoreEvent::TrayOpenFolder => {
-                    if self.exiting {
-                        return Task::none();
-                    }
-                    let _ = std::fs::create_dir_all(&self.download_dir);
-                    if let Err(e) = downloader::open_path_in_explorer(&self.download_dir) {
-                        self.dl_error = Some(e);
-                    }
-                    Task::none()
-                }
                 CoreEvent::TrayQuit => self.begin_graceful_exit(),
             },
 
@@ -1797,7 +1810,9 @@ impl App {
                 self.conv_preset = "lossless".into();
                 self.conv_max_concurrent = 2;
                 self.conv_hw_accel = true;
-                let _ = tray::set_start_with_windows(true);
+                if !Self::is_dev_build() {
+                    let _ = tray::set_start_with_windows(true);
+                }
                 self.start_with_windows = tray::is_start_with_windows_enabled();
                 downloader::set_dl_speed_limit_kbs(0);
                 converter::sync_converter_settings("lossless", true);
@@ -1908,9 +1923,10 @@ impl App {
                     return Task::none();
                 }
                 if name == "FFmpeg" {
-                    let dl_busy = self.downloads.iter().any(|d| {
-                        matches!(d.status.as_str(), "downloading" | "merging" | "converting")
-                    });
+                    let dl_busy = self
+                        .downloads
+                        .iter()
+                        .any(|d| matches!(d.status.as_str(), "active" | "queued"));
                     let conv_busy = self
                         .jobs
                         .iter()
@@ -1947,9 +1963,10 @@ impl App {
                 self.tool_uninstall_busy = true;
                 self.settings_tool_note = None;
                 let data_dir = self.core.app_data_dir.clone();
+                let name_cb = name.clone();
                 Task::perform(
                     async move {
-                        tokio::task::spawn_blocking(move || match name.as_str() {
+                        let res = tokio::task::spawn_blocking(move || match name.as_str() {
                             "Remove BG AI" => {
                                 hustfy_lib::image_tools::ai_ocr::uninstall_ai_rembg(&data_dir)
                             }
@@ -1962,15 +1979,35 @@ impl App {
                             _ => Err(format!("Cannot uninstall {}", name)),
                         })
                         .await
-                        .unwrap_or_else(|e| Err(e.to_string()))
+                        .unwrap_or_else(|e| Err(e.to_string()));
+                        (name_cb, res)
                     },
-                    Message::SettingsToolUninstalled,
+                    |(name, res)| Message::SettingsToolUninstalled { name, res },
                 )
             }
-            Message::SettingsToolUninstalled(res) => {
+            Message::SettingsToolUninstalled { name, res } => {
                 self.tool_uninstall_busy = false;
                 self.settings_tool_note = match res {
-                    Ok(msg) => Some((msg, false)),
+                    Ok(msg) => {
+                        let note = if msg.to_ascii_lowercase().contains("restart") {
+                            match self.lang {
+                                Lang::Vi => format!(
+                                    "Đã gỡ {}. Tệp đang dùng sẽ được dọn khi khởi động lại.",
+                                    name
+                                ),
+                                Lang::En => format!(
+                                    "Uninstalled {}. Active library will clear after restart.",
+                                    name
+                                ),
+                            }
+                        } else {
+                            match self.lang {
+                                Lang::Vi => format!("Đã gỡ {}.", name),
+                                Lang::En => format!("Uninstalled {}.", name),
+                            }
+                        };
+                        Some((note, false))
+                    }
                     Err(e) => Some((e, true)),
                 };
                 self.image_ws.refresh_ai_ready();
@@ -2728,6 +2765,9 @@ impl App {
                 Task::none()
             }
             Message::OpenPath(path) => {
+                if path == self.download_dir {
+                    let _ = std::fs::create_dir_all(&path);
+                }
                 if !std::path::Path::new(&path).exists() {
                     self.missing_paths.insert(path);
                     self.missing_check_seq = self.missing_check_seq.wrapping_add(1);
@@ -3442,20 +3482,22 @@ impl App {
                                 .color(p.muted)
                                 .wrapping(text::Wrapping::WordOrGlyph)
                                 .width(Length::Fill),
-                        ],
-                        row![
-                            button(text(lang.pick("Open folder", "Mở thư mục")).size(11.5))
-                                .on_press(Message::OpenPath(self.download_dir.clone()))
-                                .padding(Padding::from([6, 11]))
-                                .style(theme::secondary_btn_style(p)),
-                            button(text(lang.pick("Change folder", "Đổi thư mục")).size(11.5))
-                                .on_press_maybe(
-                                    (!self.dir_picking).then_some(Message::PickDownloadDir),
-                                )
-                                .padding(Padding::from([6, 11]))
-                                .style(theme::secondary_btn_style(p)),
+                            row![
+                                button(text(lang.pick("Open folder", "Mở thư mục")).size(11.5))
+                                    .on_press(Message::OpenPath(self.download_dir.clone()))
+                                    .padding(Padding::from([6, 11]))
+                                    .style(theme::secondary_btn_style(p)),
+                                button(text(lang.pick("Change folder", "Đổi thư mục")).size(11.5))
+                                    .on_press_maybe(
+                                        (!self.dir_picking).then_some(Message::PickDownloadDir),
+                                    )
+                                    .padding(Padding::from([6, 11]))
+                                    .style(theme::secondary_btn_style(p)),
+                            ]
+                            .spacing(8)
+                            .align_y(Alignment::Center),
                         ]
-                        .spacing(8)
+                        .spacing(10)
                         .align_y(Alignment::Center),
                     ]
                     .spacing(12)
@@ -5205,15 +5247,17 @@ impl App {
                         p,
                         tooltip::Position::Top,
                     ));
-                    actions = actions.push(icon_tooltip(
-                        button(icons::external_link(13.5, p.text))
-                            .on_press(Message::OpenFile(item.file_path.clone()))
-                            .padding(Padding::from([6, 9]))
-                            .style(theme::secondary_btn_style(p)),
-                        self.lang.pick("Open file", "Mở tệp"),
-                        p,
-                        tooltip::Position::Top,
-                    ));
+                    if downloader::is_safe_direct_open_path(&item.file_path) {
+                        actions = actions.push(icon_tooltip(
+                            button(icons::external_link(13.5, p.text))
+                                .on_press(Message::OpenFile(item.file_path.clone()))
+                                .padding(Padding::from([6, 9]))
+                                .style(theme::secondary_btn_style(p)),
+                            self.lang.pick("Open file", "Mở tệp"),
+                            p,
+                            tooltip::Position::Top,
+                        ));
+                    }
                 }
                 actions = actions.push(icon_tooltip(
                     button(icons::folder(14.0, p.text))

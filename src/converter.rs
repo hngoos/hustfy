@@ -4594,6 +4594,26 @@ fn run_ps_com_script(
             .unwrap_or("COM automation failed");
         return Err(format!("{}: {}", label, msg.trim()));
     }
+    // Wait briefly for Office to exit gracefully after Quit(), then reap any leftover headless PID.
+    if let Some(ref before) = before_pids {
+        let mut leaked = false;
+        for _ in 0..10 {
+            let Some(after) = snapshot_process_pids(proc_name) else {
+                leaked = false;
+                break;
+            };
+            if after.iter().any(|pid| !before.contains(pid)) {
+                leaked = true;
+                std::thread::sleep(Duration::from_millis(150));
+            } else {
+                leaked = false;
+                break;
+            }
+        }
+        if leaked {
+            kill_new_office_pids(proc_name, before_pids.as_ref());
+        }
+    }
     Ok(())
 }
 
@@ -4640,6 +4660,8 @@ $src = $env:HUSTFY_SRC
 $dst = $env:HUSTFY_DST
 $fmt = [int]$env:HUSTFY_FMT
 $word = $null
+$opts = $null
+$docs = $null
 $doc = $null
 $prevConfirm = $true
 try {
@@ -4647,9 +4669,11 @@ try {
     $word.Visible = $false
     $word.DisplayAlerts = 0
     $word.AutomationSecurity = 3
-    $prevConfirm = $word.Options.ConfirmConversions
-    $word.Options.ConfirmConversions = $false
-    $doc = $word.Documents.Open($src, $false, $true, $false, '__hustfy_no_pw__', '__hustfy_no_pw__', $false, '__hustfy_no_pw__', '__hustfy_no_pw__', 0, 0, $false, $false, 0, $true)
+    $opts = $word.Options
+    $prevConfirm = $opts.ConfirmConversions
+    $opts.ConfirmConversions = $false
+    $docs = $word.Documents
+    $doc = $docs.Open($src, $false, $true, $false, '__hustfy_no_pw__', '__hustfy_no_pw__', $false, '__hustfy_no_pw__', '__hustfy_no_pw__', 0, 0, $false, $false, 0, $true)
     if ($fmt -eq 17) {
         $doc.ExportAsFixedFormat($dst, 17)
     } else {
@@ -4658,13 +4682,25 @@ try {
 } finally {
     if ($null -ne $doc) {
         try { $doc.Close(0) } catch {}
-        [System.Runtime.InteropServices.Marshal]::ReleaseComObject($doc) | Out-Null
+        try { [System.Runtime.InteropServices.Marshal]::FinalReleaseComObject($doc) | Out-Null } catch {}
+        $doc = $null
+    }
+    if ($null -ne $docs) {
+        try { [System.Runtime.InteropServices.Marshal]::FinalReleaseComObject($docs) | Out-Null } catch {}
+        $docs = $null
+    }
+    if ($null -ne $opts) {
+        try { $opts.ConfirmConversions = $prevConfirm } catch {}
+        try { [System.Runtime.InteropServices.Marshal]::FinalReleaseComObject($opts) | Out-Null } catch {}
+        $opts = $null
     }
     if ($null -ne $word) {
-        try { $word.Options.ConfirmConversions = $prevConfirm } catch {}
         try { $word.Quit(0) } catch {}
-        [System.Runtime.InteropServices.Marshal]::ReleaseComObject($word) | Out-Null
+        try { [System.Runtime.InteropServices.Marshal]::FinalReleaseComObject($word) | Out-Null } catch {}
+        $word = $null
     }
+    [GC]::Collect()
+    [GC]::WaitForPendingFinalizers()
     [GC]::Collect()
     [GC]::WaitForPendingFinalizers()
 }
@@ -4690,17 +4726,24 @@ $dst = $env:HUSTFY_DST
 $fmt = [int]$env:HUSTFY_FMT
 $pptWasRunning = $null -ne (Get-Process -Name POWERPNT -ErrorAction SilentlyContinue)
 $ppt = $null
+$presCol = $null
 $pres = $null
 try {
     $ppt = New-Object -ComObject PowerPoint.Application
     $ppt.AutomationSecurity = 3
     $ppt.DisplayAlerts = 1
-    $pres = $ppt.Presentations.Open($src, -1, 0, 0)
+    $presCol = $ppt.Presentations
+    $pres = $presCol.Open($src, -1, 0, 0)
     $pres.SaveAs($dst, $fmt)
 } finally {
     if ($null -ne $pres) {
         try { $pres.Close() } catch {}
-        [System.Runtime.InteropServices.Marshal]::ReleaseComObject($pres) | Out-Null
+        try { [System.Runtime.InteropServices.Marshal]::FinalReleaseComObject($pres) | Out-Null } catch {}
+        $pres = $null
+    }
+    if ($null -ne $presCol) {
+        try { [System.Runtime.InteropServices.Marshal]::FinalReleaseComObject($presCol) | Out-Null } catch {}
+        $presCol = $null
     }
     if ($null -ne $ppt) {
         try {
@@ -4708,8 +4751,11 @@ try {
                 $ppt.Quit()
             }
         } catch {}
-        [System.Runtime.InteropServices.Marshal]::ReleaseComObject($ppt) | Out-Null
+        try { [System.Runtime.InteropServices.Marshal]::FinalReleaseComObject($ppt) | Out-Null } catch {}
+        $ppt = $null
     }
+    [GC]::Collect()
+    [GC]::WaitForPendingFinalizers()
     [GC]::Collect()
     [GC]::WaitForPendingFinalizers()
 }
@@ -4733,21 +4779,35 @@ $src = $env:HUSTFY_SRC
 $dst = $env:HUSTFY_DST
 $fmt = [int]$env:HUSTFY_FMT
 $xl = $null
+$wbs = $null
 $wb = $null
+$sheets = $null
 try {
     $xl = New-Object -ComObject Excel.Application
     $xl.Visible = $false
     $xl.DisplayAlerts = $false
     $xl.AutomationSecurity = 3
-    $wb = $xl.Workbooks.Open($src, 0, $true, [Type]::Missing, '__hustfy_no_pw__', '', $true, [Type]::Missing, [Type]::Missing, [Type]::Missing, $false, [Type]::Missing, $false)
+    $wbs = $xl.Workbooks
+    $wb = $wbs.Open($src, 0, $true, [Type]::Missing, '__hustfy_no_pw__', '', $true, [Type]::Missing, [Type]::Missing, [Type]::Missing, $false, [Type]::Missing, $false)
     if ($fmt -eq 0) {
         try {
-            foreach ($ws in $wb.Worksheets) {
+            $sheets = $wb.Worksheets
+            foreach ($ws in $sheets) {
+                $ps = $null
                 try {
-                    $ws.PageSetup.Zoom = $false
-                    $ws.PageSetup.FitToPagesWide = 1
-                    $ws.PageSetup.FitToPagesTall = $false
-                } catch {}
+                    $ps = $ws.PageSetup
+                    $ps.Zoom = $false
+                    $ps.FitToPagesWide = 1
+                    $ps.FitToPagesTall = $false
+                } catch {} finally {
+                    if ($null -ne $ps) {
+                        try { [System.Runtime.InteropServices.Marshal]::FinalReleaseComObject($ps) | Out-Null } catch {}
+                        $ps = $null
+                    }
+                    if ($null -ne $ws) {
+                        try { [System.Runtime.InteropServices.Marshal]::FinalReleaseComObject($ws) | Out-Null } catch {}
+                    }
+                }
             }
         } catch {}
         $wb.ExportAsFixedFormat(0, $dst)
@@ -4755,14 +4815,26 @@ try {
         $wb.SaveAs($dst, $fmt)
     }
 } finally {
+    if ($null -ne $sheets) {
+        try { [System.Runtime.InteropServices.Marshal]::FinalReleaseComObject($sheets) | Out-Null } catch {}
+        $sheets = $null
+    }
     if ($null -ne $wb) {
         try { $wb.Close($false) } catch {}
-        [System.Runtime.InteropServices.Marshal]::ReleaseComObject($wb) | Out-Null
+        try { [System.Runtime.InteropServices.Marshal]::FinalReleaseComObject($wb) | Out-Null } catch {}
+        $wb = $null
+    }
+    if ($null -ne $wbs) {
+        try { [System.Runtime.InteropServices.Marshal]::FinalReleaseComObject($wbs) | Out-Null } catch {}
+        $wbs = $null
     }
     if ($null -ne $xl) {
         try { $xl.Quit() } catch {}
-        [System.Runtime.InteropServices.Marshal]::ReleaseComObject($xl) | Out-Null
+        try { [System.Runtime.InteropServices.Marshal]::FinalReleaseComObject($xl) | Out-Null } catch {}
+        $xl = $null
     }
+    [GC]::Collect()
+    [GC]::WaitForPendingFinalizers()
     [GC]::Collect()
     [GC]::WaitForPendingFinalizers()
 }
