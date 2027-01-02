@@ -1,171 +1,77 @@
 use crate::theme;
-use hustfy_lib::i18n::Lang;
-use hustfy_lib::video_tools::{format_timecode, VideoTimeline};
+use hustfy_lib::video_tools::{format_timecode, TrimMode};
 use iced::mouse;
 use iced::widget::canvas::{self, Canvas, Event, Fill, Geometry, Path, Stroke, Text};
 use iced::widget::image as iced_image;
 use iced::{Color, Element, Length, Point, Rectangle, Size, Theme};
 
-const LABEL_W: f32 = 86.0;
-const RULER_H: f32 = 24.0;
-const V1_Y: f32 = RULER_H + 6.0;
-const V1_H: f32 = 58.0;
-const A_START_Y: f32 = V1_Y + V1_H + 8.0;
-const A_H: f32 = 38.0;
-const A_GAP: f32 = 5.0;
-const A_STRIDE: f32 = A_H + A_GAP;
-const TRIM_HIT_W: f32 = 8.0;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TimelineTool {
-    Select,
-    Blade,
-}
+const PAD_X: f32 = 16.0;
+const PILL_TOP_H: f32 = 24.0;
+const STRIP_Y: f32 = PILL_TOP_H + 6.0;
+const STRIP_H: f32 = 52.0;
+const HANDLE_W: f32 = 10.0;
+const HANDLE_HIT: f32 = 12.0;
+const TOTAL_H: f32 = STRIP_Y + STRIP_H + 22.0;
 
 #[derive(Debug, Clone)]
 pub enum TimelineEvent {
     Seek(f64),
-    SelectClip {
-        clip_id: u64,
-        seek_t: f64,
-    },
-    BladeSplit {
-        clip_id: u64,
-        t: f64,
-    },
-    TrimClip {
-        clip_id: u64,
-        new_in: f64,
-        new_out: f64,
-    },
+    TrimInChanged(f64),
+    TrimOutChanged(f64),
     TrimCommit,
-    ToggleTrackMute(usize),
-    ToggleTrackSolo(usize),
-    ScrollBy(f32),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DragKind {
     Playhead,
-    TrimLeft(u64),
-    TrimRight(u64),
+    TrimIn,
+    TrimOut,
 }
 
 #[derive(Default)]
 pub struct TimelineState {
     drag: Option<DragKind>,
-    drag_orig_in: f64,
-    drag_orig_out: f64,
-    drag_orig_t: f64,
-    hover_x: Option<f32>,
-    hover_y: Option<f32>,
 }
 
-pub fn time_to_x(t: f64, total_dur: f64, track_w: f32, zoom: f32, scroll: f32) -> f32 {
+fn track_span(bounds_w: f32) -> (f32, f32) {
+    let w = (bounds_w - PAD_X * 2.0).max(1.0);
+    (PAD_X, w)
+}
+
+pub fn time_to_x(t: f64, total_dur: f64, track_x: f32, track_w: f32) -> f32 {
     if total_dur <= 0.0 || !t.is_finite() || track_w <= 1.0 {
-        return LABEL_W;
+        return track_x;
     }
-    let z = if zoom.is_finite() {
-        zoom.clamp(1.0, 10.0)
-    } else {
-        1.0
-    };
-    let content_w = track_w * z;
-    let max_scroll = (content_w - track_w).max(0.0);
-    let sc = if scroll.is_finite() {
-        scroll.clamp(0.0, max_scroll)
-    } else {
-        0.0
-    };
-    LABEL_W + ((t.clamp(0.0, total_dur) / total_dur) as f32) * content_w - sc
+    track_x + ((t.clamp(0.0, total_dur) / total_dur) as f32) * track_w
 }
 
-pub fn x_to_time(x: f32, total_dur: f64, track_w: f32, zoom: f32, scroll: f32) -> f64 {
+pub fn x_to_time(x: f32, total_dur: f64, track_x: f32, track_w: f32) -> f64 {
     if total_dur <= 0.0 || !x.is_finite() || track_w <= 1.0 {
         return 0.0;
     }
-    let z = if zoom.is_finite() {
-        zoom.clamp(1.0, 10.0)
-    } else {
-        1.0
-    };
-    let content_w = (track_w * z).max(1.0);
-    let max_scroll = (content_w - track_w).max(0.0);
-    let sc = if scroll.is_finite() {
-        scroll.clamp(0.0, max_scroll)
-    } else {
-        0.0
-    };
-    let rel = ((x - LABEL_W + sc) / content_w).clamp(0.0, 1.0) as f64;
-    rel * total_dur
+    (((x - track_x) / track_w).clamp(0.0, 1.0) as f64) * total_dur
 }
 
-fn audio_lane_y(track_idx: usize) -> f32 {
-    A_START_Y + (track_idx as f32) * A_STRIDE
+fn intersect_rect(a: Rectangle, b: Rectangle) -> Rectangle {
+    let x0 = a.x.max(b.x);
+    let y0 = a.y.max(b.y);
+    let x1 = (a.x + a.width).min(b.x + b.width);
+    let y1 = (a.y + a.height).min(b.y + b.height);
+    Rectangle::new(Point::new(x0, y0), Size::new((x1 - x0).max(0.0), (y1 - y0).max(0.0)))
 }
 
-fn mute_btn_rect(lane_y: f32) -> Rectangle {
-    Rectangle::new(Point::new(36.0, lane_y + (A_H - 18.0) * 0.5), Size::new(20.0, 18.0))
-}
-
-fn solo_btn_rect(lane_y: f32) -> Rectangle {
-    Rectangle::new(Point::new(59.0, lane_y + (A_H - 18.0) * 0.5), Size::new(20.0, 18.0))
-}
-
-struct TimelineProgram<'a> {
-    timeline: &'a VideoTimeline,
-    filmstrips: &'a [Vec<(iced_image::Handle, u32, u32)>],
+struct TrimStripProgram<'a> {
+    duration: f64,
+    trim_in: f64,
+    trim_out: f64,
+    trim_mode: TrimMode,
     playhead: f64,
-    selected_clip_id: Option<u64>,
-    tool: TimelineTool,
-    zoom: f32,
-    scroll: f32,
+    filmstrip: &'a [(iced_image::Handle, u32, u32)],
     p: theme::Palette,
     dark: bool,
-    lang: Lang,
 }
 
-impl<'a> TimelineProgram<'a> {
-    fn hit_clip_at(&self, pos: Point, track_w: f32, total: f64) -> Option<(u64, f64, f64, f32, f32)> {
-        if pos.y >= V1_Y && pos.y <= V1_Y + V1_H {
-            for c in &self.timeline.video_clips {
-                let x0 = time_to_x(c.timeline_start, total, track_w, self.zoom, self.scroll);
-                let x1 = time_to_x(c.timeline_end(), total, track_w, self.zoom, self.scroll);
-                if pos.x >= x0 - 2.0 && pos.x <= x1 + 2.0 {
-                    return Some((c.id, c.src_in, c.src_out, x0, x1));
-                }
-            }
-        }
-        let n_tracks = self.timeline.visible_audio_track_count();
-        for t_idx in 0..n_tracks {
-            let ly = audio_lane_y(t_idx);
-            if pos.y >= ly && pos.y <= ly + A_H {
-                for c in self.timeline.audio_clips.iter().filter(|a| a.track_idx == t_idx) {
-                    let x0 = time_to_x(c.timeline_start, total, track_w, self.zoom, self.scroll);
-                    let x1 = time_to_x(c.timeline_end(), total, track_w, self.zoom, self.scroll);
-                    if pos.x >= x0 - 2.0 && pos.x <= x1 + 2.0 {
-                        return Some((c.id, c.src_in, c.src_out, x0, x1));
-                    }
-                }
-            }
-        }
-        None
-    }
-
-    fn clip_speed(&self, clip_id: u64) -> f64 {
-        if let Some(v) = self.timeline.video_clips.iter().find(|c| c.id == clip_id) {
-            return v.speed.clamp(0.25, 4.0) as f64;
-        }
-        self.timeline
-            .audio_clips
-            .iter()
-            .find(|c| c.id == clip_id)
-            .map(|c| c.speed.clamp(0.25, 4.0) as f64)
-            .unwrap_or(1.0)
-    }
-}
-
-impl<'a> canvas::Program<TimelineEvent> for TimelineProgram<'a> {
+impl<'a> canvas::Program<TimelineEvent> for TrimStripProgram<'a> {
     type State = TimelineState;
 
     fn update(
@@ -175,166 +81,49 @@ impl<'a> canvas::Program<TimelineEvent> for TimelineProgram<'a> {
         bounds: Rectangle,
         cursor: mouse::Cursor,
     ) -> Option<canvas::Action<TimelineEvent>> {
-        let track_w = (bounds.width - LABEL_W - 8.0).max(1.0);
-        let total = self.timeline.total_duration();
-        let n_tracks = self.timeline.visible_audio_track_count();
+        let (tx, tw) = track_span(bounds.width);
+        let dur = self.duration.max(0.1);
 
         match event {
-            Event::Mouse(mouse::Event::CursorLeft) => {
-                state.hover_x = None;
-                state.hover_y = None;
-                Some(canvas::Action::request_redraw())
-            }
-            Event::Mouse(mouse::Event::WheelScrolled { delta }) => {
-                let _ = cursor.position_in(bounds)?;
-                let (dx, dy) = match delta {
-                    mouse::ScrollDelta::Lines { x, y } => (*x * 36.0, *y * 36.0),
-                    mouse::ScrollDelta::Pixels { x, y } => (*x, *y),
-                };
-                if dx.abs() > 0.1 {
-                    return Some(
-                        canvas::Action::publish(TimelineEvent::ScrollBy(-dx)).and_capture(),
-                    );
-                }
-                if dy.abs() > 0.1 {
-                    return Some(
-                        canvas::Action::publish(TimelineEvent::ScrollBy(-dy)).and_capture(),
-                    );
-                }
-                None
-            }
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
                 let pos = cursor.position_in(bounds)?;
-                // 1. Track header Mute / Solo pills
-                if pos.x < LABEL_W {
-                    for t_idx in 0..n_tracks {
-                        let ly = audio_lane_y(t_idx);
-                        if mute_btn_rect(ly).contains(pos) {
-                            return Some(
-                                canvas::Action::publish(TimelineEvent::ToggleTrackMute(t_idx))
-                                    .and_capture(),
-                            );
-                        }
-                        if solo_btn_rect(ly).contains(pos) {
-                            return Some(
-                                canvas::Action::publish(TimelineEvent::ToggleTrackSolo(t_idx))
-                                    .and_capture(),
-                            );
-                        }
-                    }
-                    return None;
+                let x_in = time_to_x(self.trim_in, dur, tx, tw);
+                let x_out = time_to_x(self.trim_out, dur, tx, tw);
+
+                if (pos.x - x_in).abs() <= HANDLE_HIT && pos.y >= STRIP_Y - 8.0 && pos.y <= STRIP_Y + STRIP_H + 8.0 {
+                    state.drag = Some(DragKind::TrimIn);
+                    return Some(canvas::Action::capture());
                 }
-
-                let t = x_to_time(pos.x, total, track_w, self.zoom, self.scroll);
-
-                // 2. Ruler click -> scrub playhead
-                if pos.y <= RULER_H {
-                    state.drag = Some(DragKind::Playhead);
-                    return Some(canvas::Action::publish(TimelineEvent::Seek(t)).and_capture());
+                if (pos.x - x_out).abs() <= HANDLE_HIT && pos.y >= STRIP_Y - 8.0 && pos.y <= STRIP_Y + STRIP_H + 8.0 {
+                    state.drag = Some(DragKind::TrimOut);
+                    return Some(canvas::Action::capture());
                 }
-
-                // 3. Clip hit
-                if let Some((clip_id, src_in, src_out, x0, x1)) =
-                    self.hit_clip_at(pos, track_w, total)
-                {
-                    if self.tool == TimelineTool::Blade {
-                        return Some(
-                            canvas::Action::publish(TimelineEvent::BladeSplit { clip_id, t })
-                                .and_capture(),
-                        );
-                    }
-                    if self.selected_clip_id == Some(clip_id) && (x1 - x0) >= 20.0 {
-                        if (pos.x - x0).abs() <= TRIM_HIT_W {
-                            state.drag = Some(DragKind::TrimLeft(clip_id));
-                            state.drag_orig_in = src_in;
-                            state.drag_orig_out = src_out;
-                            state.drag_orig_t = t;
-                            return Some(
-                                canvas::Action::publish(TimelineEvent::SelectClip {
-                                    clip_id,
-                                    seek_t: t,
-                                })
-                                .and_capture(),
-                            );
-                        }
-                        if (pos.x - x1).abs() <= TRIM_HIT_W {
-                            state.drag = Some(DragKind::TrimRight(clip_id));
-                            state.drag_orig_in = src_in;
-                            state.drag_orig_out = src_out;
-                            state.drag_orig_t = t;
-                            return Some(
-                                canvas::Action::publish(TimelineEvent::SelectClip {
-                                    clip_id,
-                                    seek_t: t,
-                                })
-                                .and_capture(),
-                            );
-                        }
-                    }
-                    state.drag = Some(DragKind::Playhead);
-                    return Some(
-                        canvas::Action::publish(TimelineEvent::SelectClip {
-                            clip_id,
-                            seek_t: t,
-                        })
-                        .and_capture(),
-                    );
-                }
-
-                // 4. Empty lane click -> seek/scrub playhead
                 state.drag = Some(DragKind::Playhead);
+                let t = x_to_time(pos.x, dur, tx, tw);
                 Some(canvas::Action::publish(TimelineEvent::Seek(t)).and_capture())
             }
             Event::Mouse(mouse::Event::CursorMoved { .. }) => {
+                let kind = state.drag?;
                 let pos = cursor.position_in(bounds)?;
-                state.hover_x = Some(pos.x);
-                state.hover_y = Some(pos.y);
-
-                let Some(kind) = state.drag else {
-                    if self.tool == TimelineTool::Blade && pos.x >= LABEL_W {
-                        return Some(canvas::Action::request_redraw());
-                    }
-                    return None;
-                };
-                let cur_t = x_to_time(pos.x, total, track_w, self.zoom, self.scroll);
+                let t = x_to_time(pos.x, dur, tx, tw);
                 match kind {
                     DragKind::Playhead => {
-                        Some(canvas::Action::publish(TimelineEvent::Seek(cur_t)).and_capture())
+                        Some(canvas::Action::publish(TimelineEvent::Seek(t)).and_capture())
                     }
-                    DragKind::TrimLeft(clip_id) => {
-                        let spd = self.clip_speed(clip_id);
-                        let delta_src = (cur_t - state.drag_orig_t) * spd;
-                        let new_in = state.drag_orig_in + delta_src;
-                        Some(
-                            canvas::Action::publish(TimelineEvent::TrimClip {
-                                clip_id,
-                                new_in,
-                                new_out: state.drag_orig_out,
-                            })
-                            .and_capture(),
-                        )
+                    DragKind::TrimIn => {
+                        let clamped = t.clamp(0.0, (self.trim_out - 0.1).max(0.0));
+                        Some(canvas::Action::publish(TimelineEvent::TrimInChanged(clamped)).and_capture())
                     }
-                    DragKind::TrimRight(clip_id) => {
-                        let spd = self.clip_speed(clip_id);
-                        let delta_src = (cur_t - state.drag_orig_t) * spd;
-                        let new_out = state.drag_orig_out + delta_src;
-                        Some(
-                            canvas::Action::publish(TimelineEvent::TrimClip {
-                                clip_id,
-                                new_in: state.drag_orig_in,
-                                new_out,
-                            })
-                            .and_capture(),
-                        )
+                    DragKind::TrimOut => {
+                        let clamped = t.clamp((self.trim_in + 0.1).min(dur), dur);
+                        Some(canvas::Action::publish(TimelineEvent::TrimOutChanged(clamped)).and_capture())
                     }
                 }
             }
             Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
                 if let Some(kind) = state.drag.take() {
-                    if matches!(kind, DragKind::TrimLeft(_) | DragKind::TrimRight(_)) {
-                        return Some(
-                            canvas::Action::publish(TimelineEvent::TrimCommit).and_capture(),
-                        );
+                    if matches!(kind, DragKind::TrimIn | DragKind::TrimOut) {
+                        return Some(canvas::Action::publish(TimelineEvent::TrimCommit).and_capture());
                     }
                 }
                 None
@@ -352,489 +141,199 @@ impl<'a> canvas::Program<TimelineEvent> for TimelineProgram<'a> {
         if let Some(d) = state.drag {
             return match d {
                 DragKind::Playhead => mouse::Interaction::Grabbing,
-                DragKind::TrimLeft(_) | DragKind::TrimRight(_) => {
-                    mouse::Interaction::ResizingHorizontally
-                }
+                DragKind::TrimIn | DragKind::TrimOut => mouse::Interaction::ResizingHorizontally,
             };
         }
         let Some(pos) = cursor.position_in(bounds) else {
             return mouse::Interaction::default();
         };
-        let n_tracks = self.timeline.visible_audio_track_count();
-        if pos.x < LABEL_W {
-            for t_idx in 0..n_tracks {
-                let ly = audio_lane_y(t_idx);
-                if mute_btn_rect(ly).contains(pos) || solo_btn_rect(ly).contains(pos) {
-                    return mouse::Interaction::Pointer;
-                }
-            }
-            return mouse::Interaction::default();
-        }
-        if pos.y <= RULER_H {
-            return mouse::Interaction::Grab;
-        }
-        let track_w = (bounds.width - LABEL_W - 8.0).max(1.0);
-        let total = self.timeline.total_duration();
-        if let Some((clip_id, _, _, x0, x1)) = self.hit_clip_at(pos, track_w, total) {
-            if self.tool == TimelineTool::Blade {
-                return mouse::Interaction::Crosshair;
-            }
-            if self.selected_clip_id == Some(clip_id)
-                && (x1 - x0) >= 20.0
-                && ((pos.x - x0).abs() <= TRIM_HIT_W || (pos.x - x1).abs() <= TRIM_HIT_W)
-            {
+        let (tx, tw) = track_span(bounds.width);
+        let dur = self.duration.max(0.1);
+        let x_in = time_to_x(self.trim_in, dur, tx, tw);
+        let x_out = time_to_x(self.trim_out, dur, tx, tw);
+        if pos.y >= STRIP_Y - 8.0 && pos.y <= STRIP_Y + STRIP_H + 8.0 {
+            if (pos.x - x_in).abs() <= HANDLE_HIT || (pos.x - x_out).abs() <= HANDLE_HIT {
                 return mouse::Interaction::ResizingHorizontally;
             }
-            return mouse::Interaction::Pointer;
+            return mouse::Interaction::Grab;
         }
         mouse::Interaction::default()
     }
 
     fn draw(
         &self,
-        state: &Self::State,
+        _state: &Self::State,
         renderer: &iced::Renderer,
         _theme: &Theme,
         bounds: Rectangle,
         _cursor: mouse::Cursor,
     ) -> Vec<Geometry> {
-        let track_w = (bounds.width - LABEL_W - 8.0).max(1.0);
-        let total = self.timeline.total_duration().max(0.0);
-        let n_tracks = self.timeline.visible_audio_track_count();
-        let any_solo = self.timeline.audio_tracks.iter().any(|t| t.solo);
+        let (tx, tw) = track_span(bounds.width);
+        let dur = self.duration.max(0.1);
+        let strip_rect = Rectangle::new(Point::new(tx, STRIP_Y), Size::new(tw, STRIP_H));
+        let x_in = time_to_x(self.trim_in, dur, tx, tw);
+        let x_out = time_to_x(self.trim_out, dur, tx, tw);
+        let px = time_to_x(self.playhead, dur, tx, tw);
 
-        let bg = if self.dark {
-            Color::from_rgb8(0x10, 0x10, 0x12)
+        let cyan = Color::from_rgb8(0x22, 0xD3, 0xEE);
+        let cut_red = Color::from_rgb8(0xF8, 0x71, 0x71);
+        let accent = if self.trim_mode == TrimMode::CutOut {
+            cut_red
         } else {
-            Color::from_rgb8(0xF4, 0xF4, 0xF5)
+            cyan
         };
-        let header_bg = if self.dark {
-            Color::from_rgb8(0x15, 0x15, 0x18)
-        } else {
-            Color::from_rgb8(0xEB, 0xEB, 0xEF)
-        };
-        let lane_bg = if self.dark {
-            Color::from_rgb8(0x19, 0x19, 0x1D)
-        } else {
-            Color::from_rgb8(0xE6, 0xE6, 0xEB)
-        };
+        let dim = Color::from_rgba8(0x0B, 0x10, 0x1B, if self.dark { 0.72 } else { 0.56 });
 
-        // Layer 0: backgrounds, track headers, ruler ticks, filmstrip thumbnails & clip fills
+        // Layer 0: strip background & filmstrip thumbnails strictly clamped to strip_rect.
         let mut base = canvas::Frame::new(renderer, bounds.size());
-        // Layer 1: crisp borders, trim handles, linked indicators, blade line & red PLAYHEAD (always on top!)
-        let mut overlay = canvas::Frame::new(renderer, bounds.size());
+        let bg = if self.dark {
+            Color::from_rgb8(0x16, 0x16, 0x1A)
+        } else {
+            Color::from_rgb8(0xE4, 0xE4, 0xE8)
+        };
+        base.fill_rectangle(strip_rect.position(), strip_rect.size(), Fill::from(bg));
 
-        base.fill_rectangle(Point::ORIGIN, bounds.size(), Fill::from(bg));
-        base.fill_rectangle(Point::ORIGIN, Size::new(LABEL_W - 1.0, bounds.height), Fill::from(header_bg));
-        base.stroke(
-            &Path::line(Point::new(LABEL_W - 1.0, 0.0), Point::new(LABEL_W - 1.0, bounds.height)),
-            Stroke::default().with_color(self.p.border).with_width(1.0),
+        if !self.filmstrip.is_empty() {
+            let count = ((tw / 52.0).ceil() as usize).clamp(4, 36);
+            let tile_w = tw / count as f32;
+            for k in 0..count {
+                let ti = ((k as f32 + 0.5) / count as f32 * self.filmstrip.len() as f32) as usize;
+                let ti = ti.min(self.filmstrip.len() - 1);
+                let (ref handle, _, _) = self.filmstrip[ti];
+                let tile_r = intersect_rect(
+                    Rectangle::new(Point::new(tx + k as f32 * tile_w, STRIP_Y), Size::new(tile_w + 0.5, STRIP_H)),
+                    strip_rect,
+                );
+                if tile_r.width > 0.5 {
+                    base.draw_image(tile_r, canvas::Image::new(handle.clone()));
+                }
+            }
+        }
+
+        // Layer 1: dimmed excluded regions, crisp cyan/red handles, floating playhead pill & time labels.
+        let mut ov = canvas::Frame::new(renderer, bounds.size());
+        match self.trim_mode {
+            TrimMode::Keep => {
+                if x_in > tx {
+                    ov.fill_rectangle(Point::new(tx, STRIP_Y), Size::new((x_in - tx).max(0.0), STRIP_H), dim);
+                }
+                if x_out < tx + tw {
+                    ov.fill_rectangle(Point::new(x_out, STRIP_Y), Size::new((tx + tw - x_out).max(0.0), STRIP_H), dim);
+                }
+            }
+            TrimMode::CutOut => {
+                let w_mid = (x_out - x_in).max(0.0);
+                if w_mid > 0.0 {
+                    ov.fill_rectangle(
+                        Point::new(x_in, STRIP_Y),
+                        Size::new(w_mid, STRIP_H),
+                        Color::from_rgba8(0xDC, 0x26, 0x26, 0.52),
+                    );
+                }
+            }
+        }
+
+        // Active range top/bottom border
+        let range_w = (x_out - x_in).max(0.0);
+        if range_w > 0.0 {
+            ov.fill_rectangle(Point::new(x_in, STRIP_Y), Size::new(range_w, 2.5), accent);
+            ov.fill_rectangle(Point::new(x_in, STRIP_Y + STRIP_H - 2.5), Size::new(range_w, 2.5), accent);
+        }
+
+        // Left & right trim handles with subtle 3-dot grip
+        let lx = (x_in - HANDLE_W * 0.5).clamp(tx - HANDLE_W * 0.5, tx + tw - HANDLE_W * 0.5);
+        let rx = (x_out - HANDLE_W * 0.5).clamp(tx - HANDLE_W * 0.5, tx + tw - HANDLE_W * 0.5);
+        for hx in [lx, rx] {
+            ov.fill_rectangle(Point::new(hx, STRIP_Y - 1.0), Size::new(HANDLE_W, STRIP_H + 2.0), accent);
+            let cx = hx + HANDLE_W * 0.5;
+            for dy in [-8.0_f32, 0.0, 8.0] {
+                ov.fill_rectangle(
+                    Point::new(cx - 1.2, STRIP_Y + STRIP_H * 0.5 + dy - 1.2),
+                    Size::new(2.4, 2.4),
+                    Color::from_rgba8(0, 0, 0, 0.55),
+                );
+            }
+        }
+
+        // Bottom timecode labels (trim_in, center duration, trim_out)
+        ov.fill_text(Text {
+            content: format_timecode(self.trim_in),
+            position: Point::new((x_in - 16.0).clamp(tx, tx + tw - 44.0), STRIP_Y + STRIP_H + 6.0),
+            color: accent,
+            size: 10.5.into(),
+            ..Text::default()
+        });
+        ov.fill_text(Text {
+            content: format_timecode(self.trim_out),
+            position: Point::new((x_out - 20.0).clamp(tx, tx + tw - 42.0), STRIP_Y + STRIP_H + 6.0),
+            color: accent,
+            size: 10.5.into(),
+            ..Text::default()
+        });
+        if tw > 180.0 {
+            let mid_x = (tx + tw * 0.5 - 16.0).max(tx + 54.0);
+            if (mid_x - x_in).abs() > 48.0 && (mid_x - x_out).abs() > 48.0 {
+                ov.fill_text(Text {
+                    content: format_timecode(dur),
+                    position: Point::new(mid_x, STRIP_Y + STRIP_H + 6.0),
+                    color: self.p.muted,
+                    size: 10.0.into(),
+                    ..Text::default()
+                });
+            }
+        }
+
+        // Vertical white playhead + floating white pill above strip (matches online-video-cutter.com)
+        let ph_c = if self.dark { Color::WHITE } else { Color::from_rgb8(0x11, 0x11, 0x11) };
+        let ph_fg = if self.dark { Color::from_rgb8(0x11, 0x11, 0x11) } else { Color::WHITE };
+        ov.stroke(
+            &Path::line(Point::new(px, PILL_TOP_H - 3.0), Point::new(px, STRIP_Y + STRIP_H + 2.0)),
+            Stroke::default().with_color(ph_c).with_width(2.0),
         );
-
-        // V1 lane & header
-        base.fill_rectangle(Point::new(LABEL_W, V1_Y), Size::new(track_w, V1_H), lane_bg);
-        base.fill_text(Text {
-            content: "V1".into(),
-            position: Point::new(12.0, V1_Y + V1_H * 0.5 - 6.0),
-            color: Color::from_rgb8(0x60, 0xA5, 0xFA),
-            size: 11.5.into(),
+        let pill_w = 50.0_f32;
+        let pill_h = 19.0_f32;
+        let pill_x = (px - pill_w * 0.5).clamp(tx, (tx + tw - pill_w).max(tx));
+        let pill_r = Path::rounded_rectangle(
+            Point::new(pill_x, 3.0),
+            Size::new(pill_w, pill_h),
+            9.5.into(),
+        );
+        ov.fill(&pill_r, Fill::from(ph_c));
+        ov.fill_text(Text {
+            content: format_timecode(self.playhead),
+            position: Point::new(pill_x + 7.5, 6.0),
+            color: ph_fg,
+            size: 10.0.into(),
             ..Text::default()
         });
 
-        // Audio lanes A1, A2, A3... + M / S header pills
-        for t_idx in 0..n_tracks {
-            let ly = audio_lane_y(t_idx);
-            let meta = self.timeline.audio_tracks.get(t_idx);
-            let is_muted = meta.is_some_and(|m| m.muted);
-            let is_solo = meta.is_some_and(|m| m.solo);
-            let audible = self.timeline.is_audio_track_audible(t_idx);
-
-            base.fill_rectangle(Point::new(LABEL_W, ly), Size::new(track_w, A_H), lane_bg);
-            base.fill_text(Text {
-                content: format!("A{}", t_idx + 1),
-                position: Point::new(12.0, ly + A_H * 0.5 - 6.0),
-                color: if audible {
-                    Color::from_rgb8(0x34, 0xD3, 0x99)
-                } else {
-                    self.p.muted
-                },
-                size: 11.0.into(),
-                ..Text::default()
-            });
-
-            // Mute pill
-            let mr = mute_btn_rect(ly);
-            let m_fill = if is_muted {
-                Color::from_rgb8(0xDC, 0x26, 0x26)
-            } else if self.dark {
-                Color::from_rgb8(0x26, 0x26, 0x2B)
-            } else {
-                Color::from_rgb8(0xD4, 0xD4, 0xDC)
-            };
-            base.fill_rectangle(mr.position(), mr.size(), Fill::from(m_fill));
-            base.fill_text(Text {
-                content: "M".into(),
-                position: Point::new(mr.x + 5.5, mr.y + 3.0),
-                color: if is_muted { Color::WHITE } else { self.p.muted },
-                size: 10.0.into(),
-                ..Text::default()
-            });
-
-            // Solo pill
-            let sr = solo_btn_rect(ly);
-            let s_fill = if is_solo {
-                Color::from_rgb8(0xD9, 0x77, 0x06)
-            } else if self.dark {
-                Color::from_rgb8(0x26, 0x26, 0x2B)
-            } else {
-                Color::from_rgb8(0xD4, 0xD4, 0xDC)
-            };
-            base.fill_rectangle(sr.position(), sr.size(), Fill::from(s_fill));
-            base.fill_text(Text {
-                content: "S".into(),
-                position: Point::new(sr.x + 6.5, sr.y + 3.0),
-                color: if is_solo { Color::WHITE } else { self.p.muted },
-                size: 10.0.into(),
-                ..Text::default()
-            });
-        }
-
-        // Ruler divider
-        base.stroke(
-            &Path::line(Point::new(0.0, RULER_H), Point::new(bounds.width, RULER_H)),
-            Stroke::default().with_color(self.p.border).with_width(1.0),
-        );
-
-        let clip_rect = Rectangle::new(Point::new(LABEL_W, 0.0), Size::new(track_w, bounds.height));
-        base.with_clip(clip_rect, |b| {
-            // Adaptive ruler ticks
-            if total > 0.0 {
-                let step = choose_tick_step(total / self.zoom.clamp(1.0, 10.0) as f64);
-                let mut t = 0.0;
-                while t <= total + 0.001 {
-                    let x = time_to_x(t, total, track_w, self.zoom, self.scroll);
-                    if x >= LABEL_W - 20.0 && x <= bounds.width + 20.0 {
-                        b.stroke(
-                            &Path::line(Point::new(x, RULER_H - 7.0), Point::new(x, RULER_H)),
-                            Stroke::default().with_color(self.p.muted).with_width(1.0),
-                        );
-                        b.fill_text(Text {
-                            content: format_timecode(t),
-                            position: Point::new(x + 3.0, 5.0),
-                            color: self.p.muted,
-                            size: 10.0.into(),
-                            ..Text::default()
-                        });
-                    }
-                    t += step;
-                }
-            }
-
-            // V1 clip fills + filmstrips
-            for clip in &self.timeline.video_clips {
-                let x0 = time_to_x(clip.timeline_start, total, track_w, self.zoom, self.scroll);
-                let x1 = time_to_x(clip.timeline_end(), total, track_w, self.zoom, self.scroll);
-                let w = (x1 - x0 - 1.5).max(4.0);
-                let selected = self.selected_clip_id == Some(clip.id);
-                let r_clip = Rectangle::new(Point::new(x0, V1_Y + 2.0), Size::new(w, V1_H - 4.0));
-                let block_bg = if selected {
-                    Color::from_rgba8(0x25, 0x63, 0xEB, if self.dark { 0.42 } else { 0.25 })
-                } else if self.dark {
-                    Color::from_rgb8(0x27, 0x2F, 0x42)
-                } else {
-                    Color::from_rgb8(0xD0, 0xDC, 0xF0)
-                };
-                b.fill_rectangle(r_clip.position(), r_clip.size(), Fill::from(block_bg));
-
-                if let Some(thumbs) = self.filmstrips.get(clip.source_idx) {
-                    if !thumbs.is_empty() && w > 24.0 {
-                        let tw = 56.0_f32;
-                        let count = ((w / tw).ceil() as usize).max(1);
-                        b.with_clip(r_clip, |cf| {
-                            for k in 0..count {
-                                let frac = (k as f32 + 0.5) / count as f32;
-                                let ti = ((frac * thumbs.len() as f32) as usize)
-                                    .min(thumbs.len() - 1);
-                                let (ref handle, _, _) = thumbs[ti];
-                                cf.draw_image(
-                                    Rectangle::new(
-                                        Point::new(x0 + k as f32 * tw, V1_Y + 2.0),
-                                        Size::new(tw, V1_H - 4.0),
-                                    ),
-                                    canvas::Image::new(handle.clone()).opacity(0.62_f32),
-                                );
-                            }
-                        });
-                    }
-                }
-            }
-
-            // Empty lane hints for audio
-            for t_idx in 0..n_tracks {
-                let has_clips = self.timeline.audio_clips.iter().any(|c| c.track_idx == t_idx);
-                if !has_clips {
-                    let ly = audio_lane_y(t_idx);
-                    b.fill_text(Text {
-                        content: self
-                            .lang
-                            .pick("Empty audio track", "Track âm thanh trống")
-                            .into(),
-                        position: Point::new(LABEL_W + 10.0, ly + A_H * 0.5 - 5.5),
-                        color: Color::from_rgba8(0x8A, 0x8A, 0x93, 0.5),
-                        size: 10.0.into(),
-                        ..Text::default()
-                    });
-                }
-            }
-
-            // Audio clip fills
-            for clip in &self.timeline.audio_clips {
-                let ly = audio_lane_y(clip.track_idx);
-                let x0 = time_to_x(clip.timeline_start, total, track_w, self.zoom, self.scroll);
-                let x1 = time_to_x(clip.timeline_end(), total, track_w, self.zoom, self.scroll);
-                let w = (x1 - x0 - 1.5).max(4.0);
-                let audible = self.timeline.is_audio_track_audible(clip.track_idx) && !clip.muted;
-                let selected = self.selected_clip_id == Some(clip.id);
-                let fill_c = if !audible {
-                    Color::from_rgba8(0x52, 0x52, 0x5B, 0.35)
-                } else if selected {
-                    Color::from_rgba8(0x10, 0xB9, 0x81, 0.50)
-                } else {
-                    Color::from_rgba8(0x10, 0xB9, 0x81, if any_solo { 0.30 } else { 0.28 })
-                };
-                b.fill_rectangle(Point::new(x0, ly + 2.0), Size::new(w, A_H - 4.0), Fill::from(fill_c));
-            }
-        });
-
-        // Overlay layer (rendered strictly ABOVE all wgpu images / filmstrips!)
-        overlay.with_clip(clip_rect, |ov| {
-            // V1 borders, trim handles, labels & link badge
-            for clip in &self.timeline.video_clips {
-                let x0 = time_to_x(clip.timeline_start, total, track_w, self.zoom, self.scroll);
-                let x1 = time_to_x(clip.timeline_end(), total, track_w, self.zoom, self.scroll);
-                let w = (x1 - x0 - 1.5).max(4.0);
-                let selected = self.selected_clip_id == Some(clip.id);
-                let linked = self.timeline.is_clip_linked(clip.id);
-                let r_clip = Rectangle::new(Point::new(x0, V1_Y + 2.0), Size::new(w, V1_H - 4.0));
-
-                let border_c = if selected {
-                    Color::from_rgb8(0x60, 0xA5, 0xFA)
-                } else {
-                    Color::from_rgb8(0x3B, 0x82, 0xF6)
-                };
-                ov.stroke(
-                    &Path::rectangle(r_clip.position(), r_clip.size()),
-                    Stroke::default()
-                        .with_color(border_c)
-                        .with_width(if selected { 2.0 } else { 1.0 }),
-                );
-                if selected && w >= 20.0 {
-                    let hc = Color::from_rgb8(0xBF, 0xDB, 0xFE);
-                    ov.fill_rectangle(Point::new(x0, V1_Y + 2.0), Size::new(4.5, V1_H - 4.0), hc);
-                    ov.fill_rectangle(
-                        Point::new(x0 + w - 4.5, V1_Y + 2.0),
-                        Size::new(4.5, V1_H - 4.0),
-                        hc,
-                    );
-                }
-                if w > 34.0 {
-                    let src_name = self
-                        .timeline
-                        .sources
-                        .get(clip.source_idx)
-                        .map(|s| s.name.as_str())
-                        .unwrap_or("clip");
-                    let link_mark = if linked { " [L]" } else { "" };
-                    let label = format!(
-                        "{}{} · {}",
-                        truncate_chars(src_name, 14),
-                        link_mark,
-                        format_timecode(clip.effective_duration())
-                    );
-                    // Subtle dark scrim strip behind label so it stays readable over bright frames
-                    ov.with_clip(r_clip, |cov| {
-                        cov.fill_rectangle(
-                            Point::new(x0 + 2.0, V1_Y + V1_H - 20.0),
-                            Size::new((w - 4.0).min(185.0), 16.0),
-                            Color::from_rgba8(0, 0, 0, 0.58),
-                        );
-                        cov.fill_text(Text {
-                            content: label,
-                            position: Point::new(x0 + 6.0, V1_Y + V1_H - 18.0),
-                            color: Color::WHITE,
-                            size: 10.0.into(),
-                            ..Text::default()
-                        });
-                    });
-                }
-            }
-
-            // Audio clip borders, trim handles & labels
-            for clip in &self.timeline.audio_clips {
-                let ly = audio_lane_y(clip.track_idx);
-                let x0 = time_to_x(clip.timeline_start, total, track_w, self.zoom, self.scroll);
-                let x1 = time_to_x(clip.timeline_end(), total, track_w, self.zoom, self.scroll);
-                let w = (x1 - x0 - 1.5).max(4.0);
-                let selected = self.selected_clip_id == Some(clip.id);
-                let linked = self.timeline.is_clip_linked(clip.id);
-                let audible = self.timeline.is_audio_track_audible(clip.track_idx) && !clip.muted;
-                let border_c = if selected {
-                    Color::from_rgb8(0x6E, 0xE7, 0xB7)
-                } else if audible {
-                    Color::from_rgb8(0x10, 0xB9, 0x81)
-                } else {
-                    Color::from_rgb8(0x71, 0x71, 0x7A)
-                };
-                ov.stroke(
-                    &Path::rectangle(Point::new(x0, ly + 2.0), Size::new(w, A_H - 4.0)),
-                    Stroke::default()
-                        .with_color(border_c)
-                        .with_width(if selected { 2.0 } else { 1.0 }),
-                );
-                if selected && w >= 20.0 {
-                    let hc = Color::from_rgb8(0xA7, 0xF3, 0xD0);
-                    ov.fill_rectangle(Point::new(x0, ly + 2.0), Size::new(4.0, A_H - 4.0), hc);
-                    ov.fill_rectangle(
-                        Point::new(x0 + w - 4.0, ly + 2.0),
-                        Size::new(4.0, A_H - 4.0),
-                        hc,
-                    );
-                }
-                if w > 30.0 {
-                    let (src_name, stream_lbl) = self
-                        .timeline
-                        .sources
-                        .get(clip.source_idx)
-                        .map(|s| {
-                            let sl = s
-                                .audio_streams
-                                .iter()
-                                .find(|st| st.stream_index == clip.audio_stream_idx)
-                                .map(|st| st.label.as_str())
-                                .unwrap_or("A");
-                            (s.name.as_str(), sl)
-                        })
-                        .unwrap_or(("audio", "A"));
-                    let link_mark = if linked { " [L]" } else { "" };
-                    let mute_mark = if !audible { " (M)" } else { "" };
-                    let label = format!(
-                        "{}: {}{}{}",
-                        stream_lbl,
-                        truncate_chars(src_name, 16),
-                        link_mark,
-                        mute_mark
-                    );
-                    let r_aud = Rectangle::new(Point::new(x0, ly + 2.0), Size::new(w, A_H - 4.0));
-                    ov.with_clip(r_aud, |cov| {
-                        cov.fill_text(Text {
-                            content: label,
-                            position: Point::new(x0 + 7.0, ly + A_H * 0.5 - 6.0),
-                            color: if self.dark || !audible {
-                                Color::WHITE
-                            } else {
-                                self.p.text
-                            },
-                            size: 10.0.into(),
-                            ..Text::default()
-                        });
-                    });
-                }
-            }
-
-            // Blade hover cut preview line
-            if self.tool == TimelineTool::Blade {
-                if let (Some(hx), Some(hy)) = (state.hover_x, state.hover_y) {
-                    if hx >= LABEL_W && hy > RULER_H {
-                        let cut_c = Color::from_rgb8(0xFB, 0xBF, 0x24);
-                        ov.stroke(
-                            &Path::line(Point::new(hx, RULER_H), Point::new(hx, bounds.height)),
-                            Stroke::default().with_color(cut_c).with_width(1.5),
-                        );
-                    }
-                }
-            }
-
-            // Crisp red PLAYHEAD + top pentagon marker (ALWAYS on top of thumbnails!)
-            if total > 0.0 {
-                let px = time_to_x(self.playhead, total, track_w, self.zoom, self.scroll);
-                let red = Color::from_rgb8(0xEF, 0x44, 0x44);
-                ov.stroke(
-                    &Path::line(Point::new(px, 0.0), Point::new(px, bounds.height)),
-                    Stroke::default().with_color(red).with_width(2.0),
-                );
-                let head = Path::new(|b| {
-                    b.move_to(Point::new(px - 6.5, 0.0));
-                    b.line_to(Point::new(px + 6.5, 0.0));
-                    b.line_to(Point::new(px + 6.5, 7.0));
-                    b.line_to(Point::new(px, 13.0));
-                    b.line_to(Point::new(px - 6.5, 7.0));
-                    b.close();
-                });
-                ov.fill(&head, Fill::from(red));
-            }
-        });
-
-        vec![base.into_geometry(), overlay.into_geometry()]
+        vec![base.into_geometry(), ov.into_geometry()]
     }
-}
-
-fn choose_tick_step(visible_secs: f64) -> f64 {
-    if visible_secs <= 6.0 {
-        1.0
-    } else if visible_secs <= 18.0 {
-        2.0
-    } else if visible_secs <= 45.0 {
-        5.0
-    } else if visible_secs <= 120.0 {
-        10.0
-    } else if visible_secs <= 300.0 {
-        30.0
-    } else {
-        60.0
-    }
-}
-
-fn truncate_chars(s: &str, max_chars: usize) -> String {
-    let mut out = String::new();
-    for (i, c) in s.chars().enumerate() {
-        if i >= max_chars {
-            out.push('…');
-            break;
-        }
-        out.push(c);
-    }
-    out
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn timeline_canvas<'a>(
-    timeline: &'a VideoTimeline,
-    filmstrips: &'a [Vec<(iced_image::Handle, u32, u32)>],
+pub fn trim_timeline<'a>(
+    duration: f64,
+    trim_in: f64,
+    trim_out: f64,
+    trim_mode: TrimMode,
     playhead: f64,
-    selected_clip_id: Option<u64>,
-    tool: TimelineTool,
-    zoom: f32,
-    scroll: f32,
+    filmstrip: &'a [(iced_image::Handle, u32, u32)],
     p: theme::Palette,
     dark: bool,
-    lang: Lang,
 ) -> Element<'a, TimelineEvent> {
-    let n_tracks = timeline.visible_audio_track_count();
-    let total_h = audio_lane_y(n_tracks) + 8.0;
-    Canvas::new(TimelineProgram {
-        timeline,
-        filmstrips,
+    Canvas::new(TrimStripProgram {
+        duration,
+        trim_in,
+        trim_out,
+        trim_mode,
         playhead,
-        selected_clip_id,
-        tool,
-        zoom,
-        scroll,
+        filmstrip,
         p,
         dark,
-        lang,
     })
     .width(Length::Fill)
-    .height(Length::Fixed(total_h))
+    .height(Length::Fixed(TOTAL_H))
     .into()
 }
 
@@ -843,18 +342,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn pixel_time_roundtrip_and_zero_guards() {
-        assert_eq!(time_to_x(5.0, 0.0, 500.0, 1.0, 0.0), LABEL_W);
-        assert_eq!(x_to_time(120.0, 0.0, 500.0, 1.0, 0.0), 0.0);
-        let x = time_to_x(25.0, 100.0, 400.0, 2.0, 100.0);
-        let t = x_to_time(x, 100.0, 400.0, 2.0, 100.0);
-        assert!((t - 25.0).abs() < 1e-4, "expected 25.0, got {}", t);
-        let edge = x_to_time(99999.0, 60.0, 300.0, f32::NAN, f32::NEG_INFINITY);
-        assert!((edge - 60.0).abs() < 1e-4);
-    }
-
-    #[test]
-    fn truncate_handles_vietnamese_utf8() {
-        assert_eq!(truncate_chars("video_tiếng_việt_dài.mp4", 10), "video_tiến…");
+    fn trim_strip_time_pixel_roundtrip_and_guards() {
+        assert_eq!(time_to_x(5.0, 0.0, 16.0, 500.0), 16.0);
+        assert_eq!(x_to_time(120.0, 0.0, 16.0, 500.0), 0.0);
+        let x = time_to_x(40.8, 138.4, 16.0, 900.0);
+        let t = x_to_time(x, 138.4, 16.0, 900.0);
+        assert!((t - 40.8).abs() < 1e-3, "expected 40.8, got {}", t);
+        let hi = x_to_time(99999.0, 60.0, 16.0, 300.0);
+        assert!((hi - 60.0).abs() < 1e-4);
+        let nan_t = time_to_x(f64::NAN, 60.0, 16.0, 300.0);
+        assert_eq!(nan_t, 16.0);
     }
 }

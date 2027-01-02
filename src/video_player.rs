@@ -1,9 +1,9 @@
 use hustfy_lib::state::{find_binary, lock_unpoison, ScopedJob, CREATE_NO_WINDOW};
-use hustfy_lib::video_tools::{build_preview_args, rgb24_to_opaque_rgba, VideoTimeline};
+use hustfy_lib::video_tools::{build_preview_args, rgb24_to_opaque_rgba, VideoEditState, VideoSource};
 use std::io::Read;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -203,10 +203,20 @@ mod winmm_audio {
     }
 }
 
+#[derive(Default)]
+struct SyncState {
+    video_ready: bool,
+    audio_ready: bool,
+    aborted: bool,
+    start_instant: Option<Instant>,
+}
+
 struct SessionHandles {
     stop: Arc<AtomicBool>,
     finished: Arc<AtomicBool>,
+    sync: Arc<(Mutex<SyncState>, Condvar)>,
     latest_frame: Arc<Mutex<Option<DecodedFrame>>>,
+    end_src_t: f64,
     video_job: Option<ScopedJob>,
     audio_job: Option<ScopedJob>,
     video_child: Arc<Mutex<Option<Child>>>,
@@ -238,25 +248,32 @@ impl VideoPlayer {
 
     pub fn start(
         &mut self,
-        timeline: &VideoTimeline,
+        src: &VideoSource,
+        edit: &VideoEditState,
         start_t: f64,
-        half_res: bool,
+        apply_crop: bool,
     ) -> Result<(), String> {
         self.stop();
         let ffmpeg = find_binary("ffmpeg")
             .ok_or("FFmpeg not found. Install FFmpeg in Settings → Updates.")?;
-        let (v_args, a_args, out_w, out_h) =
-            build_preview_args(timeline, start_t, half_res, PREVIEW_FPS)
-                .ok_or("Add a media clip first")?;
+        let pa = build_preview_args(src, edit, start_t, apply_crop, PREVIEW_FPS)
+            .ok_or("Cannot start playback")?;
+        let (v_args, a_args, out_w, out_h, end_src_t) =
+            (pa.v_args, pa.a_args, pa.out_w, pa.out_h, pa.end_src_t);
 
         let stop = Arc::new(AtomicBool::new(false));
         let finished = Arc::new(AtomicBool::new(false));
         let latest_frame = Arc::new(Mutex::new(None));
-        let start_clock = Instant::now();
-        // Preview decoder outputs packed rgb24; expand to strictly opaque RGBA.
+        let sync = Arc::new((Mutex::new(SyncState::default()), Condvar::new()));
         let frame_bytes = (out_w as usize) * (out_h as usize) * 3;
-        let has_audio = timeline.has_any_audible_audio();
+        let has_audio = src.has_audio && !edit.muted && edit.volume > 0.001;
+        let speed = if edit.speed.is_finite() {
+            edit.speed.clamp(0.25, 4.0) as f64
+        } else {
+            1.0
+        };
 
+        // Spawn fast-seek video FFmpeg process
         let mut v_cmd = Command::new(&ffmpeg);
         #[cfg(windows)]
         v_cmd.creation_flags(CREATE_NO_WINDOW);
@@ -276,6 +293,7 @@ impl VideoPlayer {
         let v_stdout = v_proc.stdout.take();
         let video_child = Arc::new(Mutex::new(Some(v_proc)));
 
+        // Optional fast-seek audio FFmpeg process
         let (audio_job, audio_child, a_stdout) = if has_audio {
             let mut a_cmd = Command::new(&ffmpeg);
             #[cfg(windows)]
@@ -300,63 +318,149 @@ impl VideoPlayer {
         } else {
             (None, Arc::new(Mutex::new(None)), None)
         };
+        let audio_active = a_stdout.is_some();
 
+        // Video decoder thread: reads frame #0 FIRST, then syncs on Condvar barrier with audio.
         let stop_v = Arc::clone(&stop);
         let fin_v = Arc::clone(&finished);
+        let sync_v = Arc::clone(&sync);
         let frame_slot = Arc::clone(&latest_frame);
-        let total_dur = timeline.total_duration();
         let video_thread = Some(std::thread::spawn(move || {
             if let Some(mut stdout) = v_stdout {
                 let mut rgb_buf = vec![0u8; frame_bytes];
-                let mut frame_idx: u64 = 0;
-                loop {
-                    if stop_v.load(Ordering::Acquire) {
-                        break;
+                // 1. Pre-decode frame #0 before starting playback clock.
+                if stdout.read_exact(&mut rgb_buf).is_err() || stop_v.load(Ordering::Acquire) {
+                    let (lock, cvar) = &*sync_v;
+                    if let Ok(mut st) = lock.lock() {
+                        st.aborted = true;
+                        cvar.notify_all();
                     }
-                    if stdout.read_exact(&mut rgb_buf).is_err() {
-                        break;
+                    fin_v.store(true, Ordering::Release);
+                    return;
+                }
+
+                // 2. Synchronized A/V start barrier (max wait 1500ms so audio failure can never stall).
+                let start_clock = {
+                    let (lock, cvar) = &*sync_v;
+                    let mut st = lock_unpoison(lock);
+                    st.video_ready = true;
+                    cvar.notify_all();
+                    if audio_active {
+                        let deadline = Instant::now() + Duration::from_millis(1500);
+                        while !st.audio_ready && !st.aborted && !stop_v.load(Ordering::Acquire) {
+                            let rem = deadline.saturating_duration_since(Instant::now());
+                            if rem.is_zero() {
+                                break;
+                            }
+                            let (guard, timeout) = cvar.wait_timeout(st, rem).unwrap_or_else(|e| e.into_inner());
+                            st = guard;
+                            if timeout.timed_out() {
+                                break;
+                            }
+                        }
                     }
-                    if stop_v.load(Ordering::Acquire) {
-                        break;
-                    }
-                    let target_elapsed = frame_idx as f64 / PREVIEW_FPS as f64;
-                    let actual_elapsed = start_clock.elapsed().as_secs_f64();
-                    if target_elapsed > actual_elapsed + 0.002 {
-                        let wait = (target_elapsed - actual_elapsed).min(0.25);
-                        std::thread::sleep(Duration::from_secs_f64(wait));
-                    } else if actual_elapsed > target_elapsed + 0.12 {
-                        frame_idx += 1;
-                        continue;
-                    }
-                    let t_pos = (start_t + target_elapsed).clamp(0.0, total_dur);
+                    let clk = *st.start_instant.get_or_insert_with(Instant::now);
+                    cvar.notify_all();
+                    clk
+                };
+
+                if !stop_v.load(Ordering::Acquire) {
                     *lock_unpoison(&frame_slot) = Some(DecodedFrame {
-                        timeline_pos: t_pos,
+                        timeline_pos: start_t.min(end_src_t),
                         width: out_w,
                         height: out_h,
                         rgba: rgb24_to_opaque_rgba(&rgb_buf),
                     });
-                    frame_idx += 1;
+
+                    let mut frame_idx: u64 = 1;
+                    loop {
+                        if stop_v.load(Ordering::Acquire) {
+                            break;
+                        }
+                        if stdout.read_exact(&mut rgb_buf).is_err() {
+                            break;
+                        }
+                        if stop_v.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let target_elapsed = frame_idx as f64 / PREVIEW_FPS as f64;
+                        let actual_elapsed = start_clock.elapsed().as_secs_f64();
+                        if target_elapsed > actual_elapsed + 0.002 {
+                            let wait = (target_elapsed - actual_elapsed).min(0.25);
+                            std::thread::sleep(Duration::from_secs_f64(wait));
+                        } else if actual_elapsed > target_elapsed + 0.12 {
+                            frame_idx += 1;
+                            continue;
+                        }
+                        let t_pos = (start_t + target_elapsed * speed).min(end_src_t);
+                        *lock_unpoison(&frame_slot) = Some(DecodedFrame {
+                            timeline_pos: t_pos,
+                            width: out_w,
+                            height: out_h,
+                            rgba: rgb24_to_opaque_rgba(&rgb_buf),
+                        });
+                        frame_idx += 1;
+                    }
                 }
             }
             fin_v.store(true, Ordering::Release);
         }));
 
+        // Audio decoder thread: opens winmm & reads chunk #0 FIRST, then syncs on Condvar barrier with video.
+        let stop_a = Arc::clone(&stop);
+        let sync_a = Arc::clone(&sync);
         let audio_thread = a_stdout.map(|mut ast| {
-            let stop_a = Arc::clone(&stop);
             std::thread::spawn(move || {
                 #[cfg(windows)]
                 {
                     let Some(mut out) = winmm_audio::WinmmAudioOut::open() else {
-                        let mut sink = [0u8; 4096];
-                        while !stop_a.load(Ordering::Acquire) {
-                            match ast.read(&mut sink) {
-                                Ok(0) | Err(_) => break,
-                                Ok(_) => {}
-                            }
+                        let (lock, cvar) = &*sync_a;
+                        if let Ok(mut st) = lock.lock() {
+                            st.aborted = true;
+                            cvar.notify_all();
                         }
                         return;
                     };
                     let mut buf = vec![0u8; winmm_audio::CHUNK_BYTES];
+                    let first_n = match ast.read(&mut buf) {
+                        Ok(n) if n > 0 => n,
+                        _ => {
+                            let (lock, cvar) = &*sync_a;
+                            if let Ok(mut st) = lock.lock() {
+                                st.aborted = true;
+                                cvar.notify_all();
+                            }
+                            return;
+                        }
+                    };
+                    {
+                        let (lock, cvar) = &*sync_a;
+                        let mut st = lock_unpoison(lock);
+                        st.audio_ready = true;
+                        cvar.notify_all();
+                        let deadline = Instant::now() + Duration::from_millis(1500);
+                        while !st.video_ready && !st.aborted && !stop_a.load(Ordering::Acquire) {
+                            let rem = deadline.saturating_duration_since(Instant::now());
+                            if rem.is_zero() {
+                                break;
+                            }
+                            let (guard, timeout) = cvar.wait_timeout(st, rem).unwrap_or_else(|e| e.into_inner());
+                            st = guard;
+                            if timeout.timed_out() {
+                                break;
+                            }
+                        }
+                        let video_ok = st.video_ready && !st.aborted;
+                        st.start_instant.get_or_insert_with(Instant::now);
+                        cvar.notify_all();
+                        if !video_ok {
+                            return;
+                        }
+                    }
+                    if stop_a.load(Ordering::Acquire) {
+                        return;
+                    }
+                    out.write_chunk(&buf[..first_n], &stop_a);
                     while !stop_a.load(Ordering::Acquire) {
                         match ast.read(&mut buf) {
                             Ok(0) | Err(_) => break,
@@ -369,7 +473,7 @@ impl VideoPlayer {
                 }
                 #[cfg(not(windows))]
                 {
-                    let _ = (ast, stop_a);
+                    let _ = (ast, stop_a, sync_a);
                 }
             })
         });
@@ -377,7 +481,9 @@ impl VideoPlayer {
         self.session = Some(SessionHandles {
             stop,
             finished,
+            sync,
             latest_frame,
+            end_src_t,
             video_job: v_job,
             audio_job,
             video_child,
@@ -388,16 +494,20 @@ impl VideoPlayer {
         Ok(())
     }
 
-    pub fn poll_frame(&mut self) -> (Option<DecodedFrame>, bool) {
+    /// Returns `(latest_decoded_frame, reached_end_t_if_finished)`.
+    pub fn poll_frame(&mut self) -> (Option<DecodedFrame>, Option<f64>) {
         let Some(ref s) = self.session else {
-            return (None, false);
+            return (None, None);
         };
         let frame = lock_unpoison(&s.latest_frame).take();
         let ended = s.finished.load(Ordering::Acquire);
         if ended {
+            let end_t = s.end_src_t;
             self.stop();
+            (frame, Some(end_t))
+        } else {
+            (frame, None)
         }
-        (frame, ended)
     }
 
     pub fn stop(&mut self) {
@@ -405,6 +515,13 @@ impl VideoPlayer {
             return;
         };
         s.stop.store(true, Ordering::Release);
+        {
+            let (lock, cvar) = &*s.sync;
+            if let Ok(mut st) = lock.lock() {
+                st.aborted = true;
+                cvar.notify_all();
+            }
+        }
         if let Some(mut c) = lock_unpoison(&s.video_child).take() {
             let _ = c.kill();
             let _ = c.wait();

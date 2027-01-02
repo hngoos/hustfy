@@ -1,5 +1,5 @@
 use iced::mouse;
-use iced::widget::canvas::{self, Canvas, Event, Fill, Geometry, Path, Stroke};
+use iced::widget::canvas::{self, Canvas, Event, Fill, Geometry, Path, Stroke, Text};
 use iced::widget::image as iced_image;
 use iced::{Color, Element, Length, Point, Rectangle, Size, Theme};
 
@@ -7,6 +7,8 @@ use iced::{Color, Element, Length, Point, Rectangle, Size, Theme};
 pub enum ViewerEvent {
     CropChanged([f32; 4]),
     CropCommit,
+    ImageOverlayChanged([f32; 4]),
+    TextPosChanged([f32; 2]),
     BlurBoxAdded([f32; 4]),
 }
 
@@ -16,6 +18,17 @@ pub enum ViewerOverlay {
     Crop {
         rect: [f32; 4],
         aspect: Option<f32>,
+    },
+    ImageOverlay {
+        handle: iced_image::Handle,
+        rect: [f32; 4],
+        opacity: f32,
+    },
+    TextOverlay {
+        text: String,
+        pos: [f32; 2],
+        font_size: f32,
+        color: [u8; 3],
     },
     Blur {
         boxes: Vec<([f32; 4], bool)>, // (rect, delogo)
@@ -35,11 +48,20 @@ enum CropHandle {
     W,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ImgDrag {
+    Move,
+    ResizeSe,
+}
+
 #[derive(Default)]
 pub struct ViewerState {
     crop_drag: Option<CropHandle>,
+    img_drag: Option<ImgDrag>,
+    text_dragging: bool,
     drag_start: Point,
     orig_rect: [f32; 4],
+    orig_pos: [f32; 2],
     blur_start: Option<Point>,
     blur_cur: Option<Point>,
 }
@@ -90,9 +112,10 @@ fn fit_rect(bounds: Rectangle, img_w: u32, img_h: u32) -> Rectangle {
     let scale = (avail_w / iw).min(avail_h / ih);
     let w = (iw * scale).max(1.0);
     let h = (ih * scale).max(1.0);
-    let x = (bounds.width - w) * 0.5;
-    let y = (bounds.height - h) * 0.5;
-    Rectangle::new(Point::new(x, y), Size::new(w, h))
+    Rectangle::new(
+        Point::new((bounds.width - w) * 0.5, (bounds.height - h) * 0.5),
+        Size::new(w, h),
+    )
 }
 
 fn norm_to_px(r: [f32; 4], img_rect: Rectangle) -> Rectangle {
@@ -149,12 +172,10 @@ fn apply_crop_drag(
         let y = (orig[1] + dy).clamp(0.0, (1.0 - h).max(0.0));
         return [x, y, w, h];
     }
-
     let mut l = orig[0];
     let mut t = orig[1];
     let mut r = orig[0] + orig[2];
     let mut b = orig[1] + orig[3];
-
     match handle {
         CropHandle::Nw => {
             l = (l + dx).clamp(0.0, r - MIN_CROP);
@@ -178,7 +199,6 @@ fn apply_crop_drag(
         CropHandle::E => r = (r + dx).clamp(l + MIN_CROP, 1.0),
         CropHandle::Move => {}
     }
-
     let rect = [l, t, (r - l).max(MIN_CROP), (b - t).max(MIN_CROP)];
     if let Some(ratio) = aspect {
         snap_crop_to_aspect(rect, ratio, img_w, img_h)
@@ -210,8 +230,7 @@ impl canvas::Program<ViewerEvent> for ViewerProgram {
             ViewerOverlay::Crop { rect, aspect } => match event {
                 Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
                     let pos = cursor.position_in(bounds)?;
-                    let cr = norm_to_px(*rect, img_rect);
-                    let handle = hit_crop_handle(pos, cr)?;
+                    let handle = hit_crop_handle(pos, norm_to_px(*rect, img_rect))?;
                     state.crop_drag = Some(handle);
                     state.drag_start = pos;
                     state.orig_rect = *rect;
@@ -242,6 +261,87 @@ impl canvas::Program<ViewerEvent> for ViewerProgram {
                 }
                 _ => None,
             },
+            ViewerOverlay::ImageOverlay { rect, .. } => match event {
+                Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
+                    let pos = cursor.position_in(bounds)?;
+                    let ir = norm_to_px(*rect, img_rect);
+                    let se_x = ir.x + ir.width;
+                    let se_y = ir.y + ir.height;
+                    if (pos.x - se_x).abs() <= HANDLE_HIT && (pos.y - se_y).abs() <= HANDLE_HIT {
+                        state.img_drag = Some(ImgDrag::ResizeSe);
+                        state.drag_start = pos;
+                        state.orig_rect = *rect;
+                        return Some(canvas::Action::capture());
+                    }
+                    if ir.contains(pos) {
+                        state.img_drag = Some(ImgDrag::Move);
+                        state.drag_start = pos;
+                        state.orig_rect = *rect;
+                        return Some(canvas::Action::capture());
+                    }
+                    None
+                }
+                Event::Mouse(mouse::Event::CursorMoved { .. }) => {
+                    let kind = state.img_drag?;
+                    let pos = cursor.position_in(bounds)?;
+                    let dx = (pos.x - state.drag_start.x) / img_rect.width.max(1.0);
+                    let dy = (pos.y - state.drag_start.y) / img_rect.height.max(1.0);
+                    let next = match kind {
+                        ImgDrag::Move => clamp_rect([
+                            state.orig_rect[0] + dx,
+                            state.orig_rect[1] + dy,
+                            state.orig_rect[2],
+                            state.orig_rect[3],
+                        ]),
+                        ImgDrag::ResizeSe => {
+                            let nw = (state.orig_rect[2] + dx).clamp(0.05, 1.0 - state.orig_rect[0]);
+                            let nh = (state.orig_rect[3] + dy).clamp(0.05, 1.0 - state.orig_rect[1]);
+                            [state.orig_rect[0], state.orig_rect[1], nw, nh]
+                        }
+                    };
+                    Some(
+                        canvas::Action::publish(ViewerEvent::ImageOverlayChanged(next))
+                            .and_capture(),
+                    )
+                }
+                Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
+                    state.img_drag.take().map(|_| canvas::Action::capture())
+                }
+                _ => None,
+            },
+            ViewerOverlay::TextOverlay { pos: tpos, .. } => match event {
+                Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
+                    let cur = cursor.position_in(bounds)?;
+                    if !img_rect.contains(cur) {
+                        return None;
+                    }
+                    state.text_dragging = true;
+                    state.drag_start = cur;
+                    state.orig_pos = *tpos;
+                    Some(canvas::Action::capture())
+                }
+                Event::Mouse(mouse::Event::CursorMoved { .. }) => {
+                    if !state.text_dragging {
+                        return None;
+                    }
+                    let cur = cursor.position_in(bounds)?;
+                    let nx = ((cur.x - img_rect.x) / img_rect.width.max(1.0)).clamp(0.05, 0.95);
+                    let ny = ((cur.y - img_rect.y) / img_rect.height.max(1.0)).clamp(0.05, 0.95);
+                    Some(
+                        canvas::Action::publish(ViewerEvent::TextPosChanged([nx, ny]))
+                            .and_capture(),
+                    )
+                }
+                Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
+                    if state.text_dragging {
+                        state.text_dragging = false;
+                        Some(canvas::Action::capture())
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            },
             ViewerOverlay::Blur { .. } => match event {
                 Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
                     let pos = cursor.position_in(bounds)?;
@@ -255,11 +355,10 @@ impl canvas::Program<ViewerEvent> for ViewerProgram {
                 Event::Mouse(mouse::Event::CursorMoved { .. }) => {
                     state.blur_start?;
                     let pos = cursor.position_in(bounds)?;
-                    let clamped = Point::new(
+                    state.blur_cur = Some(Point::new(
                         pos.x.clamp(img_rect.x, img_rect.x + img_rect.width),
                         pos.y.clamp(img_rect.y, img_rect.y + img_rect.height),
-                    );
-                    state.blur_cur = Some(clamped);
+                    ));
                     Some(canvas::Action::request_redraw().and_capture())
                 }
                 Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
@@ -298,9 +397,37 @@ impl canvas::Program<ViewerEvent> for ViewerProgram {
         match &self.overlay {
             ViewerOverlay::None => mouse::Interaction::default(),
             ViewerOverlay::Blur { .. } => {
+                if cursor.position_in(bounds).is_some_and(|p| img_rect.contains(p)) {
+                    mouse::Interaction::Crosshair
+                } else {
+                    mouse::Interaction::default()
+                }
+            }
+            ViewerOverlay::TextOverlay { .. } => {
+                if state.text_dragging {
+                    mouse::Interaction::Grabbing
+                } else if cursor.position_in(bounds).is_some_and(|p| img_rect.contains(p)) {
+                    mouse::Interaction::Grab
+                } else {
+                    mouse::Interaction::default()
+                }
+            }
+            ViewerOverlay::ImageOverlay { rect, .. } => {
+                if let Some(d) = state.img_drag {
+                    return match d {
+                        ImgDrag::Move => mouse::Interaction::Grabbing,
+                        ImgDrag::ResizeSe => mouse::Interaction::ResizingDiagonallyDown,
+                    };
+                }
                 if let Some(pos) = cursor.position_in(bounds) {
-                    if img_rect.contains(pos) {
-                        return mouse::Interaction::Crosshair;
+                    let ir = norm_to_px(*rect, img_rect);
+                    if (pos.x - (ir.x + ir.width)).abs() <= HANDLE_HIT
+                        && (pos.y - (ir.y + ir.height)).abs() <= HANDLE_HIT
+                    {
+                        return mouse::Interaction::ResizingDiagonallyDown;
+                    }
+                    if ir.contains(pos) {
+                        return mouse::Interaction::Grab;
                     }
                 }
                 mouse::Interaction::default()
@@ -354,44 +481,24 @@ impl canvas::Program<ViewerEvent> for ViewerProgram {
             ViewerOverlay::Crop { rect, .. } => {
                 let cr = norm_to_px(*rect, img_rect);
                 let scrim = Color::from_rgba8(0, 0, 0, 0.58);
-                // 4 scrim rectangles surrounding crop box
                 let top_h = (cr.y - img_rect.y).max(0.0);
                 let bot_y = cr.y + cr.height;
                 let bot_h = (img_rect.y + img_rect.height - bot_y).max(0.0);
                 let left_w = (cr.x - img_rect.x).max(0.0);
                 let right_x = cr.x + cr.width;
                 let right_w = (img_rect.x + img_rect.width - right_x).max(0.0);
-
                 if top_h > 0.0 {
-                    overlay.fill_rectangle(
-                        Point::new(img_rect.x, img_rect.y),
-                        Size::new(img_rect.width, top_h),
-                        scrim,
-                    );
+                    overlay.fill_rectangle(Point::new(img_rect.x, img_rect.y), Size::new(img_rect.width, top_h), scrim);
                 }
                 if bot_h > 0.0 {
-                    overlay.fill_rectangle(
-                        Point::new(img_rect.x, bot_y),
-                        Size::new(img_rect.width, bot_h),
-                        scrim,
-                    );
+                    overlay.fill_rectangle(Point::new(img_rect.x, bot_y), Size::new(img_rect.width, bot_h), scrim);
                 }
                 if left_w > 0.0 {
-                    overlay.fill_rectangle(
-                        Point::new(img_rect.x, cr.y),
-                        Size::new(left_w, cr.height),
-                        scrim,
-                    );
+                    overlay.fill_rectangle(Point::new(img_rect.x, cr.y), Size::new(left_w, cr.height), scrim);
                 }
                 if right_w > 0.0 {
-                    overlay.fill_rectangle(
-                        Point::new(right_x, cr.y),
-                        Size::new(right_w, cr.height),
-                        scrim,
-                    );
+                    overlay.fill_rectangle(Point::new(right_x, cr.y), Size::new(right_w, cr.height), scrim);
                 }
-
-                // Rule of thirds
                 let grid_c = Color::from_rgba8(255, 255, 255, 0.35);
                 for f in [1.0_f32 / 3.0, 2.0 / 3.0] {
                     let gx = cr.x + cr.width * f;
@@ -405,8 +512,6 @@ impl canvas::Program<ViewerEvent> for ViewerProgram {
                         Stroke::default().with_color(grid_c).with_width(1.0),
                     );
                 }
-
-                // Crisp white border & 8 handles
                 overlay.stroke(
                     &Path::rectangle(cr.position(), cr.size()),
                     Stroke::default().with_color(Color::WHITE).with_width(1.8),
@@ -423,11 +528,61 @@ impl canvas::Program<ViewerEvent> for ViewerProgram {
                     (cr.x, cr.y + cr.height * 0.5),
                 ];
                 for (px, py) in pts {
-                    overlay.fill_rectangle(
-                        Point::new(px - hs * 0.5, py - hs * 0.5),
-                        Size::new(hs, hs),
-                        Color::WHITE,
-                    );
+                    overlay.fill_rectangle(Point::new(px - hs * 0.5, py - hs * 0.5), Size::new(hs, hs), Color::WHITE);
+                }
+            }
+            ViewerOverlay::ImageOverlay {
+                handle,
+                rect,
+                opacity,
+            } => {
+                let ir = norm_to_px(*rect, img_rect);
+                overlay.draw_image(
+                    ir,
+                    canvas::Image::new(handle.clone()).opacity(opacity.clamp(0.05, 1.0)),
+                );
+                overlay.stroke(
+                    &Path::rectangle(ir.position(), ir.size()),
+                    Stroke::default()
+                        .with_color(Color::from_rgb8(0x22, 0xD3, 0xEE))
+                        .with_width(1.5),
+                );
+                let hs = 9.0_f32;
+                overlay.fill_rectangle(
+                    Point::new(ir.x + ir.width - hs * 0.5, ir.y + ir.height - hs * 0.5),
+                    Size::new(hs, hs),
+                    Color::from_rgb8(0x22, 0xD3, 0xEE),
+                );
+            }
+            ViewerOverlay::TextOverlay {
+                text,
+                pos,
+                font_size,
+                color,
+            } => {
+                if !text.trim().is_empty() {
+                    let display_sz = (font_size * (img_rect.height / 720.0)).clamp(12.0, 96.0);
+                    let tx = img_rect.x + pos[0] * img_rect.width;
+                    let ty = img_rect.y + pos[1] * img_rect.height;
+                    let fg = Color::from_rgb8(color[0], color[1], color[2]);
+                    overlay.fill_text(Text {
+                        content: text.clone(),
+                        position: Point::new(tx + 1.5, ty + 1.5),
+                        color: Color::from_rgba8(0, 0, 0, 0.72),
+                        size: display_sz.into(),
+                        align_x: iced::alignment::Horizontal::Center.into(),
+                        align_y: iced::alignment::Vertical::Center,
+                        ..Text::default()
+                    });
+                    overlay.fill_text(Text {
+                        content: text.clone(),
+                        position: Point::new(tx, ty),
+                        color: fg,
+                        size: display_sz.into(),
+                        align_x: iced::alignment::Horizontal::Center.into(),
+                        align_y: iced::alignment::Vertical::Center,
+                        ..Text::default()
+                    });
                 }
             }
             ViewerOverlay::Blur { boxes } => {
