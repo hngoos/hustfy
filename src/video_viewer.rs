@@ -1,7 +1,8 @@
 use iced::mouse;
 use iced::widget::canvas::{self, Canvas, Event, Fill, Geometry, Path, Stroke, Text};
 use iced::widget::image as iced_image;
-use iced::{Color, Element, Length, Point, Rectangle, Size, Theme};
+use iced::widget::stack;
+use iced::{window, Color, Element, Length, Point, Rectangle, Size, Theme};
 
 #[derive(Debug, Clone)]
 pub enum ViewerEvent {
@@ -12,27 +13,23 @@ pub enum ViewerEvent {
     BlurBoxAdded([f32; 4]),
 }
 
-#[derive(Debug, Clone)]
-pub enum ViewerOverlay {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActiveOverlayTool {
     None,
-    Crop {
-        rect: [f32; 4],
-        aspect: Option<f32>,
-    },
-    ImageOverlay {
-        handle: iced_image::Handle,
-        rect: [f32; 4],
-        opacity: f32,
-    },
-    TextOverlay {
-        text: String,
-        pos: [f32; 2],
-        font_size: f32,
-        color: [u8; 3],
-    },
-    Blur {
-        boxes: Vec<([f32; 4], bool)>, // (rect, delogo)
-    },
+    Crop,
+    Image,
+    Text,
+    Blur,
+}
+
+#[derive(Debug, Clone)]
+pub struct ViewerOverlays {
+    pub tool: ActiveOverlayTool,
+    pub crop_rect: [f32; 4],
+    pub crop_aspect: Option<f32>,
+    pub image_overlay: Option<(iced_image::Handle, [f32; 4], f32)>, // (handle, rect, opacity)
+    pub text_overlay: Option<(String, [f32; 2], f32, [u8; 3])>,     // (text, pos, font_size, rgb)
+    pub blur_boxes: Vec<([f32; 4], bool)>,                          // (rect, delogo)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,12 +58,11 @@ pub struct ViewerState {
     text_dragging: bool,
     drag_start: Point,
     orig_rect: [f32; 4],
-    orig_pos: [f32; 2],
     blur_start: Option<Point>,
     blur_cur: Option<Point>,
 }
 
-const HANDLE_HIT: f32 = 10.0;
+const HANDLE_HIT: f32 = 12.0;
 const MIN_CROP: f32 = 0.05;
 
 pub fn snap_crop_to_aspect(rect: [f32; 4], ratio: f32, img_w: u32, img_h: u32) -> [f32; 4] {
@@ -104,7 +100,8 @@ fn fit_rect(bounds: Rectangle, img_w: u32, img_h: u32) -> Rectangle {
     if img_w == 0 || img_h == 0 || bounds.width <= 1.0 || bounds.height <= 1.0 {
         return bounds;
     }
-    let pad = 6.0_f32;
+    // 12px padding ensures 0..1 edge crop handles are never clipped at monitor borders.
+    let pad = 12.0_f32;
     let avail_w = (bounds.width - pad * 2.0).max(1.0);
     let avail_h = (bounds.height - pad * 2.0).max(1.0);
     let iw = img_w as f32;
@@ -120,9 +117,18 @@ fn fit_rect(bounds: Rectangle, img_w: u32, img_h: u32) -> Rectangle {
 
 fn norm_to_px(r: [f32; 4], img_rect: Rectangle) -> Rectangle {
     Rectangle::new(
-        Point::new(img_rect.x + r[0] * img_rect.width, img_rect.y + r[1] * img_rect.height),
+        Point::new(
+            img_rect.x + r[0] * img_rect.width,
+            img_rect.y + r[1] * img_rect.height,
+        ),
         Size::new(r[2] * img_rect.width, r[3] * img_rect.height),
     )
+}
+
+fn local_cursor(cursor: mouse::Cursor, bounds: Rectangle) -> Option<Point> {
+    cursor
+        .position()
+        .map(|p| Point::new(p.x - bounds.x, p.y - bounds.y))
 }
 
 fn hit_crop_handle(pos: Point, cr: Rectangle) -> Option<CropHandle> {
@@ -207,14 +213,48 @@ fn apply_crop_drag(
     }
 }
 
-struct ViewerProgram {
+/* ---------- Layer 0: Solid black monitor + video frame + optional image overlay ---------- */
+struct BaseVideoProgram {
     frame: iced_image::Handle,
     img_w: u32,
     img_h: u32,
-    overlay: ViewerOverlay,
+    image_overlay: Option<(iced_image::Handle, [f32; 4], f32)>,
 }
 
-impl canvas::Program<ViewerEvent> for ViewerProgram {
+impl canvas::Program<ViewerEvent> for BaseVideoProgram {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &Self::State,
+        renderer: &iced::Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<Geometry> {
+        let img_rect = fit_rect(bounds, self.img_w, self.img_h);
+        let mut base = canvas::Frame::new(renderer, bounds.size());
+        base.fill_rectangle(Point::ORIGIN, bounds.size(), Fill::from(Color::BLACK));
+        base.draw_image(img_rect, canvas::Image::new(self.frame.clone()));
+        if let Some((ref handle, rect, opacity)) = self.image_overlay {
+            let ir = norm_to_px(rect, img_rect);
+            base.draw_image(
+                ir,
+                canvas::Image::new(handle.clone()).opacity(opacity.clamp(0.05, 1.0)),
+            );
+        }
+        vec![base.into_geometry()]
+    }
+}
+
+/* ---------- Layer 1: Vector overlays & mouse interaction (strictly ABOVE video frame) ---------- */
+struct OverlayProgram {
+    img_w: u32,
+    img_h: u32,
+    overlays: ViewerOverlays,
+}
+
+impl canvas::Program<ViewerEvent> for OverlayProgram {
     type State = ViewerState;
 
     fn update(
@@ -224,21 +264,34 @@ impl canvas::Program<ViewerEvent> for ViewerProgram {
         bounds: Rectangle,
         cursor: mouse::Cursor,
     ) -> Option<canvas::Action<ViewerEvent>> {
+        if matches!(event, Event::Window(window::Event::Unfocused)) {
+            if state.crop_drag.take().is_some()
+                || state.img_drag.take().is_some()
+                || state.text_dragging
+                || state.blur_start.take().is_some()
+            {
+                state.text_dragging = false;
+                state.blur_cur = None;
+                return Some(canvas::Action::request_redraw());
+            }
+            return None;
+        }
+
         let img_rect = fit_rect(bounds, self.img_w, self.img_h);
-        match &self.overlay {
-            ViewerOverlay::None => None,
-            ViewerOverlay::Crop { rect, aspect } => match event {
+        match self.overlays.tool {
+            ActiveOverlayTool::None => None,
+            ActiveOverlayTool::Crop => match event {
                 Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
                     let pos = cursor.position_in(bounds)?;
-                    let handle = hit_crop_handle(pos, norm_to_px(*rect, img_rect))?;
+                    let handle = hit_crop_handle(pos, norm_to_px(self.overlays.crop_rect, img_rect))?;
                     state.crop_drag = Some(handle);
                     state.drag_start = pos;
-                    state.orig_rect = *rect;
+                    state.orig_rect = self.overlays.crop_rect;
                     Some(canvas::Action::capture())
                 }
                 Event::Mouse(mouse::Event::CursorMoved { .. }) => {
                     let handle = state.crop_drag?;
-                    let pos = cursor.position_in(bounds)?;
+                    let pos = local_cursor(cursor, bounds)?;
                     let dx = (pos.x - state.drag_start.x) / img_rect.width.max(1.0);
                     let dy = (pos.y - state.drag_start.y) / img_rect.height.max(1.0);
                     let next = apply_crop_drag(
@@ -246,70 +299,72 @@ impl canvas::Program<ViewerEvent> for ViewerProgram {
                         handle,
                         dx,
                         dy,
-                        *aspect,
+                        self.overlays.crop_aspect,
                         self.img_w,
                         self.img_h,
                     );
                     Some(canvas::Action::publish(ViewerEvent::CropChanged(next)).and_capture())
                 }
                 Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
-                    if state.crop_drag.take().is_some() {
-                        Some(canvas::Action::publish(ViewerEvent::CropCommit).and_capture())
-                    } else {
+                    state
+                        .crop_drag
+                        .take()
+                        .map(|_| canvas::Action::publish(ViewerEvent::CropCommit).and_capture())
+                }
+                _ => None,
+            },
+            ActiveOverlayTool::Image => {
+                let (_, rect, _) = self.overlays.image_overlay.as_ref()?;
+                match event {
+                    Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
+                        let pos = cursor.position_in(bounds)?;
+                        let ir = norm_to_px(*rect, img_rect);
+                        let se_x = ir.x + ir.width;
+                        let se_y = ir.y + ir.height;
+                        if (pos.x - se_x).abs() <= HANDLE_HIT && (pos.y - se_y).abs() <= HANDLE_HIT {
+                            state.img_drag = Some(ImgDrag::ResizeSe);
+                            state.drag_start = pos;
+                            state.orig_rect = *rect;
+                            return Some(canvas::Action::capture());
+                        }
+                        if ir.contains(pos) {
+                            state.img_drag = Some(ImgDrag::Move);
+                            state.drag_start = pos;
+                            state.orig_rect = *rect;
+                            return Some(canvas::Action::capture());
+                        }
                         None
                     }
-                }
-                _ => None,
-            },
-            ViewerOverlay::ImageOverlay { rect, .. } => match event {
-                Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
-                    let pos = cursor.position_in(bounds)?;
-                    let ir = norm_to_px(*rect, img_rect);
-                    let se_x = ir.x + ir.width;
-                    let se_y = ir.y + ir.height;
-                    if (pos.x - se_x).abs() <= HANDLE_HIT && (pos.y - se_y).abs() <= HANDLE_HIT {
-                        state.img_drag = Some(ImgDrag::ResizeSe);
-                        state.drag_start = pos;
-                        state.orig_rect = *rect;
-                        return Some(canvas::Action::capture());
+                    Event::Mouse(mouse::Event::CursorMoved { .. }) => {
+                        let kind = state.img_drag?;
+                        let pos = local_cursor(cursor, bounds)?;
+                        let dx = (pos.x - state.drag_start.x) / img_rect.width.max(1.0);
+                        let dy = (pos.y - state.drag_start.y) / img_rect.height.max(1.0);
+                        let next = match kind {
+                            ImgDrag::Move => clamp_rect([
+                                state.orig_rect[0] + dx,
+                                state.orig_rect[1] + dy,
+                                state.orig_rect[2],
+                                state.orig_rect[3],
+                            ]),
+                            ImgDrag::ResizeSe => {
+                                let nw = (state.orig_rect[2] + dx).clamp(0.05, 1.0 - state.orig_rect[0]);
+                                let nh = (state.orig_rect[3] + dy).clamp(0.05, 1.0 - state.orig_rect[1]);
+                                [state.orig_rect[0], state.orig_rect[1], nw, nh]
+                            }
+                        };
+                        Some(
+                            canvas::Action::publish(ViewerEvent::ImageOverlayChanged(next))
+                                .and_capture(),
+                        )
                     }
-                    if ir.contains(pos) {
-                        state.img_drag = Some(ImgDrag::Move);
-                        state.drag_start = pos;
-                        state.orig_rect = *rect;
-                        return Some(canvas::Action::capture());
+                    Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
+                        state.img_drag.take().map(|_| canvas::Action::capture())
                     }
-                    None
+                    _ => None,
                 }
-                Event::Mouse(mouse::Event::CursorMoved { .. }) => {
-                    let kind = state.img_drag?;
-                    let pos = cursor.position_in(bounds)?;
-                    let dx = (pos.x - state.drag_start.x) / img_rect.width.max(1.0);
-                    let dy = (pos.y - state.drag_start.y) / img_rect.height.max(1.0);
-                    let next = match kind {
-                        ImgDrag::Move => clamp_rect([
-                            state.orig_rect[0] + dx,
-                            state.orig_rect[1] + dy,
-                            state.orig_rect[2],
-                            state.orig_rect[3],
-                        ]),
-                        ImgDrag::ResizeSe => {
-                            let nw = (state.orig_rect[2] + dx).clamp(0.05, 1.0 - state.orig_rect[0]);
-                            let nh = (state.orig_rect[3] + dy).clamp(0.05, 1.0 - state.orig_rect[1]);
-                            [state.orig_rect[0], state.orig_rect[1], nw, nh]
-                        }
-                    };
-                    Some(
-                        canvas::Action::publish(ViewerEvent::ImageOverlayChanged(next))
-                            .and_capture(),
-                    )
-                }
-                Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
-                    state.img_drag.take().map(|_| canvas::Action::capture())
-                }
-                _ => None,
-            },
-            ViewerOverlay::TextOverlay { pos: tpos, .. } => match event {
+            }
+            ActiveOverlayTool::Text => match event {
                 Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
                     let cur = cursor.position_in(bounds)?;
                     if !img_rect.contains(cur) {
@@ -317,14 +372,13 @@ impl canvas::Program<ViewerEvent> for ViewerProgram {
                     }
                     state.text_dragging = true;
                     state.drag_start = cur;
-                    state.orig_pos = *tpos;
                     Some(canvas::Action::capture())
                 }
                 Event::Mouse(mouse::Event::CursorMoved { .. }) => {
                     if !state.text_dragging {
                         return None;
                     }
-                    let cur = cursor.position_in(bounds)?;
+                    let cur = local_cursor(cursor, bounds)?;
                     let nx = ((cur.x - img_rect.x) / img_rect.width.max(1.0)).clamp(0.05, 0.95);
                     let ny = ((cur.y - img_rect.y) / img_rect.height.max(1.0)).clamp(0.05, 0.95);
                     Some(
@@ -342,7 +396,7 @@ impl canvas::Program<ViewerEvent> for ViewerProgram {
                 }
                 _ => None,
             },
-            ViewerOverlay::Blur { .. } => match event {
+            ActiveOverlayTool::Blur => match event {
                 Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
                     let pos = cursor.position_in(bounds)?;
                     if !img_rect.contains(pos) {
@@ -354,7 +408,7 @@ impl canvas::Program<ViewerEvent> for ViewerProgram {
                 }
                 Event::Mouse(mouse::Event::CursorMoved { .. }) => {
                     state.blur_start?;
-                    let pos = cursor.position_in(bounds)?;
+                    let pos = local_cursor(cursor, bounds)?;
                     state.blur_cur = Some(Point::new(
                         pos.x.clamp(img_rect.x, img_rect.x + img_rect.width),
                         pos.y.clamp(img_rect.y, img_rect.y + img_rect.height),
@@ -394,16 +448,16 @@ impl canvas::Program<ViewerEvent> for ViewerProgram {
         cursor: mouse::Cursor,
     ) -> mouse::Interaction {
         let img_rect = fit_rect(bounds, self.img_w, self.img_h);
-        match &self.overlay {
-            ViewerOverlay::None => mouse::Interaction::default(),
-            ViewerOverlay::Blur { .. } => {
+        match self.overlays.tool {
+            ActiveOverlayTool::None => mouse::Interaction::default(),
+            ActiveOverlayTool::Blur => {
                 if cursor.position_in(bounds).is_some_and(|p| img_rect.contains(p)) {
                     mouse::Interaction::Crosshair
                 } else {
                     mouse::Interaction::default()
                 }
             }
-            ViewerOverlay::TextOverlay { .. } => {
+            ActiveOverlayTool::Text => {
                 if state.text_dragging {
                     mouse::Interaction::Grabbing
                 } else if cursor.position_in(bounds).is_some_and(|p| img_rect.contains(p)) {
@@ -412,14 +466,16 @@ impl canvas::Program<ViewerEvent> for ViewerProgram {
                     mouse::Interaction::default()
                 }
             }
-            ViewerOverlay::ImageOverlay { rect, .. } => {
+            ActiveOverlayTool::Image => {
                 if let Some(d) = state.img_drag {
                     return match d {
                         ImgDrag::Move => mouse::Interaction::Grabbing,
                         ImgDrag::ResizeSe => mouse::Interaction::ResizingDiagonallyDown,
                     };
                 }
-                if let Some(pos) = cursor.position_in(bounds) {
+                if let (Some((_, rect, _)), Some(pos)) =
+                    (&self.overlays.image_overlay, cursor.position_in(bounds))
+                {
                     let ir = norm_to_px(*rect, img_rect);
                     if (pos.x - (ir.x + ir.width)).abs() <= HANDLE_HIT
                         && (pos.y - (ir.y + ir.height)).abs() <= HANDLE_HIT
@@ -432,10 +488,10 @@ impl canvas::Program<ViewerEvent> for ViewerProgram {
                 }
                 mouse::Interaction::default()
             }
-            ViewerOverlay::Crop { rect, .. } => {
+            ActiveOverlayTool::Crop => {
                 let handle = state.crop_drag.or_else(|| {
                     let pos = cursor.position_in(bounds)?;
-                    hit_crop_handle(pos, norm_to_px(*rect, img_rect))
+                    hit_crop_handle(pos, norm_to_px(self.overlays.crop_rect, img_rect))
                 });
                 match handle {
                     Some(CropHandle::Move) => {
@@ -468,18 +524,41 @@ impl canvas::Program<ViewerEvent> for ViewerProgram {
         _cursor: mouse::Cursor,
     ) -> Vec<Geometry> {
         let img_rect = fit_rect(bounds, self.img_w, self.img_h);
+        let mut ov = canvas::Frame::new(renderer, bounds.size());
 
-        // Layer 0: pure black Program Monitor background + crisp opaque video frame (NO checkerboard!)
-        let mut base = canvas::Frame::new(renderer, bounds.size());
-        base.fill_rectangle(Point::ORIGIN, bounds.size(), Fill::from(Color::BLACK));
-        base.draw_image(img_rect, canvas::Image::new(self.frame.clone()));
+        // Always render text overlay when non-empty so users see it across all tabs.
+        if let Some((ref txt, pos, font_size, color)) = self.overlays.text_overlay {
+            if !txt.trim().is_empty() {
+                let display_sz = (font_size * (img_rect.height / 720.0)).clamp(12.0, 96.0);
+                let tx = img_rect.x + pos[0] * img_rect.width;
+                let ty = img_rect.y + pos[1] * img_rect.height;
+                let fg = Color::from_rgb8(color[0], color[1], color[2]);
+                ov.fill_text(Text {
+                    content: txt.clone(),
+                    position: Point::new(tx + 1.5, ty + 1.5),
+                    color: Color::from_rgba8(0, 0, 0, 0.78),
+                    size: display_sz.into(),
+                    align_x: iced::alignment::Horizontal::Center.into(),
+                    align_y: iced::alignment::Vertical::Center,
+                    ..Text::default()
+                });
+                ov.fill_text(Text {
+                    content: txt.clone(),
+                    position: Point::new(tx, ty),
+                    color: fg,
+                    size: display_sz.into(),
+                    align_x: iced::alignment::Horizontal::Center.into(),
+                    align_y: iced::alignment::Vertical::Center,
+                    ..Text::default()
+                });
+            }
+        }
 
-        // Layer 1: interactive overlay drawn in its own Geometry so wgpu always composites it on top.
-        let mut overlay = canvas::Frame::new(renderer, bounds.size());
-        match &self.overlay {
-            ViewerOverlay::None => {}
-            ViewerOverlay::Crop { rect, .. } => {
-                let cr = norm_to_px(*rect, img_rect);
+        // Interactive vector overlays for the active tool
+        match self.overlays.tool {
+            ActiveOverlayTool::None | ActiveOverlayTool::Text => {}
+            ActiveOverlayTool::Crop => {
+                let cr = norm_to_px(self.overlays.crop_rect, img_rect);
                 let scrim = Color::from_rgba8(0, 0, 0, 0.58);
                 let top_h = (cr.y - img_rect.y).max(0.0);
                 let bot_y = cr.y + cr.height;
@@ -488,35 +567,35 @@ impl canvas::Program<ViewerEvent> for ViewerProgram {
                 let right_x = cr.x + cr.width;
                 let right_w = (img_rect.x + img_rect.width - right_x).max(0.0);
                 if top_h > 0.0 {
-                    overlay.fill_rectangle(Point::new(img_rect.x, img_rect.y), Size::new(img_rect.width, top_h), scrim);
+                    ov.fill_rectangle(Point::new(img_rect.x, img_rect.y), Size::new(img_rect.width, top_h), scrim);
                 }
                 if bot_h > 0.0 {
-                    overlay.fill_rectangle(Point::new(img_rect.x, bot_y), Size::new(img_rect.width, bot_h), scrim);
+                    ov.fill_rectangle(Point::new(img_rect.x, bot_y), Size::new(img_rect.width, bot_h), scrim);
                 }
                 if left_w > 0.0 {
-                    overlay.fill_rectangle(Point::new(img_rect.x, cr.y), Size::new(left_w, cr.height), scrim);
+                    ov.fill_rectangle(Point::new(img_rect.x, cr.y), Size::new(left_w, cr.height), scrim);
                 }
                 if right_w > 0.0 {
-                    overlay.fill_rectangle(Point::new(right_x, cr.y), Size::new(right_w, cr.height), scrim);
+                    ov.fill_rectangle(Point::new(right_x, cr.y), Size::new(right_w, cr.height), scrim);
                 }
-                let grid_c = Color::from_rgba8(255, 255, 255, 0.35);
+                let grid_c = Color::from_rgba8(255, 255, 255, 0.38);
                 for f in [1.0_f32 / 3.0, 2.0 / 3.0] {
                     let gx = cr.x + cr.width * f;
                     let gy = cr.y + cr.height * f;
-                    overlay.stroke(
+                    ov.stroke(
                         &Path::line(Point::new(gx, cr.y), Point::new(gx, cr.y + cr.height)),
                         Stroke::default().with_color(grid_c).with_width(1.0),
                     );
-                    overlay.stroke(
+                    ov.stroke(
                         &Path::line(Point::new(cr.x, gy), Point::new(cr.x + cr.width, gy)),
                         Stroke::default().with_color(grid_c).with_width(1.0),
                     );
                 }
-                overlay.stroke(
+                ov.stroke(
                     &Path::rectangle(cr.position(), cr.size()),
-                    Stroke::default().with_color(Color::WHITE).with_width(1.8),
+                    Stroke::default().with_color(Color::WHITE).with_width(2.0),
                 );
-                let hs = 7.0_f32;
+                let hs = 9.0_f32;
                 let pts = [
                     (cr.x, cr.y),
                     (cr.x + cr.width * 0.5, cr.y),
@@ -528,65 +607,40 @@ impl canvas::Program<ViewerEvent> for ViewerProgram {
                     (cr.x, cr.y + cr.height * 0.5),
                 ];
                 for (px, py) in pts {
-                    overlay.fill_rectangle(Point::new(px - hs * 0.5, py - hs * 0.5), Size::new(hs, hs), Color::WHITE);
+                    ov.fill_rectangle(
+                        Point::new(px - hs * 0.5, py - hs * 0.5),
+                        Size::new(hs, hs),
+                        Color::WHITE,
+                    );
+                    ov.stroke(
+                        &Path::rectangle(
+                            Point::new(px - hs * 0.5, py - hs * 0.5),
+                            Size::new(hs, hs),
+                        ),
+                        Stroke::default()
+                            .with_color(Color::from_rgba8(0, 0, 0, 0.55))
+                            .with_width(1.0),
+                    );
                 }
             }
-            ViewerOverlay::ImageOverlay {
-                handle,
-                rect,
-                opacity,
-            } => {
-                let ir = norm_to_px(*rect, img_rect);
-                overlay.draw_image(
-                    ir,
-                    canvas::Image::new(handle.clone()).opacity(opacity.clamp(0.05, 1.0)),
-                );
-                overlay.stroke(
-                    &Path::rectangle(ir.position(), ir.size()),
-                    Stroke::default()
-                        .with_color(Color::from_rgb8(0x22, 0xD3, 0xEE))
-                        .with_width(1.5),
-                );
-                let hs = 9.0_f32;
-                overlay.fill_rectangle(
-                    Point::new(ir.x + ir.width - hs * 0.5, ir.y + ir.height - hs * 0.5),
-                    Size::new(hs, hs),
-                    Color::from_rgb8(0x22, 0xD3, 0xEE),
-                );
-            }
-            ViewerOverlay::TextOverlay {
-                text,
-                pos,
-                font_size,
-                color,
-            } => {
-                if !text.trim().is_empty() {
-                    let display_sz = (font_size * (img_rect.height / 720.0)).clamp(12.0, 96.0);
-                    let tx = img_rect.x + pos[0] * img_rect.width;
-                    let ty = img_rect.y + pos[1] * img_rect.height;
-                    let fg = Color::from_rgb8(color[0], color[1], color[2]);
-                    overlay.fill_text(Text {
-                        content: text.clone(),
-                        position: Point::new(tx + 1.5, ty + 1.5),
-                        color: Color::from_rgba8(0, 0, 0, 0.72),
-                        size: display_sz.into(),
-                        align_x: iced::alignment::Horizontal::Center.into(),
-                        align_y: iced::alignment::Vertical::Center,
-                        ..Text::default()
-                    });
-                    overlay.fill_text(Text {
-                        content: text.clone(),
-                        position: Point::new(tx, ty),
-                        color: fg,
-                        size: display_sz.into(),
-                        align_x: iced::alignment::Horizontal::Center.into(),
-                        align_y: iced::alignment::Vertical::Center,
-                        ..Text::default()
-                    });
+            ActiveOverlayTool::Image => {
+                if let Some((_, rect, _)) = &self.overlays.image_overlay {
+                    let ir = norm_to_px(*rect, img_rect);
+                    let cyan = Color::from_rgb8(0x22, 0xD3, 0xEE);
+                    ov.stroke(
+                        &Path::rectangle(ir.position(), ir.size()),
+                        Stroke::default().with_color(cyan).with_width(1.8),
+                    );
+                    let hs = 10.0_f32;
+                    ov.fill_rectangle(
+                        Point::new(ir.x + ir.width - hs * 0.5, ir.y + ir.height - hs * 0.5),
+                        Size::new(hs, hs),
+                        cyan,
+                    );
                 }
             }
-            ViewerOverlay::Blur { boxes } => {
-                for (r, is_delogo) in boxes {
+            ActiveOverlayTool::Blur => {
+                for (r, is_delogo) in &self.overlays.blur_boxes {
                     let br = norm_to_px(*r, img_rect);
                     let (fill_c, stroke_c) = if *is_delogo {
                         (
@@ -599,10 +653,10 @@ impl canvas::Program<ViewerEvent> for ViewerProgram {
                             Color::from_rgb8(0xF5, 0x9E, 0x0B),
                         )
                     };
-                    overlay.fill_rectangle(br.position(), br.size(), Fill::from(fill_c));
-                    overlay.stroke(
+                    ov.fill_rectangle(br.position(), br.size(), Fill::from(fill_c));
+                    ov.stroke(
                         &Path::rectangle(br.position(), br.size()),
-                        Stroke::default().with_color(stroke_c).with_width(1.6),
+                        Stroke::default().with_color(stroke_c).with_width(1.8),
                     );
                 }
                 if let (Some(a), Some(b)) = (state.blur_start, state.blur_cur) {
@@ -610,22 +664,22 @@ impl canvas::Program<ViewerEvent> for ViewerProgram {
                     let ry = a.y.min(b.y);
                     let rw = (a.x - b.x).abs();
                     let rh = (a.y - b.y).abs();
-                    overlay.fill_rectangle(
+                    ov.fill_rectangle(
                         Point::new(rx, ry),
                         Size::new(rw, rh),
-                        Color::from_rgba8(0x60, 0xA5, 0xFA, 0.22),
+                        Color::from_rgba8(0x60, 0xA5, 0xFA, 0.24),
                     );
-                    overlay.stroke(
+                    ov.stroke(
                         &Path::rectangle(Point::new(rx, ry), Size::new(rw, rh)),
                         Stroke::default()
                             .with_color(Color::from_rgb8(0x60, 0xA5, 0xFA))
-                            .with_width(1.5),
+                            .with_width(1.8),
                     );
                 }
             }
         }
 
-        vec![base.into_geometry(), overlay.into_geometry()]
+        vec![ov.into_geometry()]
     }
 }
 
@@ -633,15 +687,27 @@ pub fn program_monitor<'a>(
     frame: iced_image::Handle,
     img_w: u32,
     img_h: u32,
-    overlay: ViewerOverlay,
+    overlays: ViewerOverlays,
 ) -> Element<'a, ViewerEvent> {
-    Canvas::new(ViewerProgram {
+    let base = Canvas::new(BaseVideoProgram {
         frame,
         img_w,
         img_h,
-        overlay,
+        image_overlay: overlays.image_overlay.clone(),
     })
     .width(Length::Fill)
-    .height(Length::Fill)
-    .into()
+    .height(Length::Fill);
+
+    let overlay = Canvas::new(OverlayProgram {
+        img_w,
+        img_h,
+        overlays,
+    })
+    .width(Length::Fill)
+    .height(Length::Fill);
+
+    stack![base, overlay]
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
 }

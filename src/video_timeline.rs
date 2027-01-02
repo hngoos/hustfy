@@ -3,9 +3,10 @@ use hustfy_lib::video_tools::{format_timecode, TrimMode};
 use iced::mouse;
 use iced::widget::canvas::{self, Canvas, Event, Fill, Geometry, Path, Stroke, Text};
 use iced::widget::image as iced_image;
-use iced::{Color, Element, Length, Point, Rectangle, Size, Theme};
+use iced::widget::stack;
+use iced::{window, Color, Element, Length, Point, Rectangle, Size, Theme};
 
-const PAD_X: f32 = 16.0;
+const PAD_X: f32 = 18.0;
 const PILL_TOP_H: f32 = 24.0;
 const STRIP_Y: f32 = PILL_TOP_H + 6.0;
 const STRIP_H: f32 = 52.0;
@@ -57,21 +58,74 @@ fn intersect_rect(a: Rectangle, b: Rectangle) -> Rectangle {
     let y0 = a.y.max(b.y);
     let x1 = (a.x + a.width).min(b.x + b.width);
     let y1 = (a.y + a.height).min(b.y + b.height);
-    Rectangle::new(Point::new(x0, y0), Size::new((x1 - x0).max(0.0), (y1 - y0).max(0.0)))
+    Rectangle::new(
+        Point::new(x0, y0),
+        Size::new((x1 - x0).max(0.0), (y1 - y0).max(0.0)),
+    )
 }
 
-struct TrimStripProgram<'a> {
+/* ---------- Layer 0: Filmstrip background & thumbnails ONLY ---------- */
+struct BaseStripProgram<'a> {
+    filmstrip: &'a [(iced_image::Handle, u32, u32)],
+    dark: bool,
+}
+
+impl<'a> canvas::Program<TimelineEvent> for BaseStripProgram<'a> {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &Self::State,
+        renderer: &iced::Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<Geometry> {
+        let (tx, tw) = track_span(bounds.width);
+        let strip_rect = Rectangle::new(Point::new(tx, STRIP_Y), Size::new(tw, STRIP_H));
+        let mut base = canvas::Frame::new(renderer, bounds.size());
+        let bg = if self.dark {
+            Color::from_rgb8(0x16, 0x16, 0x1A)
+        } else {
+            Color::from_rgb8(0xE4, 0xE4, 0xE8)
+        };
+        base.fill_rectangle(strip_rect.position(), strip_rect.size(), Fill::from(bg));
+
+        if !self.filmstrip.is_empty() {
+            let count = ((tw / 52.0).ceil() as usize).clamp(4, 36);
+            let tile_w = tw / count as f32;
+            for k in 0..count {
+                let ti = ((k as f32 + 0.5) / count as f32 * self.filmstrip.len() as f32) as usize;
+                let ti = ti.min(self.filmstrip.len() - 1);
+                let (ref handle, _, _) = self.filmstrip[ti];
+                let tile_r = intersect_rect(
+                    Rectangle::new(
+                        Point::new(tx + k as f32 * tile_w, STRIP_Y),
+                        Size::new(tile_w + 0.5, STRIP_H),
+                    ),
+                    strip_rect,
+                );
+                if tile_r.width > 0.5 {
+                    base.draw_image(tile_r, canvas::Image::new(handle.clone()));
+                }
+            }
+        }
+        vec![base.into_geometry()]
+    }
+}
+
+/* ---------- Layer 1: Dimmed regions, cyan/red trim handles, white playhead & labels (strictly ABOVE filmstrip) ---------- */
+struct OverlayStripProgram {
     duration: f64,
     trim_in: f64,
     trim_out: f64,
     trim_mode: TrimMode,
     playhead: f64,
-    filmstrip: &'a [(iced_image::Handle, u32, u32)],
     p: theme::Palette,
     dark: bool,
 }
 
-impl<'a> canvas::Program<TimelineEvent> for TrimStripProgram<'a> {
+impl canvas::Program<TimelineEvent> for OverlayStripProgram {
     type State = TimelineState;
 
     fn update(
@@ -81,6 +135,16 @@ impl<'a> canvas::Program<TimelineEvent> for TrimStripProgram<'a> {
         bounds: Rectangle,
         cursor: mouse::Cursor,
     ) -> Option<canvas::Action<TimelineEvent>> {
+        if matches!(event, Event::Window(window::Event::Unfocused)) {
+            if let Some(kind) = state.drag.take() {
+                if matches!(kind, DragKind::TrimIn | DragKind::TrimOut) {
+                    return Some(canvas::Action::publish(TimelineEvent::TrimCommit));
+                }
+                return Some(canvas::Action::request_redraw());
+            }
+            return None;
+        }
+
         let (tx, tw) = track_span(bounds.width);
         let dur = self.duration.max(0.1);
 
@@ -90,11 +154,17 @@ impl<'a> canvas::Program<TimelineEvent> for TrimStripProgram<'a> {
                 let x_in = time_to_x(self.trim_in, dur, tx, tw);
                 let x_out = time_to_x(self.trim_out, dur, tx, tw);
 
-                if (pos.x - x_in).abs() <= HANDLE_HIT && pos.y >= STRIP_Y - 8.0 && pos.y <= STRIP_Y + STRIP_H + 8.0 {
+                if (pos.x - x_in).abs() <= HANDLE_HIT
+                    && pos.y >= STRIP_Y - 8.0
+                    && pos.y <= STRIP_Y + STRIP_H + 8.0
+                {
                     state.drag = Some(DragKind::TrimIn);
                     return Some(canvas::Action::capture());
                 }
-                if (pos.x - x_out).abs() <= HANDLE_HIT && pos.y >= STRIP_Y - 8.0 && pos.y <= STRIP_Y + STRIP_H + 8.0 {
+                if (pos.x - x_out).abs() <= HANDLE_HIT
+                    && pos.y >= STRIP_Y - 8.0
+                    && pos.y <= STRIP_Y + STRIP_H + 8.0
+                {
                     state.drag = Some(DragKind::TrimOut);
                     return Some(canvas::Action::capture());
                 }
@@ -104,26 +174,35 @@ impl<'a> canvas::Program<TimelineEvent> for TrimStripProgram<'a> {
             }
             Event::Mouse(mouse::Event::CursorMoved { .. }) => {
                 let kind = state.drag?;
-                let pos = cursor.position_in(bounds)?;
-                let t = x_to_time(pos.x, dur, tx, tw);
+                let abs_pos = cursor.position()?;
+                let local_x = abs_pos.x - bounds.x;
+                let t = x_to_time(local_x, dur, tx, tw);
                 match kind {
                     DragKind::Playhead => {
                         Some(canvas::Action::publish(TimelineEvent::Seek(t)).and_capture())
                     }
                     DragKind::TrimIn => {
                         let clamped = t.clamp(0.0, (self.trim_out - 0.1).max(0.0));
-                        Some(canvas::Action::publish(TimelineEvent::TrimInChanged(clamped)).and_capture())
+                        Some(
+                            canvas::Action::publish(TimelineEvent::TrimInChanged(clamped))
+                                .and_capture(),
+                        )
                     }
                     DragKind::TrimOut => {
                         let clamped = t.clamp((self.trim_in + 0.1).min(dur), dur);
-                        Some(canvas::Action::publish(TimelineEvent::TrimOutChanged(clamped)).and_capture())
+                        Some(
+                            canvas::Action::publish(TimelineEvent::TrimOutChanged(clamped))
+                                .and_capture(),
+                        )
                     }
                 }
             }
             Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
                 if let Some(kind) = state.drag.take() {
                     if matches!(kind, DragKind::TrimIn | DragKind::TrimOut) {
-                        return Some(canvas::Action::publish(TimelineEvent::TrimCommit).and_capture());
+                        return Some(
+                            canvas::Action::publish(TimelineEvent::TrimCommit).and_capture(),
+                        );
                     }
                 }
                 None
@@ -170,7 +249,6 @@ impl<'a> canvas::Program<TimelineEvent> for TrimStripProgram<'a> {
     ) -> Vec<Geometry> {
         let (tx, tw) = track_span(bounds.width);
         let dur = self.duration.max(0.1);
-        let strip_rect = Rectangle::new(Point::new(tx, STRIP_Y), Size::new(tw, STRIP_H));
         let x_in = time_to_x(self.trim_in, dur, tx, tw);
         let x_out = time_to_x(self.trim_out, dur, tx, tw);
         let px = time_to_x(self.playhead, dur, tx, tw);
@@ -182,43 +260,26 @@ impl<'a> canvas::Program<TimelineEvent> for TrimStripProgram<'a> {
         } else {
             cyan
         };
-        let dim = Color::from_rgba8(0x0B, 0x10, 0x1B, if self.dark { 0.72 } else { 0.56 });
+        let dim = Color::from_rgba8(0x09, 0x0C, 0x14, if self.dark { 0.72 } else { 0.56 });
 
-        // Layer 0: strip background & filmstrip thumbnails strictly clamped to strip_rect.
-        let mut base = canvas::Frame::new(renderer, bounds.size());
-        let bg = if self.dark {
-            Color::from_rgb8(0x16, 0x16, 0x1A)
-        } else {
-            Color::from_rgb8(0xE4, 0xE4, 0xE8)
-        };
-        base.fill_rectangle(strip_rect.position(), strip_rect.size(), Fill::from(bg));
-
-        if !self.filmstrip.is_empty() {
-            let count = ((tw / 52.0).ceil() as usize).clamp(4, 36);
-            let tile_w = tw / count as f32;
-            for k in 0..count {
-                let ti = ((k as f32 + 0.5) / count as f32 * self.filmstrip.len() as f32) as usize;
-                let ti = ti.min(self.filmstrip.len() - 1);
-                let (ref handle, _, _) = self.filmstrip[ti];
-                let tile_r = intersect_rect(
-                    Rectangle::new(Point::new(tx + k as f32 * tile_w, STRIP_Y), Size::new(tile_w + 0.5, STRIP_H)),
-                    strip_rect,
-                );
-                if tile_r.width > 0.5 {
-                    base.draw_image(tile_r, canvas::Image::new(handle.clone()));
-                }
-            }
-        }
-
-        // Layer 1: dimmed excluded regions, crisp cyan/red handles, floating playhead pill & time labels.
         let mut ov = canvas::Frame::new(renderer, bounds.size());
+
+        // Excluded / cut-out shaded overlay
         match self.trim_mode {
             TrimMode::Keep => {
                 if x_in > tx {
-                    ov.fill_rectangle(Point::new(tx, STRIP_Y), Size::new((x_in - tx).max(0.0), STRIP_H), dim);
+                    ov.fill_rectangle(
+                        Point::new(tx, STRIP_Y),
+                        Size::new((x_in - tx).max(0.0), STRIP_H),
+                        dim,
+                    );
                 }
                 if x_out < tx + tw {
-                    ov.fill_rectangle(Point::new(x_out, STRIP_Y), Size::new((tx + tw - x_out).max(0.0), STRIP_H), dim);
+                    ov.fill_rectangle(
+                        Point::new(x_out, STRIP_Y),
+                        Size::new((tx + tw - x_out).max(0.0), STRIP_H),
+                        dim,
+                    );
                 }
             }
             TrimMode::CutOut => {
@@ -227,52 +288,64 @@ impl<'a> canvas::Program<TimelineEvent> for TrimStripProgram<'a> {
                     ov.fill_rectangle(
                         Point::new(x_in, STRIP_Y),
                         Size::new(w_mid, STRIP_H),
-                        Color::from_rgba8(0xDC, 0x26, 0x26, 0.52),
+                        Color::from_rgba8(0xDC, 0x26, 0x26, 0.56),
                     );
                 }
             }
         }
 
-        // Active range top/bottom border
+        // Active range top/bottom border bars
         let range_w = (x_out - x_in).max(0.0);
         if range_w > 0.0 {
             ov.fill_rectangle(Point::new(x_in, STRIP_Y), Size::new(range_w, 2.5), accent);
-            ov.fill_rectangle(Point::new(x_in, STRIP_Y + STRIP_H - 2.5), Size::new(range_w, 2.5), accent);
+            ov.fill_rectangle(
+                Point::new(x_in, STRIP_Y + STRIP_H - 2.5),
+                Size::new(range_w, 2.5),
+                accent,
+            );
         }
 
-        // Left & right trim handles with subtle 3-dot grip
+        // Left & right trim handles with 3-dot grip
         let lx = (x_in - HANDLE_W * 0.5).clamp(tx - HANDLE_W * 0.5, tx + tw - HANDLE_W * 0.5);
         let rx = (x_out - HANDLE_W * 0.5).clamp(tx - HANDLE_W * 0.5, tx + tw - HANDLE_W * 0.5);
         for hx in [lx, rx] {
-            ov.fill_rectangle(Point::new(hx, STRIP_Y - 1.0), Size::new(HANDLE_W, STRIP_H + 2.0), accent);
+            ov.fill_rectangle(
+                Point::new(hx, STRIP_Y - 1.5),
+                Size::new(HANDLE_W, STRIP_H + 3.0),
+                accent,
+            );
             let cx = hx + HANDLE_W * 0.5;
             for dy in [-8.0_f32, 0.0, 8.0] {
                 ov.fill_rectangle(
                     Point::new(cx - 1.2, STRIP_Y + STRIP_H * 0.5 + dy - 1.2),
                     Size::new(2.4, 2.4),
-                    Color::from_rgba8(0, 0, 0, 0.55),
+                    Color::from_rgba8(0, 0, 0, 0.58),
                 );
             }
         }
 
-        // Bottom timecode labels (trim_in, center duration, trim_out)
+        // Bottom timecode labels with anti-overlap guard
+        let in_x = (x_in - 16.0).clamp(tx, (tx + tw - 46.0).max(tx));
+        let out_x = (x_out - 20.0).clamp(tx, (tx + tw - 42.0).max(tx));
         ov.fill_text(Text {
             content: format_timecode(self.trim_in),
-            position: Point::new((x_in - 16.0).clamp(tx, tx + tw - 44.0), STRIP_Y + STRIP_H + 6.0),
+            position: Point::new(in_x, STRIP_Y + STRIP_H + 6.0),
             color: accent,
             size: 10.5.into(),
             ..Text::default()
         });
-        ov.fill_text(Text {
-            content: format_timecode(self.trim_out),
-            position: Point::new((x_out - 20.0).clamp(tx, tx + tw - 42.0), STRIP_Y + STRIP_H + 6.0),
-            color: accent,
-            size: 10.5.into(),
-            ..Text::default()
-        });
-        if tw > 180.0 {
-            let mid_x = (tx + tw * 0.5 - 16.0).max(tx + 54.0);
-            if (mid_x - x_in).abs() > 48.0 && (mid_x - x_out).abs() > 48.0 {
+        if (out_x - in_x).abs() > 46.0 {
+            ov.fill_text(Text {
+                content: format_timecode(self.trim_out),
+                position: Point::new(out_x, STRIP_Y + STRIP_H + 6.0),
+                color: accent,
+                size: 10.5.into(),
+                ..Text::default()
+            });
+        }
+        if tw > 220.0 {
+            let mid_x = tx + tw * 0.5 - 16.0;
+            if (mid_x - in_x).abs() > 54.0 && (mid_x - out_x).abs() > 54.0 {
                 ov.fill_text(Text {
                     content: format_timecode(dur),
                     position: Point::new(mid_x, STRIP_Y + STRIP_H + 6.0),
@@ -283,14 +356,26 @@ impl<'a> canvas::Program<TimelineEvent> for TrimStripProgram<'a> {
             }
         }
 
-        // Vertical white playhead + floating white pill above strip (matches online-video-cutter.com)
-        let ph_c = if self.dark { Color::WHITE } else { Color::from_rgb8(0x11, 0x11, 0x11) };
-        let ph_fg = if self.dark { Color::from_rgb8(0x11, 0x11, 0x11) } else { Color::WHITE };
+        // Vertical white playhead + floating white pill above strip (STRICTLY on top of filmstrip!)
+        let ph_c = if self.dark {
+            Color::WHITE
+        } else {
+            Color::from_rgb8(0x11, 0x11, 0x11)
+        };
+        let ph_fg = if self.dark {
+            Color::from_rgb8(0x11, 0x11, 0x11)
+        } else {
+            Color::WHITE
+        };
         ov.stroke(
-            &Path::line(Point::new(px, PILL_TOP_H - 3.0), Point::new(px, STRIP_Y + STRIP_H + 2.0)),
+            &Path::line(
+                Point::new(px, PILL_TOP_H - 3.0),
+                Point::new(px, STRIP_Y + STRIP_H + 2.0),
+            ),
             Stroke::default().with_color(ph_c).with_width(2.0),
         );
-        let pill_w = 50.0_f32;
+        let ph_txt = format_timecode(self.playhead);
+        let pill_w = if self.playhead >= 3600.0 { 68.0_f32 } else { 52.0_f32 };
         let pill_h = 19.0_f32;
         let pill_x = (px - pill_w * 0.5).clamp(tx, (tx + tw - pill_w).max(tx));
         let pill_r = Path::rounded_rectangle(
@@ -300,14 +385,16 @@ impl<'a> canvas::Program<TimelineEvent> for TrimStripProgram<'a> {
         );
         ov.fill(&pill_r, Fill::from(ph_c));
         ov.fill_text(Text {
-            content: format_timecode(self.playhead),
-            position: Point::new(pill_x + 7.5, 6.0),
+            content: ph_txt,
+            position: Point::new(pill_x + pill_w * 0.5, 3.0 + pill_h * 0.5),
             color: ph_fg,
             size: 10.0.into(),
+            align_x: iced::alignment::Horizontal::Center.into(),
+            align_y: iced::alignment::Vertical::Center,
             ..Text::default()
         });
 
-        vec![base.into_geometry(), ov.into_geometry()]
+        vec![ov.into_geometry()]
     }
 }
 
@@ -322,19 +409,26 @@ pub fn trim_timeline<'a>(
     p: theme::Palette,
     dark: bool,
 ) -> Element<'a, TimelineEvent> {
-    Canvas::new(TrimStripProgram {
+    let base = Canvas::new(BaseStripProgram { filmstrip, dark })
+        .width(Length::Fill)
+        .height(Length::Fixed(TOTAL_H));
+
+    let overlay = Canvas::new(OverlayStripProgram {
         duration,
         trim_in,
         trim_out,
         trim_mode,
         playhead,
-        filmstrip,
         p,
         dark,
     })
     .width(Length::Fill)
-    .height(Length::Fixed(TOTAL_H))
-    .into()
+    .height(Length::Fixed(TOTAL_H));
+
+    stack![base, overlay]
+        .width(Length::Fill)
+        .height(Length::Fixed(TOTAL_H))
+        .into()
 }
 
 #[cfg(test)]

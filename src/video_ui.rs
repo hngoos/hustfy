@@ -2,7 +2,7 @@ use crate::icons;
 use crate::theme;
 use crate::video_player::VideoPlayer;
 use crate::video_timeline::{self, TimelineEvent};
-use crate::video_viewer::{self, ViewerEvent, ViewerOverlay};
+use crate::video_viewer::{self, ActiveOverlayTool, ViewerEvent, ViewerOverlays};
 use hustfy_lib::downloader;
 use hustfy_lib::i18n::Lang;
 use hustfy_lib::state::AppCore;
@@ -217,6 +217,8 @@ pub struct VideoWorkspace {
     last_output: Option<PathBuf>,
     notice: Option<(String, bool)>,
     picking: bool,
+    #[cfg(debug_assertions)]
+    qa_pending: Option<(String, bool)>,
 }
 
 impl VideoWorkspace {
@@ -258,6 +260,8 @@ impl VideoWorkspace {
             last_output: None,
             notice: None,
             picking: false,
+            #[cfg(debug_assertions)]
+            qa_pending: None,
         }
     }
 
@@ -316,6 +320,74 @@ impl VideoWorkspace {
         if self.exporting && session == self.export_session {
             self.export_pct = pct.clamp(0.0, 100.0);
             self.export_stage = stage;
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    pub fn qa_configure(&mut self, tool: &str, demo: bool) {
+        self.qa_pending = Some((tool.to_ascii_lowercase(), demo));
+    }
+
+    #[cfg(debug_assertions)]
+    fn apply_qa_pending(&mut self) {
+        let Some((tool, demo)) = self.qa_pending.take() else {
+            return;
+        };
+        let dur = self.source.as_ref().map(|s| s.duration).unwrap_or(10.0);
+        match tool.as_str() {
+            "crop" => {
+                self.active_tool = VideoTool::Crop;
+                if demo {
+                    self.edit.crop = Some([0.12, 0.12, 0.76, 0.76]);
+                    self.crop_aspect = "Custom".into();
+                }
+            }
+            "rotate" => {
+                self.active_tool = VideoTool::Rotate;
+            }
+            "cutout" => {
+                self.active_tool = VideoTool::Trim;
+                self.edit.trim_mode = TrimMode::CutOut;
+                if demo {
+                    self.edit.trim_in = (dur * 0.25).max(0.5);
+                    self.edit.trim_out = (dur * 0.65).min(dur - 0.5);
+                    self.playhead = dur * 0.20;
+                    self.sync_inputs();
+                }
+            }
+            "text" => {
+                self.active_tool = VideoTool::AddText;
+                if demo {
+                    self.edit.text_overlay = Some(TextOverlay {
+                        text: "Xin chào Hustfy!".into(),
+                        x: 0.5,
+                        y: 0.80,
+                        font_size: 46.0,
+                        color: [250, 204, 21],
+                    });
+                }
+            }
+            "blur" => {
+                self.active_tool = VideoTool::RemoveLogo;
+                if demo {
+                    self.edit.blurs.push(BlurRegion {
+                        x: 0.15,
+                        y: 0.1,
+                        w: 0.35,
+                        h: 0.12,
+                        delogo: true,
+                    });
+                }
+            }
+            _ => {
+                self.active_tool = VideoTool::Trim;
+                if demo {
+                    self.edit.trim_in = (dur * 0.15).max(0.5);
+                    self.edit.trim_out = (dur * 0.85).min(dur - 0.5);
+                    self.playhead = dur * 0.45;
+                    self.sync_inputs();
+                }
+            }
         }
     }
 
@@ -484,11 +556,12 @@ impl VideoWorkspace {
                         self.notice = None;
                         self.playhead = 0.0;
                         self.sync_inputs();
-
                         let p = src.path.clone();
                         let d = src.duration;
                         let p_ret = p.clone();
                         self.source = Some(src);
+                        #[cfg(debug_assertions)]
+                        self.apply_qa_pending();
                         let strip_task = Task::perform(
                             async move {
                                 let raw = tokio::task::spawn_blocking(move || {
@@ -530,10 +603,7 @@ impl VideoWorkspace {
             VideoMessage::SelectTool(tool) => {
                 let prev = self.active_tool;
                 self.active_tool = tool;
-                if tool == VideoTool::Crop && self.edit.crop.is_none() {
-                    self.edit.crop = Some([0.0, 0.0, 1.0, 1.0]);
-                }
-                // Refresh frame when entering/leaving Crop so uncropped/cropped view updates immediately.
+                // Do not pre-set edit.crop here so uncropped videos don't show a false dirty dot.
                 if (prev == VideoTool::Crop) != (tool == VideoTool::Crop) {
                     self.stop_playback();
                     return self.schedule_frame_decode(0);
@@ -580,7 +650,19 @@ impl VideoWorkspace {
                         self.push_undo();
                         self.crop_undo_saved = true;
                     }
-                    self.edit.crop = Some(rect);
+                    let is_full = rect[0] < 0.005
+                        && rect[1] < 0.005
+                        && rect[2] > 0.99
+                        && rect[3] > 0.99;
+                    if is_full {
+                        self.edit.crop = None;
+                        self.crop_aspect = "Original".into();
+                    } else {
+                        self.edit.crop = Some(rect);
+                        if self.crop_aspect == "Original" {
+                            self.crop_aspect = "Custom".into();
+                        }
+                    }
                     Task::none()
                 }
                 ViewerEvent::CropCommit => {
@@ -1167,43 +1249,40 @@ impl VideoWorkspace {
             .size(11.5)
             .color(p.muted);
 
-        let overlay = match self.active_tool {
-            VideoTool::Crop => ViewerOverlay::Crop {
-                rect: self.edit.crop.unwrap_or([0.0, 0.0, 1.0, 1.0]),
-                aspect: aspect_from_label(&self.crop_aspect),
+        let overlays = ViewerOverlays {
+            tool: match self.active_tool {
+                VideoTool::Crop => ActiveOverlayTool::Crop,
+                VideoTool::AddImage => ActiveOverlayTool::Image,
+                VideoTool::AddText => ActiveOverlayTool::Text,
+                VideoTool::RemoveLogo => ActiveOverlayTool::Blur,
+                _ => ActiveOverlayTool::None,
             },
-            VideoTool::AddImage => match (&self.edit.image_overlay, &self.overlay_img_handle) {
-                (Some(ov), Some((h, _, _))) => ViewerOverlay::ImageOverlay {
-                    handle: h.clone(),
-                    rect: [ov.x, ov.y, ov.w, ov.h],
-                    opacity: ov.opacity,
-                },
-                _ => ViewerOverlay::None,
+            crop_rect: self.edit.crop.unwrap_or([0.0, 0.0, 1.0, 1.0]),
+            crop_aspect: aspect_from_label(&self.crop_aspect),
+            image_overlay: match (&self.edit.image_overlay, &self.overlay_img_handle) {
+                (Some(ov), Some((h, _, _))) => {
+                    Some((h.clone(), [ov.x, ov.y, ov.w, ov.h], ov.opacity))
+                }
+                _ => None,
             },
-            VideoTool::AddText => match &self.edit.text_overlay {
-                Some(tx) if !tx.text.trim().is_empty() => ViewerOverlay::TextOverlay {
-                    text: tx.text.clone(),
-                    pos: [tx.x, tx.y],
-                    font_size: tx.font_size,
-                    color: tx.color,
-                },
-                _ => ViewerOverlay::None,
-            },
-            VideoTool::RemoveLogo => ViewerOverlay::Blur {
-                boxes: self
-                    .edit
-                    .blurs
-                    .iter()
-                    .map(|b| ([b.x, b.y, b.w, b.h], b.delogo))
-                    .collect(),
-            },
-            _ => ViewerOverlay::None,
+            text_overlay: self
+                .edit
+                .text_overlay
+                .as_ref()
+                .filter(|t| !t.text.trim().is_empty())
+                .map(|t| (t.text.clone(), [t.x, t.y], t.font_size, t.color)),
+            blur_boxes: self
+                .edit
+                .blurs
+                .iter()
+                .map(|b| ([b.x, b.y, b.w, b.h], b.delogo))
+                .collect(),
         };
 
         let viewer_area: Element<'_, VideoMessage> = if let Some(ref handle) = self.preview_handle {
             let (pw, ph) = self.preview_size;
             container(
-                video_viewer::program_monitor(handle.clone(), pw, ph, overlay)
+                video_viewer::program_monitor(handle.clone(), pw, ph, overlays)
                     .map(VideoMessage::Viewer),
             )
             .width(Length::Fill)

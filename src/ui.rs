@@ -745,6 +745,29 @@ impl App {
             |_| Message::StartDeferredUpdateCheck,
         ));
         tasks.push(app.refresh_missing_files_task());
+        #[cfg(debug_assertions)]
+        {
+            let args: Vec<String> = std::env::args().collect();
+            if let Some(pos) = args.iter().position(|a| a == "--qa-video") {
+                if let Some(vp) = args.get(pos + 1) {
+                    let tool = args
+                        .iter()
+                        .position(|a| a == "--qa-tool")
+                        .and_then(|i| args.get(i + 1))
+                        .map(String::as_str)
+                        .unwrap_or("trim");
+                    let demo = args.iter().any(|a| a == "--qa-demo");
+                    app.route = Route::Video;
+                    app.last_workspace_route = Route::Video;
+                    app.video_ws.qa_configure(tool, demo);
+                    tasks.push(
+                        app.video_ws
+                            .open_with_files(vec![std::path::PathBuf::from(vp)])
+                            .map(Message::Video),
+                    );
+                }
+            }
+        }
         let auto_resume_ids = downloader::take_pending_auto_resume_ids(&app.core.app_data_dir);
         if !auto_resume_ids.is_empty() {
             let core_resume = Arc::clone(&app.core);

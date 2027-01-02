@@ -868,6 +868,7 @@ pub struct PreviewArgs {
     pub a_args: Vec<String>,
     pub out_w: u32,
     pub out_h: u32,
+    pub start_src_t: f64,
     pub end_src_t: f64,
 }
 
@@ -984,6 +985,7 @@ pub fn build_preview_args(
         a_args,
         out_w,
         out_h,
+        start_src_t: st,
         end_src_t,
     })
 }

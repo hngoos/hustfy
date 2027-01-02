@@ -258,8 +258,8 @@ impl VideoPlayer {
             .ok_or("FFmpeg not found. Install FFmpeg in Settings → Updates.")?;
         let pa = build_preview_args(src, edit, start_t, apply_crop, PREVIEW_FPS)
             .ok_or("Cannot start playback")?;
-        let (v_args, a_args, out_w, out_h, end_src_t) =
-            (pa.v_args, pa.a_args, pa.out_w, pa.out_h, pa.end_src_t);
+        let (v_args, a_args, out_w, out_h, start_src_t, end_src_t) =
+            (pa.v_args, pa.a_args, pa.out_w, pa.out_h, pa.start_src_t, pa.end_src_t);
 
         let stop = Arc::new(AtomicBool::new(false));
         let finished = Arc::new(AtomicBool::new(false));
@@ -366,7 +366,7 @@ impl VideoPlayer {
 
                 if !stop_v.load(Ordering::Acquire) {
                     *lock_unpoison(&frame_slot) = Some(DecodedFrame {
-                        timeline_pos: start_t.min(end_src_t),
+                        timeline_pos: start_src_t.min(end_src_t),
                         width: out_w,
                         height: out_h,
                         rgba: rgb24_to_opaque_rgba(&rgb_buf),
@@ -392,7 +392,7 @@ impl VideoPlayer {
                             frame_idx += 1;
                             continue;
                         }
-                        let t_pos = (start_t + target_elapsed * speed).min(end_src_t);
+                        let t_pos = (start_src_t + target_elapsed * speed).min(end_src_t);
                         *lock_unpoison(&frame_slot) = Some(DecodedFrame {
                             timeline_pos: t_pos,
                             width: out_w,

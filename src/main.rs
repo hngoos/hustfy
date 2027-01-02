@@ -45,30 +45,50 @@ fn main() -> iced::Result {
         std::process::exit(code);
     }
 
-    let start_hidden = args.iter().any(|a| a == "--tray" || a == "--minimized");
-    let Some(mut instance_guard) = single_instance::acquire_or_notify(!start_hidden) else {
-        return Ok(());
-    };
+    #[cfg(debug_assertions)]
+    let qa_mode = args.iter().any(|a| a == "--qa-video");
+    #[cfg(not(debug_assertions))]
+    let qa_mode = false;
 
-    tray::sync_start_with_windows_if_enabled();
-    hustfy_lib::updater::spawn_startup_temp_cleanup();
+    let start_hidden = !qa_mode && args.iter().any(|a| a == "--tray" || a == "--minimized");
+    let _instance_guard = if qa_mode {
+        None
+    } else {
+        let Some(g) = single_instance::acquire_or_notify(!start_hidden) else {
+            return Ok(());
+        };
+        Some(g)
+    };
+    let mut instance_guard = _instance_guard;
+
+    if !qa_mode {
+        tray::sync_start_with_windows_if_enabled();
+        hustfy_lib::updater::spawn_startup_temp_cleanup();
+    }
 
     let (tx, rx) = unbounded_channel::<CoreEvent>();
-    instance_guard.spawn_wakeup_listener(tx.clone());
+    if let Some(ref mut g) = instance_guard {
+        g.spawn_wakeup_listener(tx.clone());
+    }
     let core = Arc::new(AppCore::load(tx.clone()));
 
-    // At Windows login Shell_TrayWnd may not exist immediately; retry briefly before giving up.
-    let max_attempts = if start_hidden { 5 } else { 1 };
-    let mut tray_guard = None;
-    for attempt in 0..max_attempts {
-        if let Ok(g) = tray::init_tray(tx.clone()) {
-            tray_guard = Some(g);
-            break;
+    let tray_guard = if qa_mode {
+        None
+    } else {
+        // At Windows login Shell_TrayWnd may not exist immediately; retry briefly before giving up.
+        let max_attempts = if start_hidden { 5 } else { 1 };
+        let mut g_opt = None;
+        for attempt in 0..max_attempts {
+            if let Ok(g) = tray::init_tray(tx.clone()) {
+                g_opt = Some(g);
+                break;
+            }
+            if attempt + 1 < max_attempts {
+                std::thread::sleep(std::time::Duration::from_millis(500));
+            }
         }
-        if attempt + 1 < max_attempts {
-            std::thread::sleep(std::time::Duration::from_millis(500));
-        }
-    }
+        g_opt
+    };
     let tray_ready = tray_guard.is_some();
     let _tray_guard = tray_guard;
 
