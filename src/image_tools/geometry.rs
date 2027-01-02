@@ -958,8 +958,8 @@ pub fn combine_images_ex(
     out_ext: &str,
     cancel: Option<&Arc<AtomicBool>>,
 ) -> Result<PathBuf, String> {
-    if inputs.is_empty() {
-        return Err("Select at least one image to combine".into());
+    if inputs.len() < 2 {
+        return Err("Select at least two images to combine.".into());
     }
     check_cancel(cancel)?;
     let mut dims = Vec::with_capacity(inputs.len());

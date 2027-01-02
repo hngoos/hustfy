@@ -121,9 +121,25 @@ fn parse_opt_bg_rgb(s: &str) -> Option<[u8; 3]> {
     }
 }
 
+fn oriented_dimensions_fast(path: &Path) -> Option<(u32, u32)> {
+    let (w, h) = image::image_dimensions(path).ok()?;
+    let mut swap = false;
+    if let Ok(file) = std::fs::File::open(path) {
+        let mut reader = std::io::BufReader::new(file);
+        if let Ok(exif_data) = exif::Reader::new().read_from_container(&mut reader) {
+            if let Some(f) = exif_data.get_field(exif::Tag::Orientation, exif::In::PRIMARY) {
+                if let Some(v) = f.value.get_uint(0) {
+                    swap = matches!(v, 5..=8);
+                }
+            }
+        }
+    }
+    Some(if swap { (h, w) } else { (w, h) })
+}
+
 fn format_dims_diff(src: Option<&Path>, dst: &Path) -> String {
-    let in_dims = src.and_then(|p| image::image_dimensions(p).ok());
-    let out_dims = image::image_dimensions(dst).ok();
+    let in_dims = src.and_then(oriented_dimensions_fast);
+    let out_dims = oriented_dimensions_fast(dst);
     let in_bytes = src.and_then(|p| std::fs::metadata(p).ok()).map(|m| m.len());
     let out_bytes = std::fs::metadata(dst).ok().map(|m| m.len());
     let mut parts = Vec::new();
@@ -191,24 +207,31 @@ fn tr_opt(lang: Lang, s: &str) -> String {
         "Top Left" => "Trên trái",
         "Top Center" => "Trên giữa",
         "Top Right" => "Trên phải",
-        "Center Left" => "Giữa trái",
+        "Center Left" | "Middle Left" => "Giữa trái",
         "Center" => "Giữa",
-        "Center Right" => "Giữa phải",
+        "Center Right" | "Middle Right" => "Giữa phải",
         "Bottom Left" => "Dưới trái",
         "Bottom Center" => "Dưới giữa",
         "Bottom Right" => "Dưới phải",
-        "Tiled" => "Lặp phủ kín",
+        "Tiled" | "Tiled Grid" => "Lặp phủ kín",
         "None" => "Không",
         "Mono B&W" => "Đen trắng",
         "Sepia" => "Nâu cổ điển",
         "Cyan / Navy" => "Xanh dương / Đêm",
         "Sunset" => "Hoàng hôn",
         "Emerald" => "Ngọc lục bảo",
+        "Midnight" => "Nửa đêm",
+        "Slate" => "Xám xanh",
+        "Ocean" => "Đại dương",
+        "Light" => "Sáng",
+        "Dark" => "Tối",
+        "Auto (System)" => "Tự động (Hệ thống)",
         "Blur" => "Làm mờ",
-        "Pixelate" => "Ghép ô pixel",
+        "Pixelate" => "Che pixel",
         "Black Box" => "Tô đen",
         "Fit to image" => "Vừa theo ảnh",
-        "Render Pages" => "Xuất từng trang",
+        "Images to PDF" => "Gộp ảnh thành PDF",
+        "Render Pages" => "Xuất từng trang PDF",
         "Extract Embedded" => "Tách ảnh nhúng",
         "Create GIF" => "Tạo GIF",
         "Extract Frames" => "Tách khung hình",
@@ -217,7 +240,7 @@ fn tr_opt(lang: Lang, s: &str) -> String {
         "Data URL" => "Data URL",
         "Raw Base64" => "Base64 thuần",
         "HTML <img>" => "Thẻ HTML <img>",
-        "CSS background" => "CSS background",
+        "CSS background" | "CSS background-image" => "CSS background-image",
         "Split" => "So sánh trượt",
         "Overlay" => "Chồng mờ",
         "Heatmap" => "Bản đồ khác biệt",
@@ -373,6 +396,7 @@ pub enum ImageMessage {
     PeekOriginalStart,
     PeekOriginalEnd,
     ResultViewModeChanged(String),
+    ExitPostResultEdit,
     Canvas(CanvasEvent),
 
     // Optimize controls
@@ -820,6 +844,7 @@ fn is_supported_hub_file(path: &Path) -> bool {
         "png"
             | "jpg"
             | "jpeg"
+            | "jfif"
             | "webp"
             | "gif"
             | "bmp"
@@ -878,7 +903,7 @@ fn allowed_formats_for_tool(id: ToolId) -> &'static [&'static str] {
         | ToolId::ScreenshotBeautifier
         | ToolId::RemoveBg
         | ToolId::Upscale => &["png", "jpg", "webp"],
-        ToolId::PdfImages => &["png", "jpg", "webp", "bmp", "tiff"],
+        ToolId::PdfStudio => &["png", "jpg", "webp", "bmp", "tiff"],
         ToolId::GifStudio => &["png", "jpg", "webp"],
         ToolId::QrCode => &["png", "jpg", "svg", "pdf"],
         _ => &["png"],
@@ -895,6 +920,7 @@ fn is_previewable_raster_path(path: &Path) -> bool {
         "png"
             | "jpg"
             | "jpeg"
+            | "jfif"
             | "webp"
             | "bmp"
             | "tiff"
@@ -907,10 +933,34 @@ fn is_previewable_raster_path(path: &Path) -> bool {
     )
 }
 
-fn file_matches_tool_mode(id: ToolId, gif_studio_mode: &str, path: &Path) -> bool {
+fn file_matches_tool_mode(
+    id: ToolId,
+    gif_studio_mode: &str,
+    pdf_tool_mode: &str,
+    path: &Path,
+) -> bool {
     let ext = file_ext_lower(path);
     match id {
-        ToolId::PdfImages => ext == "pdf",
+        ToolId::PdfStudio if pdf_tool_mode != "Images to PDF" => ext == "pdf",
+        ToolId::PdfStudio => matches!(
+            ext.as_str(),
+            "png"
+                | "jpg"
+                | "jpeg"
+                | "jfif"
+                | "webp"
+                | "gif"
+                | "bmp"
+                | "tiff"
+                | "tif"
+                | "ico"
+                | "avif"
+                | "heic"
+                | "heif"
+                | "svg"
+                | "qoi"
+                | "tga"
+        ),
         ToolId::GifStudio if gif_studio_mode == "Extract Frames" => ext == "gif",
         ToolId::GifStudio => matches!(
             ext.as_str(),
@@ -975,7 +1025,8 @@ fn file_matches_tool_mode(id: ToolId, gif_studio_mode: &str, path: &Path) -> boo
 }
 
 fn file_matches_tool(id: ToolId, path: &Path) -> bool {
-    file_matches_tool_mode(id, "Create GIF", path)
+    file_matches_tool_mode(id, "Create GIF", "Images to PDF", path)
+        || (id == ToolId::PdfStudio && file_ext_lower(path) == "pdf")
 }
 
 fn short_tile_title(id: ToolId) -> &'static str {
@@ -990,8 +1041,7 @@ fn short_tile_title(id: ToolId) -> &'static str {
         ToolId::ContrastDuotone => "Tone & Color",
         ToolId::BlurRedact => "Blur / Redact",
         ToolId::ScreenshotBeautifier => "Frame Shot",
-        ToolId::ImagesToPdf => "Images to PDF",
-        ToolId::PdfImages => "PDF Images",
+        ToolId::PdfStudio => "PDF Studio",
         ToolId::GifStudio => "GIF Studio",
         ToolId::QrCode => "QR Code",
         ToolId::Base64 => "Base64",
@@ -1199,9 +1249,17 @@ impl ImageWorkspace {
             "color" => ToolId::ColorPicker,
             "redact" => ToolId::BlurRedact,
             "resize" => ToolId::Resize,
+            "pdf_studio" | "pdfstudio" => ToolId::PdfStudio,
             _ => ToolId::ColorPicker,
         };
         let t1 = self.update(ImageMessage::OpenTool(id));
+        if id == ToolId::PdfStudio && path.is_file() {
+            self.pdf_tool_mode = if file_ext_lower(&path) == "pdf" {
+                "Render Pages".into()
+            } else {
+                "Images to PDF".into()
+            };
+        }
         if path.is_file() {
             let t2 = self.ingest_files(vec![path]);
             return Task::batch([t1, t2]);
@@ -1250,7 +1308,8 @@ impl ImageWorkspace {
         if self.is_busy() {
             return false;
         }
-        !matches!(self.active_tool, Some(ToolId::PdfImages | ToolId::QrCode))
+        !matches!(self.active_tool, Some(ToolId::QrCode))
+            && !(self.active_tool == Some(ToolId::PdfStudio) && self.pdf_tool_mode != "Images to PDF")
             && !(self.active_tool == Some(ToolId::Base64) && self.b64_mode == "Decode")
             && !(self.active_tool == Some(ToolId::GifStudio)
                 && self.gif_studio_mode == "Extract Frames")
@@ -1340,6 +1399,19 @@ impl ImageWorkspace {
         }
     }
 
+    pub fn active_pasted_temp_paths(&self) -> Vec<PathBuf> {
+        let mut keep = Vec::new();
+        for p in &self.pasted_temps {
+            if self.files.contains(p)
+                || self.staged_files.contains(p)
+                || self.second_file.as_ref() == Some(p)
+            {
+                keep.push(p.clone());
+            }
+        }
+        keep
+    }
+
     fn cleanup_pasted_temps(&mut self) {
         self.retired_pasted_temps.retain(|p| match std::fs::remove_file(p) {
             Ok(()) => false,
@@ -1349,6 +1421,7 @@ impl ImageWorkspace {
         let removed = std::mem::take(&mut self.pasted_temps);
         if !removed.is_empty() {
             self.files.retain(|f| !removed.contains(f));
+            self.staged_files.retain(|f| !removed.contains(f));
             if self
                 .second_file
                 .as_ref()
@@ -1366,6 +1439,12 @@ impl ImageWorkspace {
                 self.picked_point = None;
                 self.picked_color = None;
                 self.palette.clear();
+                self.results.clear();
+                self.exif_rows.clear();
+                self.redact_boxes.clear();
+                self.text_output.clear();
+                self.ocr_content = text_editor::Content::new();
+                self.pdf_page_count = None;
             }
         }
         for p in removed {
@@ -1560,12 +1639,6 @@ impl ImageWorkspace {
                 || self.active_tool.is_some_and(is_live_diff_tool))
     }
 
-    pub fn clear_temp_files(&mut self) {
-        if !self.is_busy() {
-            self.cleanup_pasted_temps();
-        }
-    }
-
     fn format_bytes_short(bytes: u64) -> String {
         const KB: f64 = 1024.0;
         const MB: f64 = KB * 1024.0;
@@ -1670,6 +1743,7 @@ impl ImageWorkspace {
         self.compress_est_loading = false;
         self.preview_handle = None;
         self.result_preview_handle = None;
+        self.result_split_handle = None;
         self.compare_a_working = None;
         self.compare_b_working = None;
         self.compare_b_overlay_handle = None;
@@ -1759,8 +1833,18 @@ impl ImageWorkspace {
         self.active_preview_idx = 0;
         self.opt_format = default_format_for_tool(id).into();
         let mode_str = self.gif_studio_mode.clone();
-        self.files.retain(|p| file_matches_tool_mode(id, &mode_str, p));
-        let keep_files = self.files.clone();
+        let pdf_mode_str = self.pdf_tool_mode.clone();
+        self.files
+            .retain(|p| file_matches_tool_mode(id, &mode_str, &pdf_mode_str, p));
+        if !self.tool_accepts_multiple_current(id) && self.files.len() > 1 {
+            self.files.truncate(1);
+        }
+        let mut keep_files = self.files.clone();
+        for p in &self.staged_files {
+            if !keep_files.contains(p) {
+                keep_files.push(p.clone());
+            }
+        }
         let retired = &mut self.retired_pasted_temps;
         self.pasted_temps.retain(|p| {
             if keep_files.contains(p) {
@@ -1770,9 +1854,6 @@ impl ImageWorkspace {
                 false
             }
         });
-        if !self.tool_accepts_multiple_current(id) && self.files.len() > 1 {
-            self.files.truncate(1);
-        }
         if self.files.is_empty() {
             self.cached_working = None;
             self.picked_point = None;
@@ -1801,6 +1882,9 @@ impl ImageWorkspace {
         if id == ToolId::GifStudio {
             return self.gif_studio_mode != "Extract Frames";
         }
+        if id == ToolId::PdfStudio {
+            return self.pdf_tool_mode == "Images to PDF";
+        }
         Self::tool_accepts_multiple(id)
     }
 
@@ -1813,7 +1897,7 @@ impl ImageWorkspace {
                 | ToolId::RotateStraighten
                 | ToolId::Combine
                 | ToolId::TextWatermark
-                | ToolId::ImagesToPdf
+                | ToolId::PdfStudio
                 | ToolId::GifStudio
                 | ToolId::RemoveBg
                 | ToolId::Upscale
@@ -1856,7 +1940,7 @@ impl ImageWorkspace {
         };
         let filtered: Vec<PathBuf> = incoming
             .into_iter()
-            .filter(|p| file_matches_tool_mode(tool, &self.gif_studio_mode, p))
+            .filter(|p| file_matches_tool_mode(tool, &self.gif_studio_mode, &self.pdf_tool_mode, p))
             .collect();
         if filtered.is_empty() {
             self.error = Some("Selected file type is not supported by this tool".into());
@@ -1970,7 +2054,7 @@ impl ImageWorkspace {
             }
             return Task::batch(tasks);
         }
-        if tool == ToolId::PdfImages {
+        if tool == ToolId::PdfStudio && self.pdf_tool_mode != "Images to PDF" {
             self.preview_seq = self.preview_seq.wrapping_add(1);
             let seq = self.preview_seq;
             self.preview_in_flight = false;
@@ -1987,10 +2071,9 @@ impl ImageWorkspace {
             ));
             return Task::batch(tasks);
         }
-        let skip_preview = tool == ToolId::ImagesToPdf
+        let skip_preview = (tool == ToolId::PdfStudio && self.pdf_tool_mode == "Images to PDF")
             || (tool == ToolId::GifStudio && self.gif_studio_mode != "Extract Frames")
-            || (tool == ToolId::Combine && !self.combine_show_preview)
-            || (tool == ToolId::Compress && file_ext_lower(&first) == "svg");
+            || (tool == ToolId::Combine && !self.combine_show_preview);
         if !skip_preview {
             tasks.push(self.refresh_preview());
         }
@@ -2249,7 +2332,7 @@ impl ImageWorkspace {
                                         .unwrap_or_else(|| watermark_pos_norm(wm_pos));
                                     let px = (working.width().min(working.height()) as f32
                                         * (wm_scale / 100.0))
-                                        .max(10.0);
+                                        .max(2.0);
                                     edit::apply_add_text_img(
                                         working, &wm_text, px, wm_color, nx, ny, true, wm_opacity,
                                     )
@@ -2323,17 +2406,27 @@ impl ImageWorkspace {
             }
             ImageMessage::OpenTool(id) => {
                 let staged = std::mem::take(&mut self.staged_files);
+                if id == ToolId::PdfStudio && !staged.is_empty() {
+                    if staged.iter().any(|p| file_ext_lower(p) == "pdf") {
+                        self.pdf_tool_mode = "Render Pages".into();
+                    } else {
+                        self.pdf_tool_mode = "Images to PDF".into();
+                    }
+                }
                 if id == ToolId::GifStudio && !staged.is_empty() {
                     if staged.iter().all(|p| file_ext_lower(p) == "gif") {
                         self.gif_studio_mode = "Extract Frames".into();
                     } else if staged
                         .iter()
-                        .any(|p| file_matches_tool_mode(ToolId::GifStudio, "Create GIF", p))
+                        .any(|p| file_matches_tool_mode(ToolId::GifStudio, "Create GIF", &self.pdf_tool_mode, p))
                     {
                         self.gif_studio_mode = "Create GIF".into();
                     }
                 }
+                // Temporarily keep staged paths alive across reset_for_tool so Hub-pasted clips are never deleted!
+                self.staged_files = staged.clone();
                 self.reset_for_tool(id);
+                self.staged_files.clear();
                 if id == ToolId::Crop {
                     if self.orig_size.0 > 0 {
                         if let Some(ratio) = self.crop_aspect_ratio() {
@@ -2352,7 +2445,7 @@ impl ImageWorkspace {
                 if !staged.is_empty() {
                     let matching: Vec<PathBuf> = staged
                         .iter()
-                        .filter(|p| file_matches_tool_mode(id, &self.gif_studio_mode, p))
+                        .filter(|p| file_matches_tool_mode(id, &self.gif_studio_mode, &self.pdf_tool_mode, p))
                         .cloned()
                         .collect();
                     let dropped_temps = staged;
@@ -2520,11 +2613,21 @@ impl ImageWorkspace {
                 let tool = self.active_tool.unwrap_or(ToolId::Compress);
                 let multi = self.tool_accepts_multiple_current(tool);
                 let gif_mode = self.gif_studio_mode.clone();
+                let pdf_mode = self.pdf_tool_mode.clone();
                 Task::perform(
                     async move {
                         let dialog = rfd::AsyncFileDialog::new();
                         let dialog = match tool {
-                            ToolId::PdfImages => dialog.add_filter("PDF", &["pdf"]),
+                            ToolId::PdfStudio if pdf_mode != "Images to PDF" => {
+                                dialog.add_filter("PDF", &["pdf"])
+                            }
+                            ToolId::PdfStudio => dialog.add_filter(
+                                "Images",
+                                &[
+                                    "png", "jpg", "jpeg", "jfif", "webp", "gif", "bmp", "tiff",
+                                    "tif", "ico", "avif", "heic", "heif", "svg", "qoi", "tga",
+                                ],
+                            ),
                             ToolId::GifStudio if gif_mode == "Extract Frames" => {
                                 dialog.add_filter("GIF", &["gif"])
                             }
@@ -2767,7 +2870,7 @@ impl ImageWorkspace {
                     return Task::none();
                 }
                 if let Some(tool) = self.active_tool {
-                    if !file_matches_tool_mode(tool, &self.gif_studio_mode, &p)
+                    if !file_matches_tool_mode(tool, &self.gif_studio_mode, &self.pdf_tool_mode, &p)
                         || tool == ToolId::QrCode
                         || (tool == ToolId::Base64 && self.b64_mode == "Decode")
                     {
@@ -2932,11 +3035,11 @@ impl ImageWorkspace {
                 if self.active_preview_idx >= self.files.len() && !self.files.is_empty() {
                     self.active_preview_idx = self.files.len() - 1;
                 }
-                if matches!(
-                    self.active_tool,
-                    Some(ToolId::Combine | ToolId::ImagesToPdf)
-                ) || (self.active_tool == Some(ToolId::GifStudio)
-                    && self.gif_studio_mode != "Extract Frames")
+                if matches!(self.active_tool, Some(ToolId::Combine))
+                    || (self.active_tool == Some(ToolId::PdfStudio)
+                        && self.pdf_tool_mode == "Images to PDF")
+                    || (self.active_tool == Some(ToolId::GifStudio)
+                        && self.gif_studio_mode != "Extract Frames")
                 {
                     return Task::none();
                 }
@@ -3133,7 +3236,7 @@ impl ImageWorkspace {
                             ));
                         }
                         Err(e) => {
-                            let suppress = self.active_tool == Some(ToolId::PdfImages)
+                            let suppress = self.active_tool == Some(ToolId::PdfStudio)
                                 && self.pdf_tool_mode == "Extract Embedded"
                                 && e.to_ascii_lowercase().contains("pdfium.dll");
                             if !suppress {
@@ -3296,6 +3399,11 @@ impl ImageWorkspace {
                 } else {
                     self.live_compare = m == "Split";
                 }
+                Task::none()
+            }
+            ImageMessage::ExitPostResultEdit => {
+                self.clear_result_preview();
+                self.live_compare = false;
                 Task::none()
             }
             ImageMessage::Canvas(ev) => match ev {
@@ -3792,67 +3900,83 @@ impl ImageWorkspace {
             }
             ImageMessage::WatermarkOpacityChanged(v) => {
                 self.wm_opacity = v;
+                self.clear_result_preview();
                 self.refresh_preview()
             }
             ImageMessage::WatermarkScaleChanged(v) => {
                 self.wm_scale = v;
+                self.clear_result_preview();
                 self.refresh_preview()
             }
             ImageMessage::WatermarkAngleChanged(v) => {
                 self.wm_angle = v;
+                self.clear_result_preview();
                 self.refresh_preview()
             }
             ImageMessage::WatermarkPosChanged(s) => {
                 self.wm_pos = s;
                 self.wm_custom_pos = None;
+                self.clear_result_preview();
                 self.refresh_preview()
             }
             ImageMessage::WatermarkColorChanged(s) => {
                 self.wm_color = s;
+                self.clear_result_preview();
                 self.refresh_preview()
             }
             ImageMessage::AddTextBackdropToggled(b) => {
                 self.wm_backdrop = b;
+                self.clear_result_preview();
                 self.refresh_preview()
             }
             ImageMessage::DateCustomChanged(s) => {
                 self.date_custom = s;
+                self.clear_result_preview();
                 self.refresh_preview()
             }
             ImageMessage::DateStyleChanged(s) => {
                 self.date_style = s;
+                self.clear_result_preview();
                 self.refresh_preview()
             }
             ImageMessage::BrightnessChanged(v) => {
                 self.tone_brightness = v;
+                self.clear_result_preview();
                 self.refresh_preview()
             }
             ImageMessage::ContrastChanged(v) => {
                 self.tone_contrast = v;
+                self.clear_result_preview();
                 self.refresh_preview()
             }
             ImageMessage::SaturationChanged(v) => {
                 self.tone_saturation = v;
+                self.clear_result_preview();
                 self.refresh_preview()
             }
             ImageMessage::ExposureChanged(v) => {
                 self.tone_exposure = v;
+                self.clear_result_preview();
                 self.refresh_preview()
             }
             ImageMessage::WarmthChanged(v) => {
                 self.tone_warmth = v;
+                self.clear_result_preview();
                 self.refresh_preview()
             }
             ImageMessage::SharpenChanged(v) => {
                 self.tone_sharpen = v;
+                self.clear_result_preview();
                 self.refresh_preview()
             }
             ImageMessage::InvertToggled(b) => {
                 self.tone_invert = b;
+                self.clear_result_preview();
                 self.refresh_preview()
             }
             ImageMessage::DuotoneChanged(s) => {
                 self.tone_duotone = s;
+                self.clear_result_preview();
                 self.refresh_preview()
             }
             ImageMessage::ResetTone => {
@@ -3864,6 +3988,7 @@ impl ImageWorkspace {
                 self.tone_sharpen = 0.0;
                 self.tone_invert = false;
                 self.tone_duotone = "None".into();
+                self.clear_result_preview();
                 self.refresh_preview()
             }
             ImageMessage::RedactKindChanged(s) => {
@@ -3876,10 +4001,12 @@ impl ImageWorkspace {
             }
             ImageMessage::UndoRedact => {
                 self.redact_boxes.pop();
+                self.clear_result_preview();
                 self.refresh_preview()
             }
             ImageMessage::ClearRedact => {
                 self.redact_boxes.clear();
+                self.clear_result_preview();
                 self.refresh_preview()
             }
             ImageMessage::BeautifyPadChanged(v) => {
@@ -3913,6 +4040,9 @@ impl ImageWorkspace {
                 Task::none()
             }
             ImageMessage::PdfToolModeChanged(s) => {
+                if self.is_busy() {
+                    return Task::none();
+                }
                 if s == "Extract Embedded"
                     && self
                         .error
@@ -3922,7 +4052,44 @@ impl ImageWorkspace {
                     self.error = None;
                 }
                 self.pdf_tool_mode = s;
-                Task::none()
+                self.tool_session_seq = self.tool_session_seq.wrapping_add(1);
+                self.preview_seq = self.preview_seq.wrapping_add(1);
+                self.preview_in_flight = false;
+                self.preview_dirty = false;
+                self.orig_size = (0, 0);
+                self.preview_size = (0, 0);
+                self.pdf_page_count = None;
+                self.files.retain(|p| {
+                    file_matches_tool_mode(
+                        ToolId::PdfStudio,
+                        &self.gif_studio_mode,
+                        &self.pdf_tool_mode,
+                        p,
+                    )
+                });
+                if self.pdf_tool_mode != "Images to PDF" && self.files.len() > 1 {
+                    self.files.truncate(1);
+                }
+                let keep = &self.files;
+                let retired = &mut self.retired_pasted_temps;
+                self.pasted_temps.retain(|tp| {
+                    if keep.contains(tp) {
+                        true
+                    } else {
+                        Self::remove_or_retire_temp(retired, tp.clone());
+                        false
+                    }
+                });
+                self.active_preview_idx = 0;
+                self.results.clear();
+                self.clear_result_preview();
+                self.preview_handle = None;
+                self.cached_working = None;
+                if self.files.is_empty() {
+                    Task::none()
+                } else {
+                    self.run_tool_loaders(ToolId::PdfStudio)
+                }
             }
             ImageMessage::PdfPagesSpecChanged(s) => {
                 self.pdf_pages_spec = s;
@@ -3948,7 +4115,7 @@ impl ImageWorkspace {
                 self.orig_size = (0, 0);
                 self.preview_size = (0, 0);
                 self.files.retain(|p| {
-                    file_matches_tool_mode(ToolId::GifStudio, &self.gif_studio_mode, p)
+                    file_matches_tool_mode(ToolId::GifStudio, &self.gif_studio_mode, &self.pdf_tool_mode, p)
                 });
                 if self.gif_studio_mode == "Extract Frames" && self.files.len() > 1 {
                     self.files.truncate(1);
@@ -4339,6 +4506,10 @@ impl ImageWorkspace {
             }
             ImageMessage::RemoveBgSolidToggled(b) => {
                 self.rembg_solid = b;
+                if !b && self.opt_format == "jpg" {
+                    self.opt_format = "png".into();
+                }
+                self.clear_result_preview();
                 Task::none()
             }
             ImageMessage::RemoveBgHexChanged(s) => {
@@ -4632,7 +4803,7 @@ impl ImageWorkspace {
         } else {
             (2, 12)
         };
-        let pdf_margin = if tool == ToolId::ImagesToPdf {
+        let pdf_margin = if tool == ToolId::PdfStudio && self.pdf_tool_mode == "Images to PDF" {
             match parse_checked_f32(&self.pdf_margin, "Margin", 0.0, 96.0) {
                 Ok(Some(v)) => v,
                 Ok(None) => 0.0,
@@ -5151,7 +5322,7 @@ impl ImageWorkspace {
                                         let res = image_tools::load_image_oriented(f).and_then(|im| {
                                             let px = (im.width().min(im.height()) as f32
                                                 * (wm_scale / 100.0))
-                                                .max(10.0);
+                                                .max(2.0);
                                             let out_im = edit::apply_add_text_img(
                                                 &im, &wm_text, px, wm_color, nx, ny, true, wm_opacity,
                                             );
@@ -5248,23 +5419,22 @@ impl ImageWorkspace {
                                 let d = format_dims_diff(Some(&files[0]), &p);
                                 push_path(&mut out, p, d);
                             }
-                            ToolId::ImagesToPdf => {
-                                let p = pdf_gif::images_to_pdf_cancel(
-                                    &files,
-                                    &out_dir,
-                                    pdf_mode,
-                                    pdf_margin,
-                                    Some(&cancel),
-                                )?;
-                                let sz = std::fs::metadata(&p).map(|m| fmt_bytes(m.len())).unwrap_or_default();
-                                push_path(
-                                    &mut out,
-                                    p,
-                                    format!("{} page(s) PDF · {}", files.len(), sz),
-                                );
-                            }
-                            ToolId::PdfImages => {
-                                if pdf_tool_mode == "Extract Embedded" {
+                            ToolId::PdfStudio => {
+                                if pdf_tool_mode == "Images to PDF" {
+                                    let p = pdf_gif::images_to_pdf_cancel(
+                                        &files,
+                                        &out_dir,
+                                        pdf_mode,
+                                        pdf_margin,
+                                        Some(&cancel),
+                                    )?;
+                                    let sz = std::fs::metadata(&p).map(|m| fmt_bytes(m.len())).unwrap_or_default();
+                                    push_path(
+                                        &mut out,
+                                        p,
+                                        format!("{} page(s) PDF · {}", files.len(), sz),
+                                    );
+                                } else if pdf_tool_mode == "Extract Embedded" {
                                     let p = pdf_gif::extract_images_from_pdf_cancel(
                                         &files[0], &out_dir, Some(&cancel),
                                     )?;
@@ -5628,7 +5798,7 @@ impl ImageWorkspace {
                         .style(theme::ghost_btn_style(p)),
                 );
             }
-            if id != ToolId::PdfImages
+            if !(id == ToolId::PdfStudio && self.pdf_tool_mode != "Images to PDF")
                 && !(id == ToolId::GifStudio && self.gif_studio_mode == "Extract Frames")
             {
                 top = top.push(
@@ -5665,11 +5835,12 @@ impl ImageWorkspace {
             );
         }
         if let Some(err) = &self.error {
+            let friendly = hustfy_lib::i18n::friendly_error(lang, err);
             body = body.push(
                 container(
                     row![
                         icons::alert(14.0, p.error_fg),
-                        text(err.as_str()).size(11.5).color(p.error_fg).width(Length::Fill),
+                        text(friendly).size(11.5).color(p.error_fg).width(Length::Fill),
                         button(icons::close(11.0, p.error_fg))
                             .on_press(ImageMessage::DismissError)
                             .padding(Padding::from([2, 4]))
@@ -5813,7 +5984,7 @@ impl ImageWorkspace {
                 } else {
                     item_row = item_row.push(text(lang.pick("Done", "Xong")).size(11.5).color(p.success));
                     if r.is_raster
-                        && file_matches_tool_mode(id, &self.gif_studio_mode, Path::new(&r.path))
+                        && file_matches_tool_mode(id, &self.gif_studio_mode, &self.pdf_tool_mode, Path::new(&r.path))
                         && id != ToolId::QrCode
                         && !(id == ToolId::Base64 && self.b64_mode == "Decode")
                     {
@@ -6134,7 +6305,8 @@ impl ImageWorkspace {
             .into();
         }
 
-        if (matches!(id, ToolId::Combine | ToolId::ImagesToPdf)
+        if (matches!(id, ToolId::Combine)
+            || (id == ToolId::PdfStudio && self.pdf_tool_mode == "Images to PDF")
             || (id == ToolId::GifStudio && self.gif_studio_mode != "Extract Frames"))
             && !self.files.is_empty()
             && !(id == ToolId::Combine && self.combine_show_preview && self.preview_handle.is_some())
@@ -6474,6 +6646,14 @@ impl ImageWorkspace {
             if let Some(pct) = self.zoom_pct_label() {
                 footer_bar = footer_bar.push(
                     text(pct).size(10.5).color(p.muted),
+                );
+            }
+            if has_post_split {
+                footer_bar = footer_bar.push(
+                    button(text(lang.pick("Edit", "Chỉnh sửa")).size(10.5))
+                        .on_press(ImageMessage::ExitPostResultEdit)
+                        .padding(Padding::from([3, 7]))
+                        .style(theme::secondary_btn_style(p)),
                 );
             }
             if self.peek_original && self.orig_preview_handle.is_some() {
@@ -7014,25 +7194,37 @@ impl ImageWorkspace {
             }
             ToolId::BlurRedact => {
                 let kinds: Vec<String> = ["Blur", "Pixelate", "Black Box"].iter().map(|s| s.to_string()).collect();
-                c = c
-                    .push(text(lang.pick(
+                let hint = if self.live_compare || self.result_preview_handle.is_some() {
+                    lang.pick(
+                        "Comparing Before/After — click Edit to draw more boxes.",
+                        "Đang so sánh Trước/Sau — bấm Chỉnh sửa để vẽ thêm khung.",
+                    )
+                } else {
+                    lang.pick(
                         "Drag rectangles over sensitive areas. Ctrl+Z undoes the last box.",
                         "Kéo vẽ khung lên vùng cần che. Nhấn Ctrl+Z để hoàn tác.",
-                    )).size(11.5).color(p.muted))
-                    .push(pick_list(loc_choices(lang, &kinds), loc_selected(lang, &self.redact_kind), |ch| ImageMessage::RedactKindChanged(ch.key)).text_size(12.0).padding(Padding::from([6, 10])).width(Length::Fill).style(theme::pick_style(p)).menu_style(theme::menu_style(p)))
-                    .push(text(format!("{}: {}", lang.pick("Strength", "Mức độ"), self.redact_strength)).size(11.5).color(p.text))
-                    .push(slider(4..=48, self.redact_strength, ImageMessage::RedactStrengthChanged).style(theme::slider_style(p)))
+                    )
+                };
+                c = c
+                    .push(text(hint).size(11.5).color(p.muted))
+                    .push(pick_list(loc_choices(lang, &kinds), loc_selected(lang, &self.redact_kind), |ch| ImageMessage::RedactKindChanged(ch.key)).text_size(12.0).padding(Padding::from([6, 10])).width(Length::Fill).style(theme::pick_style(p)).menu_style(theme::menu_style(p)));
+                if self.redact_kind != "Black Box" {
+                    c = c
+                        .push(text(format!("{}: {}", lang.pick("Strength", "Mức độ"), self.redact_strength)).size(11.5).color(p.text))
+                        .push(slider(4..=48, self.redact_strength, ImageMessage::RedactStrengthChanged).style(theme::slider_style(p)));
+                }
+                c = c
                     .push(text(lang.pick("Output format", "Định dạng đầu ra")).size(11.0).color(p.muted))
                     .push(fmt_picker(vec!["png", "jpg", "webp"], &self.opt_format))
                     .push(row![
                         button(text(lang.pick("Undo", "Hoàn tác")).size(11.5)).on_press_maybe((!self.redact_boxes.is_empty()).then_some(ImageMessage::UndoRedact)).padding(Padding::from([6, 10])).style(theme::secondary_btn_style(p)),
-                        button(text(lang.pick("Clear boxes", "Xóa hết khung")).size(11.5)).on_press_maybe((!self.redact_boxes.is_empty()).then_some(ImageMessage::ClearRedact)).padding(Padding::from([6, 10])).style(theme::ghost_btn_style(p)),
+                        button(text(lang.pick("Clear boxes", "Xóa tất cả khung")).size(11.5)).on_press_maybe((!self.redact_boxes.is_empty()).then_some(ImageMessage::ClearRedact)).padding(Padding::from([6, 10])).style(theme::ghost_btn_style(p)),
                     ].spacing(6));
             }
             ToolId::ScreenshotBeautifier => {
                 let bgs: Vec<String> = BeautifyBg::ALL.iter().map(|b| b.label().to_string()).collect();
                 c = c
-                    .push(pick_list(bgs, Some(self.beautify_bg.clone()), ImageMessage::BeautifyBgChanged).text_size(12.0).padding(Padding::from([6, 10])).width(Length::Fill).style(theme::pick_style(p)).menu_style(theme::menu_style(p)))
+                    .push(pick_list(loc_choices(lang, &bgs), loc_selected(lang, &self.beautify_bg), |ch| ImageMessage::BeautifyBgChanged(ch.key)).text_size(12.0).padding(Padding::from([6, 10])).width(Length::Fill).style(theme::pick_style(p)).menu_style(theme::menu_style(p)))
                     .push(text(format!("{}: {}px", lang.pick("Padding", "Viền đệm"), self.beautify_pad)).size(11.5).color(p.text))
                     .push(slider(16..=160, self.beautify_pad, ImageMessage::BeautifyPadChanged).style(theme::slider_style(p)))
                     .push(text(format!("{}: {}px", lang.pick("Corner radius", "Bo góc"), self.beautify_radius)).size(11.5).color(p.text))
@@ -7042,21 +7234,14 @@ impl ImageWorkspace {
                     .push(text(lang.pick("Output format", "Định dạng đầu ra")).size(11.0).color(p.muted))
                     .push(fmt_picker(vec!["png", "jpg", "webp"], &self.opt_format));
             }
-            ToolId::ImagesToPdf => {
-                let modes: Vec<String> = PdfPageMode::ALL.iter().map(|m| m.label().to_string()).collect();
-                c = c
-                    .push(pick_list(loc_choices(lang, &modes), loc_selected(lang, &self.pdf_page_mode), |ch| ImageMessage::PdfPageModeChanged(ch.key)).text_size(12.0).padding(Padding::from([6, 10])).width(Length::Fill).style(theme::pick_style(p)).menu_style(theme::menu_style(p)))
-                    .push(text(lang.pick("Margin (pt)", "Lề trang (pt)")).size(11.0).color(p.muted))
-                    .push(text_input("24", &self.pdf_margin).on_input(ImageMessage::PdfMarginChanged).size(12.0).padding(Padding::from([6, 8])).style(theme::input_style(p)));
-            }
-            ToolId::PdfImages => {
-                let modes: Vec<String> = ["Render Pages", "Extract Embedded"]
+            ToolId::PdfStudio => {
+                let pmodes: Vec<String> = ["Images to PDF", "Render Pages", "Extract Embedded"]
                     .iter()
                     .map(|s| s.to_string())
                     .collect();
                 c = c.push(
                     pick_list(
-                        loc_choices(lang, &modes),
+                        loc_choices(lang, &pmodes),
                         loc_selected(lang, &self.pdf_tool_mode),
                         |ch| ImageMessage::PdfToolModeChanged(ch.key),
                     )
@@ -7066,7 +7251,13 @@ impl ImageWorkspace {
                     .style(theme::pick_style(p))
                     .menu_style(theme::menu_style(p)),
                 );
-                if self.pdf_tool_mode == "Extract Embedded" {
+                if self.pdf_tool_mode == "Images to PDF" {
+                    let modes: Vec<String> = PdfPageMode::ALL.iter().map(|m| m.label().to_string()).collect();
+                    c = c
+                        .push(pick_list(loc_choices(lang, &modes), loc_selected(lang, &self.pdf_page_mode), |ch| ImageMessage::PdfPageModeChanged(ch.key)).text_size(12.0).padding(Padding::from([6, 10])).width(Length::Fill).style(theme::pick_style(p)).menu_style(theme::menu_style(p)))
+                        .push(text(lang.pick("Margin (pt)", "Lề trang (pt)")).size(11.0).color(p.muted))
+                        .push(text_input("24", &self.pdf_margin).on_input(ImageMessage::PdfMarginChanged).size(12.0).padding(Padding::from([6, 8])).style(theme::input_style(p)));
+                } else if self.pdf_tool_mode == "Extract Embedded" {
                     c = c.push(
                         text(lang.pick(
                             "Extracts embedded photos & masks in page order directly into a ZIP.",
@@ -7338,7 +7529,7 @@ impl ImageWorkspace {
                 }
                 c = c.push(text(lang.pick(
                     "Drag the vertical line on Split, blend with Overlay, or inspect Heatmap.",
-                    "Kéo vạch giữa ở chế độ Split, chỉnh độ mờ với Overlay hoặc xem Heatmap.",
+                    "Kéo vạch giữa ở So sánh trượt, chỉnh độ mờ với Chồng mờ hoặc xem Bản đồ khác biệt.",
                 )).size(11.0).color(p.muted));
                 return container(c).padding(12).style(theme::card_style(p)).into();
             }
@@ -7400,16 +7591,23 @@ impl ImageWorkspace {
                 }
                 c = c
                     .push(text(lang.pick("Output format", "Định dạng đầu ra")).size(11.0).color(p.muted))
-                    .push(fmt_picker(vec!["png", "webp", "jpg"], &self.opt_format))
+                    .push(fmt_picker(
+                        if self.rembg_solid {
+                            vec!["png", "webp", "jpg"]
+                        } else {
+                            vec!["png", "webp"]
+                        },
+                        &self.opt_format,
+                    ))
                     .push(row![
                         button(text(lang.pick("Update AI", "Cập nhật gói AI")).size(10.5))
                             .on_press_maybe((self.ai_installing.is_none() && !self.is_busy()).then(|| ImageMessage::InstallAiModel("Repair Remove Background".into())))
                             .padding(Padding::from([4, 8]))
                             .style(theme::ghost_btn_style(p)),
-                        button(text(lang.pick("Uninstall AI", "Gỡ gói AI")).size(10.5).color(p.error_fg))
+                        button(text(lang.pick("Uninstall AI", "Gỡ gói AI")).size(10.5))
                             .on_press_maybe((self.ai_installing.is_none() && !self.is_busy()).then(|| ImageMessage::UninstallAiModel("Remove BG AI".into())))
                             .padding(Padding::from([4, 8]))
-                            .style(theme::ghost_btn_style(p)),
+                            .style(theme::danger_btn_style(p)),
                     ].spacing(6));
             }
             ToolId::Upscale => {
@@ -7428,7 +7626,7 @@ impl ImageWorkspace {
                 c = c
                     .push(text(lang.pick(
                         "Tip: use 'Restore Blurry' on soft/out-of-focus photos.",
-                        "Mẹo: chọn 'Restore Blurry' cho ảnh mờ hoặc mất nét.",
+                        "Mẹo: chọn 'Phục hồi ảnh mờ' cho ảnh mờ hoặc mất nét.",
                     )).size(10.5).color(p.muted))
                     .push(text(lang.pick("Output format", "Định dạng đầu ra")).size(11.0).color(p.muted))
                     .push(fmt_picker(vec!["png", "jpg", "webp"], &self.opt_format));
@@ -7448,10 +7646,10 @@ impl ImageWorkspace {
                             .on_press_maybe((self.ai_installing.is_none() && !self.is_busy()).then(|| ImageMessage::InstallAiModel("Upscale AI".into())))
                             .padding(Padding::from([4, 8]))
                             .style(theme::ghost_btn_style(p)),
-                        button(text(lang.pick("Uninstall AI", "Gỡ gói AI")).size(10.5).color(p.error_fg))
+                        button(text(lang.pick("Uninstall AI", "Gỡ gói AI")).size(10.5))
                             .on_press_maybe((self.ai_installing.is_none() && !self.is_busy()).then(|| ImageMessage::UninstallAiModel("Upscale AI".into())))
                             .padding(Padding::from([4, 8]))
-                            .style(theme::ghost_btn_style(p)),
+                            .style(theme::danger_btn_style(p)),
                     ].spacing(6));
                 }
             }

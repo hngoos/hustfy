@@ -7,6 +7,19 @@ pub struct TrayGuard {
     _tray: TrayIcon,
 }
 
+thread_local! {
+    static TRAY_MENU_ITEMS: std::cell::RefCell<Option<(MenuItem, MenuItem)>> = const { std::cell::RefCell::new(None) };
+}
+
+pub fn set_tray_language(vi: bool) {
+    TRAY_MENU_ITEMS.with(|cell| {
+        if let Some((open_item, quit_item)) = cell.borrow().as_ref() {
+            open_item.set_text(if vi { "Mở Hustfy" } else { "Open Hustfy" });
+            quit_item.set_text(if vi { "Thoát Hustfy" } else { "Quit Hustfy" });
+        }
+    });
+}
+
 #[cfg(windows)]
 const HKEY_CURRENT_USER: *mut std::ffi::c_void = 0x8000_0001usize as *mut std::ffi::c_void;
 #[cfg(windows)]
@@ -241,13 +254,16 @@ fn decode_tray_icon() -> Result<Icon, String> {
         .map_err(|e| format!("Failed to create tray icon: {}", e))
 }
 
-pub fn init_tray(events: EventTx) -> Result<TrayGuard, String> {
+pub fn init_tray(events: EventTx, vi: bool) -> Result<TrayGuard, String> {
     let menu = Menu::new();
-    let open_item = MenuItem::with_id("open", "Open Hustfy", true, None);
-    let quit_item = MenuItem::with_id("quit", "Quit Hustfy", true, None);
+    let open_item = MenuItem::with_id("open", if vi { "Mở Hustfy" } else { "Open Hustfy" }, true, None);
+    let quit_item = MenuItem::with_id("quit", if vi { "Thoát Hustfy" } else { "Quit Hustfy" }, true, None);
 
     menu.append(&open_item).map_err(|e| e.to_string())?;
     menu.append(&quit_item).map_err(|e| e.to_string())?;
+    TRAY_MENU_ITEMS.with(|cell| {
+        *cell.borrow_mut() = Some((open_item, quit_item));
+    });
 
     let icon_tx = events.clone();
     TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| match event {

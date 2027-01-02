@@ -51,15 +51,15 @@ pub fn palette(dark: bool) -> Palette {
         }
     } else {
         Palette {
-            bg: Color::from_rgb8(0xFF, 0xFF, 0xFF),
-            sidebar: Color::from_rgb8(0xF7, 0xF7, 0xF8),
+            bg: Color::from_rgb8(0xF5, 0xF5, 0xF7),
+            sidebar: Color::from_rgb8(0xEF, 0xEF, 0xF2),
             card: Color::from_rgb8(0xFF, 0xFF, 0xFF),
-            hover: Color::from_rgb8(0xEF, 0xEF, 0xF1),
+            hover: Color::from_rgb8(0xE6, 0xE6, 0xEB),
             input_bg: Color::from_rgb8(0xFA, 0xFA, 0xFB),
-            border: Color::from_rgb8(0xE2, 0xE2, 0xE6),
-            border_strong: Color::from_rgb8(0x76, 0x76, 0x80),
+            border: Color::from_rgb8(0xDC, 0xDC, 0xE2),
+            border_strong: Color::from_rgb8(0x70, 0x70, 0x7A),
             text: Color::from_rgb8(0x11, 0x11, 0x11),
-            muted: Color::from_rgb8(0x5A, 0x5A, 0x63),
+            muted: Color::from_rgb8(0x52, 0x52, 0x5B),
             primary_bg: Color::from_rgb8(0x11, 0x11, 0x11),
             primary_fg: Color::from_rgb8(0xFF, 0xFF, 0xFF),
             primary_hover: Color::from_rgb8(0x2A, 0x2A, 0x2E),
@@ -68,7 +68,7 @@ pub fn palette(dark: bool) -> Palette {
             error_bg: Color::from_rgb8(0xFD, 0xF2, 0xF2),
             error_fg: Color::from_rgb8(0xB4, 0x23, 0x18),
             error_border: Color::from_rgb8(0xF2, 0xC6, 0xC2),
-            track: Color::from_rgb8(0xE4, 0xE4, 0xE7),
+            track: Color::from_rgb8(0xE0, 0xE0, 0xE5),
         }
     }
 }
@@ -163,21 +163,45 @@ pub fn error_box_style(p: Palette) -> impl Fn(&Theme) -> container::Style {
     }
 }
 
+pub fn tooltip_style(p: Palette) -> impl Fn(&Theme) -> container::Style {
+    move |_| container::Style {
+        background: Some(Background::Color(p.card)),
+        border: Border {
+            color: p.border_strong,
+            width: 1.0,
+            radius: 6.0.into(),
+        },
+        shadow: Shadow {
+            color: Color::from_rgba(0.0, 0.0, 0.0, 0.16),
+            offset: iced::Vector::new(0.0, 3.0),
+            blur_radius: 10.0,
+        },
+        ..Default::default()
+    }
+}
+
 pub fn nav_btn_style(p: Palette, active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_, status| {
+        let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
         let bg = if active {
             Some(Background::Color(p.hover))
-        } else if matches!(status, button::Status::Hovered | button::Status::Pressed) {
+        } else if hovered {
             Some(Background::Color(p.card))
         } else {
             None
         };
         button::Style {
             background: bg,
-            text_color: if active { p.text } else { p.muted },
+            text_color: if active || hovered { p.text } else { p.muted },
             border: Border {
-                color: if active { p.border } else { Color::TRANSPARENT },
-                width: if active { 1.0 } else { 0.0 },
+                color: if active {
+                    p.border_strong
+                } else if hovered {
+                    p.border
+                } else {
+                    Color::TRANSPARENT
+                },
+                width: if active || hovered { 1.0 } else { 0.0 },
                 radius: 7.0.into(),
             },
             ..Default::default()
@@ -187,21 +211,22 @@ pub fn nav_btn_style(p: Palette, active: bool) -> impl Fn(&Theme, button::Status
 
 pub fn primary_btn_style(p: Palette) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_, status| {
-        let (bg, fg) = match status {
+        let (bg, fg, border_col) = match status {
             button::Status::Disabled => (
-                Color { a: 0.45, ..p.badge_bg },
-                Color { a: 0.45, ..p.muted },
+                Color { a: 0.72, ..p.badge_bg },
+                Color { a: 0.72, ..p.muted },
+                Color { a: 0.55, ..p.border },
             ),
-            button::Status::Pressed => (p.muted, p.primary_fg),
-            button::Status::Hovered => (p.primary_hover, p.primary_fg),
-            button::Status::Active => (p.primary_bg, p.primary_fg),
+            button::Status::Pressed => (p.muted, p.primary_fg, Color::TRANSPARENT),
+            button::Status::Hovered => (p.primary_hover, p.primary_fg, Color::TRANSPARENT),
+            button::Status::Active => (p.primary_bg, p.primary_fg, Color::TRANSPARENT),
         };
         button::Style {
             background: Some(Background::Color(bg)),
             text_color: fg,
             border: Border {
-                color: Color::TRANSPARENT,
-                width: 0.0,
+                color: border_col,
+                width: if matches!(status, button::Status::Disabled) { 1.0 } else { 0.0 },
                 radius: 7.0.into(),
             },
             ..Default::default()
@@ -212,7 +237,7 @@ pub fn primary_btn_style(p: Palette) -> impl Fn(&Theme, button::Status) -> butto
 pub fn secondary_btn_style(p: Palette) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_, status| {
         let bg = match status {
-            button::Status::Disabled => Color { a: 0.45, ..p.card },
+            button::Status::Disabled => Color { a: 0.65, ..p.card },
             button::Status::Pressed => p.badge_bg,
             button::Status::Hovered => p.hover,
             _ => p.card,
@@ -220,14 +245,41 @@ pub fn secondary_btn_style(p: Palette) -> impl Fn(&Theme, button::Status) -> but
         button::Style {
             background: Some(Background::Color(bg)),
             text_color: match status {
-                button::Status::Disabled => Color { a: 0.45, ..p.muted },
+                button::Status::Disabled => Color { a: 0.68, ..p.muted },
                 _ => p.text,
             },
             border: Border {
                 color: match status {
-                    button::Status::Disabled => Color { a: 0.45, ..p.border },
+                    button::Status::Disabled => Color { a: 0.55, ..p.border },
                     button::Status::Hovered | button::Status::Pressed => p.border_strong,
                     _ => p.border,
+                },
+                width: 1.0,
+                radius: 7.0.into(),
+            },
+            ..Default::default()
+        }
+    }
+}
+
+pub fn danger_btn_style(p: Palette) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_, status| {
+        let bg = match status {
+            button::Status::Disabled => Color { a: 0.55, ..p.card },
+            button::Status::Pressed | button::Status::Hovered => p.error_bg,
+            _ => p.card,
+        };
+        button::Style {
+            background: Some(Background::Color(bg)),
+            text_color: match status {
+                button::Status::Disabled => Color { a: 0.52, ..p.error_fg },
+                _ => p.error_fg,
+            },
+            border: Border {
+                color: match status {
+                    button::Status::Disabled => Color { a: 0.45, ..p.border },
+                    button::Status::Hovered | button::Status::Pressed => p.error_fg,
+                    _ => p.error_border,
                 },
                 width: 1.0,
                 radius: 7.0.into(),
@@ -244,7 +296,7 @@ pub fn ghost_btn_style(p: Palette) -> impl Fn(&Theme, button::Status) -> button:
             _ => None,
         },
         text_color: match status {
-            button::Status::Disabled => Color { a: 0.40, ..p.muted },
+            button::Status::Disabled => Color { a: 0.60, ..p.muted },
             button::Status::Hovered | button::Status::Pressed => p.text,
             _ => p.muted,
         },
@@ -258,21 +310,45 @@ pub fn ghost_btn_style(p: Palette) -> impl Fn(&Theme, button::Status) -> button:
 }
 
 pub fn filter_btn_style(p: Palette, active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
-    move |_, status| button::Style {
-        background: Some(Background::Color(if active {
-            p.primary_bg
-        } else if matches!(status, button::Status::Hovered | button::Status::Pressed) {
-            p.hover
-        } else {
-            p.card
-        })),
-        text_color: if active { p.primary_fg } else { p.muted },
-        border: Border {
-            color: if active { p.primary_bg } else { p.border },
-            width: 1.0,
-            radius: 6.0.into(),
-        },
-        ..Default::default()
+    move |_, status| {
+        let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+        let disabled = matches!(status, button::Status::Disabled);
+        button::Style {
+            background: Some(Background::Color(if active {
+                if disabled {
+                    Color { a: 0.65, ..p.primary_bg }
+                } else if hovered {
+                    p.primary_hover
+                } else {
+                    p.primary_bg
+                }
+            } else if hovered {
+                p.hover
+            } else {
+                p.card
+            })),
+            text_color: if active {
+                p.primary_fg
+            } else if disabled {
+                Color { a: 0.60, ..p.muted }
+            } else if hovered {
+                p.text
+            } else {
+                p.muted
+            },
+            border: Border {
+                color: if active {
+                    p.primary_bg
+                } else if hovered {
+                    p.border_strong
+                } else {
+                    p.border
+                },
+                width: 1.0,
+                radius: 6.0.into(),
+            },
+            ..Default::default()
+        }
     }
 }
 
@@ -342,7 +418,11 @@ pub fn menu_style(p: Palette) -> impl Fn(&Theme) -> menu::Style {
         text_color: p.text,
         selected_text_color: p.primary_fg,
         selected_background: Background::Color(p.primary_bg),
-        shadow: Shadow::default(),
+        shadow: Shadow {
+            color: Color::from_rgba(0.0, 0.0, 0.0, 0.16),
+            offset: iced::Vector::new(0.0, 4.0),
+            blur_radius: 12.0,
+        },
     }
 }
 
@@ -350,6 +430,18 @@ pub fn progress_style(p: Palette) -> impl Fn(&Theme) -> progress_bar::Style {
     move |_| progress_bar::Style {
         background: Background::Color(p.track),
         bar: Background::Color(p.text),
+        border: Border {
+            color: Color::TRANSPARENT,
+            width: 0.0,
+            radius: 999.0.into(),
+        },
+    }
+}
+
+pub fn progress_color_style(p: Palette, bar_color: Color) -> impl Fn(&Theme) -> progress_bar::Style {
+    move |_| progress_bar::Style {
+        background: Background::Color(p.track),
+        bar: Background::Color(bar_color),
         border: Border {
             color: Color::TRANSPARENT,
             width: 0.0,
@@ -428,16 +520,37 @@ pub fn checkbox_style(p: Palette) -> impl Fn(&Theme, checkbox::Status) -> checkb
                 | checkbox::Status::Hovered { is_checked: true }
                 | checkbox::Status::Disabled { is_checked: true }
         );
+        let disabled = matches!(status, checkbox::Status::Disabled { .. });
         let hovered = matches!(status, checkbox::Status::Hovered { .. });
         checkbox::Style {
-            background: Background::Color(if is_checked { p.primary_bg } else { p.input_bg }),
+            background: Background::Color(if is_checked {
+                if disabled {
+                    Color { a: 0.45, ..p.primary_bg }
+                } else {
+                    p.primary_bg
+                }
+            } else if disabled {
+                Color { a: 0.55, ..p.input_bg }
+            } else {
+                p.input_bg
+            }),
             icon_color: p.primary_fg,
             border: Border {
-                color: if is_checked || hovered { p.border_strong } else { p.border },
-                width: 1.0,
+                color: if disabled {
+                    Color { a: 0.45, ..p.border_strong }
+                } else if is_checked || hovered {
+                    p.text
+                } else {
+                    p.border_strong
+                },
+                width: if hovered && !disabled { 1.5 } else { 1.0 },
                 radius: 4.0.into(),
             },
-            text_color: Some(p.text),
+            text_color: Some(if disabled {
+                Color { a: 0.55, ..p.muted }
+            } else {
+                p.text
+            }),
         }
     }
 }

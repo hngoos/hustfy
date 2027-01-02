@@ -776,11 +776,17 @@ pub fn apply_add_text_img(
     let pad_y = if backdrop { (px_size * 0.22).round() as i32 } else { 0 };
     let box_w = tw as i32 + pad_x * 2;
     let box_h = th as i32 + pad_y * 2;
-    // Allow negative slack when text exceeds canvas width so the X/Y sliders stay responsive.
-    let slack_x = canvas.width() as i32 - box_w;
-    let slack_y = canvas.height() as i32 - box_h;
-    let x = pad_x + (norm_x.clamp(0.0, 1.0) * slack_x as f32).round() as i32;
-    let y = pad_y + (norm_y.clamp(0.0, 1.0) * slack_y as f32).round() as i32;
+    // Match watermark custom drag semantics: center-based (nx, ny) clamped inside canvas bounds.
+    let cx = norm_x.clamp(0.0, 1.0) * canvas.width() as f32;
+    let cy = norm_y.clamp(0.0, 1.0) * canvas.height() as f32;
+    let bx = (cx - box_w as f32 * 0.5)
+        .clamp(0.0, (canvas.width() as f32 - box_w as f32).max(0.0))
+        .round() as i32;
+    let by = (cy - box_h as f32 * 0.5)
+        .clamp(0.0, (canvas.height() as f32 - box_h as f32).max(0.0))
+        .round() as i32;
+    let x = bx + pad_x;
+    let y = by + pad_y;
     let alpha = opacity.clamp(0.05, 1.0);
     let text_a = (255.0 * alpha).round().clamp(1.0, 255.0) as u8;
     let bg_a = (165.0 * alpha).round().clamp(1.0, 255.0) as u8;

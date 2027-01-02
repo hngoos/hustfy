@@ -7,12 +7,14 @@ pub fn run_signin_window(
     _owner_hwnd: u64,
     _site_name: &str,
     _clear_domains_path: &str,
+    _lang: &str,
 ) -> i32 {
     eprintln!("Built-in sign-in popup is currently supported on Windows only.");
     1
 }
 
 #[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
 pub fn run_signin_window(
     initial_url: &str,
     profile_dir: &str,
@@ -21,6 +23,7 @@ pub fn run_signin_window(
     owner_hwnd: u64,
     site_name: &str,
     clear_domains_path: &str,
+    lang: &str,
 ) -> i32 {
     match imp::run(
         initial_url,
@@ -30,6 +33,7 @@ pub fn run_signin_window(
         owner_hwnd,
         site_name,
         clear_domains_path,
+        lang,
     ) {
         Ok(true) => 0,  // Saved (auto-detected login or user confirmed)
         Ok(false) => 3, // Cancelled / closed without saving
@@ -65,7 +69,7 @@ mod imp {
         take_pwstr, AcceleratorKeyPressedEventHandler,
         CreateCoreWebView2ControllerCompletedHandler,
         CreateCoreWebView2EnvironmentCompletedHandler, GetCookiesCompletedHandler,
-        NavigationCompletedEventHandler,
+        NavigationCompletedEventHandler, NewWindowRequestedEventHandler,
     };
     use windows::core::{w, Interface, HRESULT, PCWSTR, PWSTR};
     use windows::Win32::Foundation::{BOOL, COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -242,6 +246,30 @@ mod imp {
                 landing_host_suffixes: &["drive.google.com", "docs.google.com"],
                 auth_cookies: &["SID", "__Secure-3PSID", "SAPISID"],
             }
+        } else if domain_matches(&host, "onedrive.live.com")
+            || domain_matches(&host, "1drv.ms")
+            || domain_matches(&host, "sharepoint.com")
+            || (domain_matches(&host, "live.com") && query.contains("onedrive"))
+        {
+            SiteTarget::Known {
+                cookie_host_suffixes: &[
+                    "onedrive.live.com",
+                    "live.com",
+                    "1drv.ms",
+                    "sharepoint.com",
+                    "microsoftonline.com",
+                ],
+                landing_host_suffixes: &["onedrive.live.com", "1drv.ms", "sharepoint.com"],
+                auth_cookies: &[
+                    "FedAuth",
+                    "rtFa",
+                    "WLSSC",
+                    "__Host-MSAAUTH",
+                    "RPSSecAuth",
+                    "ANON",
+                    "NAP",
+                ],
+            }
         } else {
             let root = registrable_host(&host);
             SiteTarget::Other { host_suffix: root }
@@ -388,6 +416,7 @@ mod imp {
         site_title: String,
         target: SiteTarget,
         dark: bool,
+        vi: bool,
         header_h: Cell<i32>,
         dpi: Cell<i32>,
         font_title: Cell<HFONT>,
@@ -630,7 +659,15 @@ mod imp {
             let _ = SetBkMode(hdc, TRANSPARENT);
             let old_font = SelectObject(hdc, state.font_title.get());
             SetTextColor(hdc, c.text);
-            let mut title_w: Vec<u16> = state.site_title.encode_utf16().collect();
+            let mut title_str = state.site_title.clone();
+            if state.can_confirm.get() {
+                title_str.push_str(if state.vi {
+                    "  —  Đã đăng nhập? Bấm Xong ✓"
+                } else {
+                    "  —  Already signed in? Click Done ✓"
+                });
+            }
+            let mut title_w: Vec<u16> = title_str.encode_utf16().collect();
             let mut title_rc = l.title;
             DrawTextW(
                 hdc,
@@ -642,7 +679,7 @@ mod imp {
             SelectObject(hdc, state.font_btn.get());
             let radius = scale_px(6, dpi);
 
-            // Optional confirm ✓ button (unknown sites only, once new cookies exist)
+            // Optional confirm ✓ button (once new cookies exist or already signed in)
             if let Some(cf_rc) = l.confirm {
                 if hov == Some(HeaderBtn::Confirm) {
                     let pen = CreatePen(PS_SOLID, 1, c.hover);
@@ -656,7 +693,9 @@ mod imp {
                     let _ = DeleteObject(brush);
                 }
                 SetTextColor(hdc, c.success);
-                let mut ok_txt: Vec<u16> = "Done \u{2713}".encode_utf16().collect();
+                let mut ok_txt: Vec<u16> = (if state.vi { "Xong \u{2713}" } else { "Done \u{2713}" })
+                    .encode_utf16()
+                    .collect();
                 let mut ok_rc = cf_rc;
                 DrawTextW(hdc, &mut ok_txt, &mut ok_rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
             }
@@ -976,7 +1015,7 @@ mod imp {
                     }
                 }
                 SiteTarget::Other { .. } => {
-                    let has_new = !cur_snap.is_empty();
+                    let has_new = !cur_snap.is_empty() && cur_snap != pre_snap;
                     if has_new && !st.can_confirm.replace(true) {
                         invalidate_header(&st);
                     }
@@ -1233,6 +1272,7 @@ mod imp {
         unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn run(
         initial_url: &str,
         profile_dir: &str,
@@ -1241,7 +1281,9 @@ mod imp {
         owner_hwnd: u64,
         site_name: &str,
         clear_domains_path: &str,
+        lang: &str,
     ) -> Result<bool, String> {
+        let vi = lang.eq_ignore_ascii_case("vi");
         let nav_target = initial_url.trim();
         let parsed_init = Url::parse(nav_target).map_err(|_| "Invalid sign-in URL.".to_string())?;
         if !matches!(parsed_init.scheme(), "http" | "https") || parsed_init.host_str().is_none() {
@@ -1324,7 +1366,9 @@ mod imp {
             };
 
             let site_title = if site_name.trim().is_empty() {
-                "Sign in".to_string()
+                if vi { "Đăng nhập" } else { "Sign in" }.to_string()
+            } else if vi {
+                format!("Đăng nhập {}", site_name.trim())
             } else {
                 format!("Sign in to {}", site_name.trim())
             };
@@ -1382,6 +1426,7 @@ mod imp {
                 site_title,
                 target,
                 dark,
+                vi,
                 header_h: Cell::new(header_h),
                 dpi: Cell::new(dpi),
                 font_title: Cell::new(font_title),
@@ -1593,6 +1638,30 @@ mod imp {
                 Ok(())
             }));
             let _ = unsafe { webview.add_NavigationCompleted(&nav_handler, &mut nav_tok) };
+
+            // Route target="_blank" OAuth popups (Continue with Google/Apple) back into this WebView.
+            let weak_nw = Rc::downgrade(&state);
+            let mut nw_tok = EventRegistrationToken::default();
+            let nw_handler = NewWindowRequestedEventHandler::create(Box::new(move |wv_opt, args_opt| {
+                let (Some(_st), Some(args)) = (weak_nw.upgrade(), args_opt) else {
+                    return Ok(());
+                };
+                let mut uri_ptr = PWSTR::null();
+                if unsafe { args.Uri(&mut uri_ptr) }.is_ok() {
+                    let uri = take_pwstr(uri_ptr);
+                    if let Ok(u) = url::Url::parse(&uri) {
+                        if matches!(u.scheme(), "http" | "https") && u.host_str().is_some() {
+                            let _ = unsafe { args.SetHandled(true) };
+                            if let Some(wv) = wv_opt {
+                                let w = to_wide(&uri);
+                                let _ = unsafe { wv.Navigate(PCWSTR::from_raw(w.as_ptr())) };
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            }));
+            let _ = unsafe { webview.add_NewWindowRequested(&nw_handler, &mut nw_tok) };
 
             let nav_w = to_wide(nav_target);
             let _ = unsafe { webview.Navigate(PCWSTR::from_raw(nav_w.as_ptr())) };

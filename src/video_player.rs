@@ -460,11 +460,36 @@ impl VideoPlayer {
                     if stop_a.load(Ordering::Acquire) {
                         return;
                     }
-                    out.write_chunk(&buf[..first_n], &stop_a);
+                    // Keep reads 4-byte aligned (stereo s16le frame = 4 bytes) to prevent channel swap / static!
+                    let mut pending = Vec::<u8>::new();
+                    let aligned_first = first_n & !3;
+                    if aligned_first > 0 {
+                        out.write_chunk(&buf[..aligned_first], &stop_a);
+                    }
+                    if first_n > aligned_first {
+                        pending.extend_from_slice(&buf[aligned_first..first_n]);
+                    }
                     while !stop_a.load(Ordering::Acquire) {
                         match ast.read(&mut buf) {
                             Ok(0) | Err(_) => break,
-                            Ok(n) => out.write_chunk(&buf[..n], &stop_a),
+                            Ok(n) => {
+                                if pending.is_empty() {
+                                    let al = n & !3;
+                                    if al > 0 {
+                                        out.write_chunk(&buf[..al], &stop_a);
+                                    }
+                                    if n > al {
+                                        pending.extend_from_slice(&buf[al..n]);
+                                    }
+                                } else {
+                                    pending.extend_from_slice(&buf[..n]);
+                                    let al = pending.len() & !3;
+                                    if al > 0 {
+                                        out.write_chunk(&pending[..al], &stop_a);
+                                        pending.drain(..al);
+                                    }
+                                }
+                            }
                         }
                     }
                     if !stop_a.load(Ordering::Acquire) {
@@ -522,22 +547,33 @@ impl VideoPlayer {
                 cvar.notify_all();
             }
         }
-        if let Some(mut c) = lock_unpoison(&s.video_child).take() {
-            let _ = c.kill();
-            let _ = c.wait();
-        }
-        if let Some(mut c) = lock_unpoison(&s.audio_child).take() {
-            let _ = c.kill();
-            let _ = c.wait();
-        }
-        drop(s.video_job.take());
-        drop(s.audio_job.take());
-        if let Some(th) = s.video_thread.take() {
-            let _ = th.join();
-        }
-        if let Some(th) = s.audio_thread.take() {
-            let _ = th.join();
-        }
+        // Kill children immediately, then reap/join off the UI thread to prevent 250-500ms stutters!
+        let v_child = lock_unpoison(&s.video_child).take();
+        let a_child = lock_unpoison(&s.audio_child).take();
+        let v_job = s.video_job.take();
+        let a_job = s.audio_job.take();
+        let v_th = s.video_thread.take();
+        let a_th = s.audio_thread.take();
+        let _ = std::thread::Builder::new()
+            .name("hustfy-video-stop".into())
+            .spawn(move || {
+                if let Some(mut c) = v_child {
+                    let _ = c.kill();
+                    let _ = c.wait();
+                }
+                if let Some(mut c) = a_child {
+                    let _ = c.kill();
+                    let _ = c.wait();
+                }
+                drop(v_job);
+                drop(a_job);
+                if let Some(th) = v_th {
+                    let _ = th.join();
+                }
+                if let Some(th) = a_th {
+                    let _ = th.join();
+                }
+            });
     }
 }
 

@@ -207,7 +207,55 @@ fn apply_crop_drag(
     }
     let rect = [l, t, (r - l).max(MIN_CROP), (b - t).max(MIN_CROP)];
     if let Some(ratio) = aspect {
-        snap_crop_to_aspect(rect, ratio, img_w, img_h)
+        if ratio.is_finite() && ratio > 0.0 && img_w > 0 && img_h > 0 {
+            let img_ratio = img_w as f32 / img_h as f32;
+            let norm_ratio = ratio / img_ratio;
+            // Drive size from the dragged axis & anchor the opposite edge/corner!
+            let (mut w, mut h) = match handle {
+                CropHandle::N | CropHandle::S => {
+                    let h = (b - t).clamp(MIN_CROP, 1.0);
+                    (h * norm_ratio, h)
+                }
+                _ => {
+                    let w = (r - l).clamp(MIN_CROP, 1.0);
+                    (w, w / norm_ratio)
+                }
+            };
+            if w > 1.0 {
+                w = 1.0;
+                h = w / norm_ratio;
+            }
+            if h > 1.0 {
+                h = 1.0;
+                w = h * norm_ratio;
+            }
+            let (x, y) = match handle {
+                CropHandle::Nw => ((r - w).clamp(0.0, 1.0 - w), (b - h).clamp(0.0, 1.0 - h)),
+                CropHandle::Ne => (l.clamp(0.0, 1.0 - w), (b - h).clamp(0.0, 1.0 - h)),
+                CropHandle::Sw => ((r - w).clamp(0.0, 1.0 - w), t.clamp(0.0, 1.0 - h)),
+                CropHandle::Se => (l.clamp(0.0, 1.0 - w), t.clamp(0.0, 1.0 - h)),
+                CropHandle::N => {
+                    let cx = (l + r) * 0.5;
+                    ((cx - w * 0.5).clamp(0.0, 1.0 - w), (b - h).clamp(0.0, 1.0 - h))
+                }
+                CropHandle::S => {
+                    let cx = (l + r) * 0.5;
+                    ((cx - w * 0.5).clamp(0.0, 1.0 - w), t.clamp(0.0, 1.0 - h))
+                }
+                CropHandle::W => {
+                    let cy = (t + b) * 0.5;
+                    ((r - w).clamp(0.0, 1.0 - w), (cy - h * 0.5).clamp(0.0, 1.0 - h))
+                }
+                CropHandle::E => {
+                    let cy = (t + b) * 0.5;
+                    (l.clamp(0.0, 1.0 - w), (cy - h * 0.5).clamp(0.0, 1.0 - h))
+                }
+                CropHandle::Move => (l, t),
+            };
+            [x, y, w.max(MIN_CROP), h.max(MIN_CROP)]
+        } else {
+            clamp_rect(rect)
+        }
     } else {
         clamp_rect(rect)
     }
@@ -265,13 +313,17 @@ impl canvas::Program<ViewerEvent> for OverlayProgram {
         cursor: mouse::Cursor,
     ) -> Option<canvas::Action<ViewerEvent>> {
         if matches!(event, Event::Window(window::Event::Unfocused)) {
-            if state.crop_drag.take().is_some()
+            let had_crop = state.crop_drag.take().is_some();
+            if had_crop
                 || state.img_drag.take().is_some()
                 || state.text_dragging
                 || state.blur_start.take().is_some()
             {
                 state.text_dragging = false;
                 state.blur_cur = None;
+                if had_crop {
+                    return Some(canvas::Action::publish(ViewerEvent::CropCommit));
+                }
                 return Some(canvas::Action::request_redraw());
             }
             return None;

@@ -652,13 +652,13 @@ impl canvas::Program<CanvasEvent> for OverlayProgram {
                     _ => None,
                 }
             }
-            CanvasMode::ColorPick { .. } => match event {
+            CanvasMode::ColorPick { hover_point, .. } => match event {
                 Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
                     let pos = cursor.position_in(bounds)?;
                     if fitted.contains(pos) {
                         state.dragging = true;
                         let norm = to_norm(pos, fitted);
-                        return Some(canvas::Action::publish(CanvasEvent::ColorPicked(norm)));
+                        return Some(canvas::Action::publish(CanvasEvent::ColorHovered(Some(norm))));
                     }
                     None
                 }
@@ -666,9 +666,6 @@ impl canvas::Program<CanvasEvent> for OverlayProgram {
                     if let Some(pos) = cursor.position_in(bounds) {
                         if fitted.contains(pos) {
                             let norm = to_norm(pos, fitted);
-                            if state.dragging {
-                                return Some(canvas::Action::publish(CanvasEvent::ColorPicked(norm)));
-                            }
                             return Some(canvas::Action::publish(CanvasEvent::ColorHovered(Some(norm))));
                         }
                     }
@@ -676,19 +673,33 @@ impl canvas::Program<CanvasEvent> for OverlayProgram {
                         if let Some(pos) = cursor.position() {
                             let local = Point::new(pos.x - bounds.x, pos.y - bounds.y);
                             let norm = to_norm(local, fitted);
-                            return Some(canvas::Action::publish(CanvasEvent::ColorPicked(norm)));
+                            return Some(canvas::Action::publish(CanvasEvent::ColorHovered(Some(norm))));
                         }
                         None
-                    } else {
+                    } else if hover_point.is_some() {
                         Some(canvas::Action::publish(CanvasEvent::ColorHovered(None)))
+                    } else {
+                        None
                     }
                 }
                 Event::Mouse(mouse::Event::CursorLeft) if !state.dragging => {
-                    Some(canvas::Action::publish(CanvasEvent::ColorHovered(None)))
+                    if hover_point.is_some() {
+                        Some(canvas::Action::publish(CanvasEvent::ColorHovered(None)))
+                    } else {
+                        None
+                    }
                 }
                 Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) if state.dragging => {
                     state.dragging = false;
-                    Some(canvas::Action::capture())
+                    let norm_opt = cursor
+                        .position()
+                        .map(|pos| to_norm(Point::new(pos.x - bounds.x, pos.y - bounds.y), fitted))
+                        .or(*hover_point);
+                    if let Some(norm) = norm_opt {
+                        Some(canvas::Action::publish(CanvasEvent::ColorPicked(norm)))
+                    } else {
+                        Some(canvas::Action::capture())
+                    }
                 }
                 _ => None,
             },
@@ -1095,6 +1106,13 @@ impl canvas::Program<CanvasEvent> for OverlayProgram {
                             Point::new(rx, ry),
                             Size::new(rw, rh),
                             Stroke::default()
+                                .with_color(Color::from_rgba(0.0, 0.0, 0.0, 0.65))
+                                .with_width(3.4),
+                        );
+                        frame.stroke_rectangle(
+                            Point::new(rx, ry),
+                            Size::new(rw, rh),
+                            Stroke::default()
                                 .with_color(Color::from_rgb8(0xEF, 0x44, 0x44))
                                 .with_width(1.8),
                         );
@@ -1241,8 +1259,9 @@ impl canvas::Program<CanvasEvent> for OverlayProgram {
                             &line,
                             Stroke::default().with_color(Color::WHITE).with_width(1.6),
                         );
-                        let knob =
-                            Path::circle(Point::new(split_x, fitted.y + fitted.height * 0.5), 9.0);
+                        let knob_y = (fitted.y + fitted.height * 0.5)
+                            .clamp(18.0, (bounds.height - 18.0).max(18.0));
+                        let knob = Path::circle(Point::new(split_x, knob_y), 9.0);
                         frame.fill(&knob, Color::WHITE);
                         frame.stroke(
                             &knob,

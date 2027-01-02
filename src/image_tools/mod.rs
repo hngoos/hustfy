@@ -208,9 +208,8 @@ pub enum ToolId {
     ContrastDuotone,
     BlurRedact,
     ScreenshotBeautifier,
-    // PDF & GIF (3)
-    ImagesToPdf,
-    PdfImages,
+    // PDF & GIF (2)
+    PdfStudio,
     GifStudio,
     // Utilities (4)
     QrCode,
@@ -307,18 +306,11 @@ pub fn all_tools() -> &'static [ToolMeta] {
             category: ToolCategory::Edit,
             badge: Some("Live"),
         },
-        // PDF & GIF (3)
+        // PDF & GIF (2)
         ToolMeta {
-            id: ToolId::ImagesToPdf,
-            title: "Merge Images to PDF",
-            subtitle: "Combine ordered images into one PDF",
-            category: ToolCategory::PdfGif,
-            badge: Some("Multi"),
-        },
-        ToolMeta {
-            id: ToolId::PdfImages,
-            title: "PDF Images",
-            subtitle: "Render pages at 150–300 DPI or extract embedded",
+            id: ToolId::PdfStudio,
+            title: "PDF Studio",
+            subtitle: "Merge images to PDF, render pages or extract embedded",
             category: ToolCategory::PdfGif,
             badge: Some("PDFium"),
         },

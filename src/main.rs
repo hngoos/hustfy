@@ -33,6 +33,7 @@ fn main() -> iced::Result {
             .unwrap_or(0);
         let site_name = args.get(pos + 6).map(String::as_str).unwrap_or("");
         let clear_domains_path = args.get(pos + 7).map(String::as_str).unwrap_or("");
+        let lang = args.get(pos + 8).map(String::as_str).unwrap_or("en");
         let code = signin_webview::run_signin_window(
             initial_url,
             profile_dir,
@@ -41,12 +42,18 @@ fn main() -> iced::Result {
             owner_hwnd,
             site_name,
             clear_domains_path,
+            lang,
         );
         std::process::exit(code);
     }
 
     #[cfg(debug_assertions)]
-    let qa_mode = args.iter().any(|a| a == "--qa-video" || a == "--qa-image");
+    let qa_mode = args.iter().any(|a| {
+        matches!(
+            a.as_str(),
+            "--qa-video" | "--qa-image" | "--qa-route" | "--qa-light" | "--qa-vi" | "--qa-width"
+        )
+    });
     #[cfg(not(debug_assertions))]
     let qa_mode = false;
 
@@ -72,6 +79,9 @@ fn main() -> iced::Result {
     }
     let core = Arc::new(AppCore::load(tx.clone()));
 
+    let is_vi = hustfy_lib::state::lock_unpoison(&core.config)
+        .language
+        .eq_ignore_ascii_case("vi");
     let tray_guard = if qa_mode {
         None
     } else {
@@ -79,7 +89,7 @@ fn main() -> iced::Result {
         let max_attempts = if start_hidden { 5 } else { 1 };
         let mut g_opt = None;
         for attempt in 0..max_attempts {
-            if let Ok(g) = tray::init_tray(tx.clone()) {
+            if let Ok(g) = tray::init_tray(tx.clone(), is_vi) {
                 g_opt = Some(g);
                 break;
             }

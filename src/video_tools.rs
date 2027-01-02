@@ -10,7 +10,7 @@ use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::Duration;
 use uuid::Uuid;
 
@@ -43,19 +43,7 @@ pub fn ffmpeg_ready() -> bool {
 }
 
 pub fn probe_hw_h264_encoder(bin: &Path) -> Option<&'static str> {
-    static HW_ENC: OnceLock<Option<&'static str>> = OnceLock::new();
-    *HW_ENC.get_or_init(|| {
-        let mut cmd = Command::new(bin);
-        #[cfg(windows)]
-        cmd.creation_flags(CREATE_NO_WINDOW);
-        cmd.args(["-hide_banner", "-encoders"]);
-        let out = run_command_with_timeout(&mut cmd, Duration::from_secs(5), "FFmpeg encoders")
-            .ok()?;
-        let txt = String::from_utf8_lossy(&out.stdout);
-        ["h264_nvenc", "h264_qsv", "h264_amf"]
-            .into_iter()
-            .find(|&c| txt.contains(c))
-    })
+    crate::converter::probe_hw_h264_encoder(bin)
 }
 
 #[derive(Debug, Clone)]
@@ -287,7 +275,7 @@ impl VideoEditState {
             TrimMode::CutOut => {
                 let left = a;
                 let right = (dur - b).max(0.0);
-                (left + right).max(0.05)
+                left + right
             }
         }
     }
@@ -559,18 +547,25 @@ fn build_blur_graph_segment(
         } else {
             let w = even_dim(raw_w.clamp(4, fw));
             let h = even_dim(raw_h.clamp(4, fh));
-            let x = (((fw as f32) * reg.x.clamp(0.0, 1.0)).round() as u32)
+            let x = ((((fw as f32) * reg.x.clamp(0.0, 1.0)).round() as u32) & !1)
                 .min(fw.saturating_sub(w));
-            let y = (((fh as f32) * reg.y.clamp(0.0, 1.0)).round() as u32)
+            let y = ((((fh as f32) * reg.y.clamp(0.0, 1.0)).round() as u32) & !1)
                 .min(fh.saturating_sub(h));
-            let radius = (w.min(h) / 4).clamp(1, 16);
+            // FFmpeg boxblur requires radius strictly < plane_dim / 2 on BOTH luma & half-res chroma planes.
+            let cw = (w / 2).max(1);
+            let ch = (h / 2).max(1);
+            let max_lr = (w.min(h).saturating_sub(1)) / 2;
+            let max_cr = (cw.min(ch).saturating_sub(1)) / 2;
+            let base_r = (w.min(h) / 4).clamp(1, 16);
+            let lr = base_r.min(max_lr);
+            let cr = base_r.min(8).min(max_cr);
             let base = format!("{}_base{}", prefix, bi);
             let patch = format!("{}_patch{}", prefix, bi);
             let blurred = format!("{}_blur{}", prefix, bi);
             parts.push(format!("[{}]split=2[{}][{}]", cur, base, patch));
             parts.push(format!(
                 "[{}]crop={}:{}:{}:{},boxblur=luma_radius={}:chroma_radius={}[{}]",
-                patch, w, h, x, y, radius, radius.min(8), blurred
+                patch, w, h, x, y, lr, cr, blurred
             ));
             parts.push(format!("[{}][{}]overlay={}:{}[{}]", base, blurred, x, y, next));
         }
@@ -600,6 +595,9 @@ fn stream_rotation_deg(st: &Value) -> i64 {
 }
 
 pub fn probe_video(path: &Path) -> Result<VideoSource, String> {
+    if !path.is_file() {
+        return Err("Source file no longer exists".into());
+    }
     let ffprobe =
         find_binary("ffprobe").ok_or("ffprobe not found. Install FFmpeg in Settings → Updates.")?;
     let mut cmd = Command::new(ffprobe);
@@ -795,66 +793,67 @@ pub fn extract_frame_rgba(
     Ok(image_to_opaque_rgba(img))
 }
 
-fn split_png_stream(buf: &[u8]) -> Vec<&[u8]> {
-    const PNG_MAGIC: &[u8] = b"\x89PNG\r\n\x1a\n";
-    let mut out = Vec::new();
-    let mut pos = 0;
-    while pos + PNG_MAGIC.len() <= buf.len() {
-        let Some(rel_start) = buf[pos..]
-            .windows(PNG_MAGIC.len())
-            .position(|w| w == PNG_MAGIC)
-        else {
-            break;
-        };
-        let start = pos + rel_start;
-        let next_search = start + PNG_MAGIC.len();
-        let next_start = buf[next_search..]
-            .windows(PNG_MAGIC.len())
-            .position(|w| w == PNG_MAGIC)
-            .map(|r| next_search + r)
-            .unwrap_or(buf.len());
-        out.push(&buf[start..next_start]);
-        pos = next_start;
-    }
-    out
-}
-
 pub fn extract_filmstrip(
     path: &Path,
     duration: f64,
     count: usize,
 ) -> Result<Vec<(Vec<u8>, u32, u32)>, String> {
+    if !path.is_file() {
+        return Err("Source file no longer exists".into());
+    }
     let ffmpeg = find_binary("ffmpeg").ok_or("FFmpeg not found")?;
     let n = count.clamp(6, 20);
     let dur = duration.max(0.2);
-    let fps = (n as f64 / dur).max(0.05);
-    let vf = format!("fps={:.4},scale=80:-2,format=rgb24", fps);
-
-    let mut cmd = Command::new(ffmpeg);
-    #[cfg(windows)]
-    cmd.creation_flags(CREATE_NO_WINDOW);
-    cmd.args(["-hide_banner", "-loglevel", "error", "-i"])
+    // Fast evenly spaced -ss seeks across the FULL duration (works on 4K & 1-hour+ videos).
+    let mut frames = Vec::with_capacity(n);
+    let started = std::time::Instant::now();
+    let mut consec_fail = 0u32;
+    for i in 0..n {
+        if started.elapsed() > Duration::from_secs(20) || consec_fail >= 3 {
+            break;
+        }
+        let frac = (i as f64 + 0.5) / n as f64;
+        let ts = (dur * frac).clamp(0.0, (dur - 0.05).max(0.0));
+        let mut cmd = Command::new(&ffmpeg);
+        #[cfg(windows)]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        cmd.args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-ss",
+            &format!("{:.3}", ts),
+            "-i",
+        ])
         .arg(path)
         .args([
-            "-vf",
-            &vf,
             "-frames:v",
-            &n.to_string(),
+            "1",
+            "-vf",
+            "scale=96:-2:flags=fast_bilinear",
             "-f",
             "image2pipe",
             "-vcodec",
             "png",
             "-",
         ]);
-    let out = run_command_with_timeout(&mut cmd, Duration::from_secs(20), "extract filmstrip")?;
-    if !out.status.success() || out.stdout.is_empty() {
-        return Err("Failed to generate thumbnails".into());
-    }
-    let mut frames = Vec::new();
-    for chunk in split_png_stream(&out.stdout) {
-        if let Ok(img) = image::load_from_memory(chunk) {
-            frames.push(image_to_opaque_rgba(img));
+        let mut got = false;
+        if let Ok(out) = run_command_with_timeout(&mut cmd, Duration::from_secs(6), "filmstrip frame") {
+            if out.status.success() && !out.stdout.is_empty() {
+                if let Ok(img) = image::load_from_memory(&out.stdout) {
+                    frames.push(image_to_opaque_rgba(img));
+                    got = true;
+                }
+            }
         }
+        if got {
+            consec_fail = 0;
+        } else {
+            consec_fail += 1;
+        }
+    }
+    if frames.is_empty() {
+        return Err("Failed to generate thumbnails".into());
     }
     Ok(frames)
 }
@@ -924,16 +923,17 @@ pub fn build_preview_args(
     vf.push("format=rgb24".into());
 
     let path_str = src.path.to_string_lossy().to_string();
+    // Place -t BEFORE -i so it limits SOURCE duration rather than speed-scaled output duration!
     let v_args = vec![
         "-hide_banner".into(),
         "-loglevel".into(),
         "error".into(),
         "-ss".into(),
         format!("{:.3}", st),
-        "-i".into(),
-        path_str.clone(),
         "-t".into(),
         format!("{:.3}", rem_src),
+        "-i".into(),
+        path_str.clone(),
         "-an".into(),
         "-vf".into(),
         vf.join(","),
@@ -950,20 +950,27 @@ pub fn build_preview_args(
         edit.volume.clamp(0.0, 2.0)
     };
     let atempo = build_atempo_chain(spd);
-    let af = format!(
-        "{},volume={:.3},aresample=48000,aformat=channel_layouts=stereo",
-        atempo, vol
-    );
+    let af = if vol > 1.01 {
+        format!(
+            "{},volume={:.3},alimiter=limit=0.95,aresample=48000,aformat=channel_layouts=stereo",
+            atempo, vol
+        )
+    } else {
+        format!(
+            "{},volume={:.3},aresample=48000,aformat=channel_layouts=stereo",
+            atempo, vol
+        )
+    };
     let a_args = vec![
         "-hide_banner".into(),
         "-loglevel".into(),
         "error".into(),
         "-ss".into(),
         format!("{:.3}", st),
-        "-i".into(),
-        path_str,
         "-t".into(),
         format!("{:.3}", rem_src),
+        "-i".into(),
+        path_str,
         "-vn".into(),
         "-af".into(),
         af,
@@ -1003,9 +1010,19 @@ fn load_system_font() -> Result<FontArc, String> {
     Err("No usable system TrueType font found for text overlay".into())
 }
 
-/// Renders UTF-8 Vietnamese text with soft drop shadow to a transparent RGBA PNG.
+/// Renders UTF-8 text with soft drop shadow to a transparent RGBA PNG.
 pub fn render_text_overlay_png(
     overlay: &TextOverlay,
+    video_h: u32,
+    out_path: &Path,
+) -> Result<(u32, u32), String> {
+    render_text_overlay_png_ex(overlay, 0, video_h, out_path)
+}
+
+/// Renders UTF-8 text wrapped to fit `video_w` (when > 0) and centered across lines.
+pub fn render_text_overlay_png_ex(
+    overlay: &TextOverlay,
+    video_w: u32,
     video_h: u32,
     out_path: &Path,
 ) -> Result<(u32, u32), String> {
@@ -1014,17 +1031,10 @@ pub fn render_text_overlay_png(
         .clamp(16.0, 220.0);
     let scale = PxScale::from(px);
     let sf = font.as_scaled(scale);
-    let lines: Vec<&str> = overlay.text.lines().collect();
-    if lines.is_empty() {
-        return Err("Text overlay is empty".into());
-    }
-
-    let line_h = sf.height() * 1.22;
-    let mut max_w = 10.0_f32;
-    for line in &lines {
+    let measure_w = |s: &str| -> f32 {
         let mut w = 0.0_f32;
         let mut prev = None;
-        for ch in line.chars() {
+        for ch in s.chars() {
             let gid = font.glyph_id(ch);
             if let Some(p) = prev {
                 w += sf.kern(p, gid);
@@ -1032,8 +1042,44 @@ pub fn render_text_overlay_png(
             w += sf.h_advance(gid);
             prev = Some(gid);
         }
-        max_w = max_w.max(w);
+        w
+    };
+    let wrap_limit = if video_w > 64 {
+        (video_w as f32 * 0.92) - px * 0.5
+    } else {
+        f32::INFINITY
+    };
+    let mut lines: Vec<String> = Vec::new();
+    for raw_line in overlay.text.lines() {
+        if raw_line.is_empty() || measure_w(raw_line) <= wrap_limit {
+            lines.push(raw_line.to_string());
+            continue;
+        }
+        let mut cur = String::new();
+        for word in raw_line.split_whitespace() {
+            let cand = if cur.is_empty() {
+                word.to_string()
+            } else {
+                format!("{} {}", cur, word)
+            };
+            if !cur.is_empty() && measure_w(&cand) > wrap_limit {
+                lines.push(cur);
+                cur = word.to_string();
+            } else {
+                cur = cand;
+            }
+        }
+        if !cur.is_empty() {
+            lines.push(cur);
+        }
     }
+    if lines.is_empty() {
+        return Err("Text overlay is empty".into());
+    }
+
+    let line_h = sf.height() * 1.22;
+    let line_widths: Vec<f32> = lines.iter().map(|l| measure_w(l)).collect();
+    let max_w = line_widths.iter().copied().fold(10.0_f32, f32::max);
 
     let pad = (px * 0.25).ceil().max(8.0) as u32;
     let img_w = (max_w.ceil() as u32 + pad * 2 + 4).max(16);
@@ -1042,8 +1088,9 @@ pub fn render_text_overlay_png(
 
     let draw_pass = |canvas: &mut RgbaImage, ox: f32, oy: f32, rgb: [u8; 3], alpha_mul: f32| {
         for (li, line) in lines.iter().enumerate() {
+            let lw = line_widths[li];
             let baseline = pad as f32 + sf.ascent() + li as f32 * line_h + oy;
-            let mut pen_x = pad as f32 + ox;
+            let mut pen_x = pad as f32 + (max_w - lw) * 0.5 + ox;
             let mut prev = None;
             for ch in line.chars() {
                 let gid = font.glyph_id(ch);
@@ -1131,7 +1178,7 @@ pub fn build_export_args(
     stab_trf_name: Option<&str>,
 ) -> Result<Vec<String>, String> {
     let fmt = edit.format.to_ascii_lowercase();
-    if !matches!(fmt.as_str(), "mp4" | "mkv" | "webm" | "mov") {
+    if !matches!(fmt.as_str(), "mp4" | "mkv" | "webm" | "mov" | "gif" | "mp3") {
         return Err(format!("Unsupported export format: {}", fmt));
     }
     let dur = src.duration.max(0.1);
@@ -1180,17 +1227,23 @@ pub fn build_export_args(
         src.path.to_string_lossy().to_string(),
     ];
     let mut next_input_idx = 1usize;
-    let img_input_idx = edit.image_overlay.as_ref().and_then(|ov| {
-        if ov.path.is_file() {
-            let idx = next_input_idx;
-            next_input_idx += 1;
-            args.push("-i".into());
-            args.push(ov.path.to_string_lossy().to_string());
-            Some(idx)
-        } else {
-            None
-        }
-    });
+    let is_mp3 = fmt == "mp3";
+    let is_gif = fmt == "gif";
+    let img_input_idx = if is_mp3 {
+        None
+    } else {
+        edit.image_overlay.as_ref().and_then(|ov| {
+            if ov.path.is_file() {
+                let idx = next_input_idx;
+                next_input_idx += 1;
+                args.push("-i".into());
+                args.push(ov.path.to_string_lossy().to_string());
+                Some(idx)
+            } else {
+                None
+            }
+        })
+    };
     let txt_input_idx = text_png.and_then(|p| {
         if p.is_file() {
             let idx = next_input_idx;
@@ -1214,29 +1267,73 @@ pub fn build_export_args(
                 segs.push((b_out, dur));
             }
             if segs.is_empty() {
-                segs.push((0.0, dur));
+                return Err("Cut-out removes the entire video. Leave at least 0.1s.".into());
             }
             segs
         }
     };
 
+    let want_audio = src.has_audio && !edit.muted;
+    if is_mp3 && !src.has_audio {
+        return Err("This video has no audio track.".into());
+    }
+    let mp3_vol = edit.volume.clamp(0.0, 2.0);
+
     let mut fc_parts = Vec::new();
     let n_seg = segments.len();
+    if is_mp3 {
+        if n_seg == 1 {
+            let (s0, e0) = segments[0];
+            fc_parts.push(format!(
+                "[0:a]atrim=start={:.4}:end={:.4},asetpts=PTS-STARTPTS[atrim]",
+                s0, e0
+            ));
+        } else {
+            let (s0, e0) = segments[0];
+            let (s1, e1) = segments[1];
+            fc_parts.push("[0:a]asplit=2[as0][as1]".into());
+            fc_parts.push(format!(
+                "[as0]atrim=start={:.4}:end={:.4},asetpts=PTS-STARTPTS[a0]",
+                s0, e0
+            ));
+            fc_parts.push(format!(
+                "[as1]atrim=start={:.4}:end={:.4},asetpts=PTS-STARTPTS[a1]",
+                s1, e1
+            ));
+            fc_parts.push("[a0][a1]concat=n=2:v=0:a=1[atrim]".into());
+        }
+        let atempo = build_atempo_chain(spd);
+        let lim = if mp3_vol > 1.01 { ",alimiter=limit=0.95" } else { "" };
+        fc_parts.push(format!(
+            "[atrim]{},volume={:.3}{},aresample=48000,aformat=channel_layouts=stereo[afin]",
+            atempo, mp3_vol, lim
+        ));
+        args.extend([
+            "-filter_complex".into(),
+            fc_parts.join(";"),
+            "-map".into(),
+            "[afin]".into(),
+            "-vn".into(),
+            "-c:a".into(),
+            "libmp3lame".into(),
+            "-q:a".into(),
+            "0".into(),
+            out_path.to_string_lossy().to_string(),
+        ]);
+        return Ok(args);
+    }
+
+    let keep_audio = want_audio && !is_gif;
     if n_seg == 1 {
         let (s0, e0) = segments[0];
         fc_parts.push(format!(
             "[0:v]trim=start={:.4}:end={:.4},setpts=PTS-STARTPTS[vtrim]",
             s0, e0
         ));
-        if src.has_audio {
+        if keep_audio {
             fc_parts.push(format!(
                 "[0:a]atrim=start={:.4}:end={:.4},asetpts=PTS-STARTPTS[atrim]",
                 s0, e0
-            ));
-        } else {
-            fc_parts.push(format!(
-                "anullsrc=r=48000:cl=stereo:d={:.4}[atrim]",
-                (e0 - s0).max(0.05)
             ));
         }
     } else {
@@ -1251,7 +1348,7 @@ pub fn build_export_args(
             "[vs1]trim=start={:.4}:end={:.4},setpts=PTS-STARTPTS[v1]",
             s1, e1
         ));
-        if src.has_audio {
+        if keep_audio {
             fc_parts.push("[0:a]asplit=2[as0][as1]".into());
             fc_parts.push(format!(
                 "[as0]atrim=start={:.4}:end={:.4},asetpts=PTS-STARTPTS[a0]",
@@ -1261,17 +1358,10 @@ pub fn build_export_args(
                 "[as1]atrim=start={:.4}:end={:.4},asetpts=PTS-STARTPTS[a1]",
                 s1, e1
             ));
+            fc_parts.push("[v0][a0][v1][a1]concat=n=2:v=1:a=1[vtrim][atrim]".into());
         } else {
-            fc_parts.push(format!(
-                "anullsrc=r=48000:cl=stereo:d={:.4}[a0]",
-                (e0 - s0).max(0.05)
-            ));
-            fc_parts.push(format!(
-                "anullsrc=r=48000:cl=stereo:d={:.4}[a1]",
-                (e1 - s1).max(0.05)
-            ));
+            fc_parts.push("[v0][v1]concat=n=2:v=1:a=0[vtrim]".into());
         }
-        fc_parts.push("[v0][a0][v1][a1]concat=n=2:v=1:a=1[vtrim][atrim]".into());
     }
 
     // Stabilize -> Orient -> Crop -> Blur/Delogo -> Scale -> Overlays -> Speed
@@ -1331,8 +1421,9 @@ pub fn build_export_args(
     }
 
     if let (Some(tx), Some(t_idx)) = (&edit.text_overlay, txt_input_idx) {
-        let tx_expr = format!("(W-w)*{:.4}", tx.x.clamp(0.0, 1.0));
-        let ty_expr = format!("(H-h)*{:.4}", tx.y.clamp(0.0, 1.0));
+        // Unified center-based overlay clamped inside canvas matching video_viewer preview!
+        let tx_expr = format!("'max(0,min(W-w,W*{:.4}-w/2))'", tx.x.clamp(0.0, 1.0));
+        let ty_expr = format!("'max(0,min(H-h,H*{:.4}-h/2))'", tx.y.clamp(0.0, 1.0));
         fc_parts.push(format!(
             "[{}][{}:v]overlay=x={}:y={}[vtxt]",
             cur_v, t_idx, tx_expr, ty_expr
@@ -1340,47 +1431,57 @@ pub fn build_export_args(
         cur_v = "vtxt".into();
     }
 
-    fc_parts.push(format!(
-        "[{}]setpts=(PTS-STARTPTS)/{:.4},format=yuv420p[vspd]",
-        cur_v, spd
-    ));
-    let atempo = build_atempo_chain(spd);
-    fc_parts.push(format!(
-        "[atrim]{},volume={:.3},aresample=48000,aformat=channel_layouts=stereo[aspd]",
-        atempo, vol
-    ));
-
-    if loop_n > 1 {
-        let v_sp: Vec<String> = (0..loop_n).map(|i| format!("vl{}", i)).collect();
-        let a_sp: Vec<String> = (0..loop_n).map(|i| format!("al{}", i)).collect();
-        fc_parts.push(format!(
-            "[vspd]split={}{}",
-            loop_n,
-            v_sp.iter().map(|s| format!("[{}]", s)).collect::<String>()
-        ));
-        fc_parts.push(format!(
-            "[aspd]asplit={}{}",
-            loop_n,
-            a_sp.iter().map(|s| format!("[{}]", s)).collect::<String>()
-        ));
-        let pairs: String = v_sp
-            .iter()
-            .zip(a_sp.iter())
-            .map(|(v, a)| format!("[{}][{}]", v, a))
-            .collect();
-        fc_parts.push(format!("{}concat=n={}:v=1:a=1[vfin][afin]", pairs, loop_n));
+    let fps_cap = if spd > 1.01 && src.fps * spd as f64 > 60.5 {
+        ",fps=60"
     } else {
-        fc_parts.push("[vspd]null[vfin];[aspd]anull[afin]".into());
+        ""
+    };
+    if is_gif {
+        fc_parts.push(format!(
+            "[{}]setpts=(PTS-STARTPTS)/{:.4},fps=15,scale='min(720,iw)':-2:flags=lanczos,split[gs0][gs1];[gs0]palettegen=stats_mode=diff[gp];[gs1][gp]paletteuse=dither=sierra2_4a[vfin]",
+            cur_v, spd
+        ));
+        args.extend([
+            "-filter_complex".into(),
+            fc_parts.join(";"),
+            "-map".into(),
+            "[vfin]".into(),
+            "-loop".into(),
+            "0".into(),
+            out_path.to_string_lossy().to_string(),
+        ]);
+        return Ok(args);
     }
 
-    args.extend([
-        "-filter_complex".into(),
-        fc_parts.join(";"),
-        "-map".into(),
-        "[vfin]".into(),
-        "-map".into(),
-        "[afin]".into(),
-    ]);
+    fc_parts.push(format!(
+        "[{}]setpts=(PTS-STARTPTS)/{:.4}{},format=yuv420p[vfin]",
+        cur_v, spd, fps_cap
+    ));
+    if keep_audio {
+        let atempo = build_atempo_chain(spd);
+        let lim = if vol > 1.01 { ",alimiter=limit=0.95" } else { "" };
+        fc_parts.push(format!(
+            "[atrim]{},volume={:.3}{},aresample=48000,aformat=channel_layouts=stereo[afin]",
+            atempo, vol, lim
+        ));
+        args.extend([
+            "-filter_complex".into(),
+            fc_parts.join(";"),
+            "-map".into(),
+            "[vfin]".into(),
+            "-map".into(),
+            "[afin]".into(),
+        ]);
+    } else {
+        args.extend([
+            "-filter_complex".into(),
+            fc_parts.join(";"),
+            "-map".into(),
+            "[vfin]".into(),
+            "-an".into(),
+        ]);
+    }
+    let _ = loop_n; // Loop is executed via streaming -stream_loop <N-1> -c copy in export_video() to avoid OOM!
 
     if fmt == "webm" {
         args.extend([
@@ -1392,20 +1493,33 @@ pub fn build_export_args(
             "24".into(),
             "-b:v".into(),
             "0".into(),
-            "-c:a".into(),
-            "libopus".into(),
-            "-b:a".into(),
-            "192k".into(),
         ]);
+        if keep_audio {
+            args.extend(["-c:a".into(), "libopus".into(), "-b:a".into(), "192k".into()]);
+        }
     } else {
         if let Some(hw) = hw_h264 {
             args.extend(["-c:v".into(), hw.into()]);
             match hw {
-                "h264_nvenc" => {
-                    args.extend(["-preset".into(), "p5".into(), "-cq".into(), "18".into()])
-                }
+                "h264_nvenc" => args.extend([
+                    "-rc".into(),
+                    "vbr".into(),
+                    "-preset".into(),
+                    "p4".into(),
+                    "-cq".into(),
+                    "18".into(),
+                    "-b:v".into(),
+                    "0".into(),
+                ]),
                 "h264_qsv" => args.extend(["-global_quality".into(), "18".into()]),
-                _ => args.extend(["-quality".into(), "quality".into()]),
+                _ => args.extend([
+                    "-rc".into(),
+                    "cqp".into(),
+                    "-qp_i".into(),
+                    "18".into(),
+                    "-qp_p".into(),
+                    "18".into(),
+                ]),
             }
         } else {
             args.extend([
@@ -1417,14 +1531,10 @@ pub fn build_export_args(
                 "18".into(),
             ]);
         }
-        args.extend([
-            "-pix_fmt".into(),
-            "yuv420p".into(),
-            "-c:a".into(),
-            "aac".into(),
-            "-b:a".into(),
-            "192k".into(),
-        ]);
+        args.extend(["-pix_fmt".into(), "yuv420p".into()]);
+        if keep_audio {
+            args.extend(["-c:a".into(), "aac".into(), "-b:a".into(), "192k".into()]);
+        }
         if matches!(fmt.as_str(), "mp4" | "mov") {
             args.extend(["-movflags".into(), "+faststart".into()]);
         }
@@ -1529,6 +1639,17 @@ pub fn export_video(
     out_dir: &Path,
     cancel: &Arc<AtomicBool>,
 ) -> Result<PathBuf, String> {
+    if !src.path.is_file() {
+        return Err("Source file no longer exists".into());
+    }
+    let fmt = edit.format.to_ascii_lowercase();
+    if fmt != "mp3" {
+        if let Some(ref ov) = edit.image_overlay {
+            if !ov.path.is_file() {
+                return Err("Overlay image file is missing".into());
+            }
+        }
+    }
     let ffmpeg =
         find_binary("ffmpeg").ok_or("FFmpeg not found. Install FFmpeg in Settings → Updates.")?;
     std::fs::create_dir_all(out_dir).map_err(|e| e.to_string())?;
@@ -1538,18 +1659,19 @@ pub fn export_video(
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("video");
-    let fmt = edit.format.to_ascii_lowercase();
     let final_path = unique_out_path(out_dir, stem, "edited", &fmt);
     let tmp_path = out_dir.join(format!(".hustfy-video-{}.{}", Uuid::new_v4().simple(), fmt));
+    let loop_n = edit.loop_count.clamp(1, 10);
+    let seg_dur = (edit.trimmed_duration(src.duration) / edit.speed.clamp(0.25, 4.0) as f64).max(0.1);
     let total_dur = edit.output_duration(src.duration).max(0.1);
 
     // Optional text PNG temp file
     let mut temp_files: Vec<PathBuf> = Vec::new();
     let text_png = if let Some(ref tx) = edit.text_overlay {
-        if !tx.text.trim().is_empty() {
+        if !tx.text.trim().is_empty() && fmt != "mp3" {
             let p = out_dir.join(format!(".hustfy-txt-{}.png", Uuid::new_v4().simple()));
-            let (_, out_h) = edit.output_dims(src);
-            render_text_overlay_png(tx, out_h, &p)?;
+            let (out_w, out_h) = edit.output_dims(src);
+            render_text_overlay_png_ex(tx, out_w, out_h, &p)?;
             temp_files.push(p.clone());
             Some(p)
         } else {
@@ -1559,8 +1681,8 @@ pub fn export_video(
         None
     };
 
-    // Optional vidstab pass 1 (only when untrimmed so .trf frame indices match exactly; otherwise deshake fallback).
-    let stab_trf_name = if edit.stabilize && !edit.has_trim(src.duration) {
+    // Optional vidstab pass 1 (only when untrimmed & video output).
+    let stab_trf_name = if edit.stabilize && fmt != "mp3" && !edit.has_trim(src.duration) {
         let bare = format!(".hustfy-stab-{}.trf", Uuid::new_v4().simple());
         let trf_path = out_dir.join(&bare);
         let shakiness = (edit.stabilize_strength.clamp(0.1, 1.0) * 10.0)
@@ -1610,23 +1732,39 @@ pub fn export_video(
         None
     };
 
-    let fast = edit.can_fast_copy(src);
-    let hw_enc = if !fast && fmt != "webm" {
+    let fast = edit.can_fast_copy(src) && loop_n == 1;
+    let hw_enc = if !fast && !matches!(fmt.as_str(), "webm" | "gif" | "mp3") {
         probe_hw_h264_encoder(&ffmpeg)
     } else {
         None
     };
-    let stage = if fast { "Fast copy…" } else { "Exporting…" };
+    let stage = if fmt == "gif" {
+        "Exporting GIF…"
+    } else if fmt == "mp3" {
+        "Extracting MP3…"
+    } else if fast {
+        "Fast copy…"
+    } else {
+        "Exporting…"
+    };
+    let seg_path = if loop_n > 1 && fmt != "gif" {
+        let sp = out_dir.join(format!(".hustfy-seg-{}.{}", Uuid::new_v4().simple(), fmt));
+        temp_files.push(sp.clone());
+        sp
+    } else {
+        tmp_path.clone()
+    };
     let args = build_export_args(
         src,
         edit,
-        &tmp_path,
+        &seg_path,
         hw_enc,
         text_png.as_deref(),
         stab_trf_name.as_deref(),
     )?;
     let cwd = stab_trf_name.as_ref().map(|_| out_dir);
-    let res = run_ffmpeg_with_progress(&ffmpeg, &args, cwd, total_dur, core, session, stage, cancel);
+    let pass_dur = if seg_path != tmp_path { seg_dur } else { total_dur };
+    let res = run_ffmpeg_with_progress(&ffmpeg, &args, cwd, pass_dur, core, session, stage, cancel);
 
     match res {
         Ok(()) => {}
@@ -1638,11 +1776,11 @@ pub fn export_video(
             return Err(e);
         }
         Err(_gpu_err) if hw_enc.is_some() => {
-            let _ = std::fs::remove_file(&tmp_path);
+            let _ = std::fs::remove_file(&seg_path);
             let cpu_args = build_export_args(
                 src,
                 edit,
-                &tmp_path,
+                &seg_path,
                 None,
                 text_png.as_deref(),
                 stab_trf_name.as_deref(),
@@ -1651,7 +1789,7 @@ pub fn export_video(
                 &ffmpeg,
                 &cpu_args,
                 cwd,
-                total_dur,
+                pass_dur,
                 core,
                 session,
                 "Exporting (CPU)…",
@@ -1665,6 +1803,39 @@ pub fn export_video(
             }
         }
         Err(e) => {
+            let _ = std::fs::remove_file(&tmp_path);
+            for f in temp_files {
+                let _ = std::fs::remove_file(f);
+            }
+            return Err(e);
+        }
+    }
+
+    // Constant-RAM streaming loop via -stream_loop <N-1> -c copy!
+    if seg_path != tmp_path && loop_n > 1 {
+        let loop_args = vec![
+            "-y".into(),
+            "-hide_banner".into(),
+            "-loglevel".into(),
+            "error".into(),
+            "-stream_loop".into(),
+            (loop_n - 1).to_string(),
+            "-i".into(),
+            seg_path.to_string_lossy().to_string(),
+            "-c".into(),
+            "copy".into(),
+            tmp_path.to_string_lossy().to_string(),
+        ];
+        if let Err(e) = run_ffmpeg_with_progress(
+            &ffmpeg,
+            &loop_args,
+            None,
+            total_dur,
+            core,
+            session,
+            "Exporting…",
+            cancel,
+        ) {
             let _ = std::fs::remove_file(&tmp_path);
             for f in temp_files {
                 let _ = std::fs::remove_file(f);
@@ -2070,14 +2241,15 @@ mod tests {
         let mut e = base.clone();
         e.muted = true;
         let mute_out = run(&e, &src);
-        let mute_db = probe_mean_volume_db(&ffmpeg, &mute_out);
-        assert!(mute_db <= -60.0, "expected muted <= -60dB, got {}", mute_db);
+        let mute_p = probe_video(&mute_out).unwrap();
+        assert!(!mute_p.has_audio, "expected muted output to have no audio stream");
 
+        let src_db = probe_mean_volume_db(&ffmpeg, &src.path);
         let mut e = base.clone();
         e.volume = 1.8;
         let loud_out = run(&e, &src);
         let loud_db = probe_mean_volume_db(&ffmpeg, &loud_out);
-        assert!(loud_db > mute_db + 20.0, "expected louder audio: loud={} mute={}", loud_db, mute_db);
+        assert!(loud_db > src_db + 2.0, "expected louder audio: loud={} src={}", loud_db, src_db);
 
         // 10. Tool 7 — Speed (2.0x and 0.5x)
         let mut e = base.clone();
@@ -2209,5 +2381,134 @@ mod tests {
         e.speed = 2.0;
         let sp = probe_video(&run(&e, &ssrc)).unwrap();
         assert!((0.25..=0.60).contains(&sp.duration), "silent dur={}", sp.duration);
+    }
+
+    #[test]
+    fn v230_boxblur_radii_and_preview_speed_and_cutout_zero() {
+        // 1. build_preview_args must place `-t` before `-i`.
+        let src_meta = dummy_src();
+        let mut edit = VideoEditState::new_for_source(&src_meta);
+        edit.speed = 2.0;
+        let args = build_preview_args(&src_meta, &edit, 0.0, true, 24).unwrap();
+        let v_t = args.v_args.iter().position(|a| a == "-t").unwrap();
+        let v_i = args.v_args.iter().position(|a| a == "-i").unwrap();
+        let a_t = args.a_args.iter().position(|a| a == "-t").unwrap();
+        let a_i = args.a_args.iter().position(|a| a == "-i").unwrap();
+        assert!(v_t < v_i, "video -t must precede -i: {:?}", args.v_args);
+        assert!(a_t < a_i, "audio -t must precede -i: {:?}", args.a_args);
+
+        // 2. CutOut covering entire clip (0s remaining) must return an error.
+        let Some(ffmpeg) = find_binary("ffmpeg") else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let in_mp4 = dir.path().join("blur_test.mp4");
+        let mut gen = Command::new(&ffmpeg);
+        #[cfg(windows)]
+        gen.creation_flags(CREATE_NO_WINDOW);
+        gen.args([
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=180x120:rate=24:duration=1.0",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+        ])
+        .arg(&in_mp4);
+        let gen_out = run_command_with_timeout(&mut gen, Duration::from_secs(20), "gen blur test").unwrap();
+        assert!(gen_out.status.success(), "gen failed");
+        let src = probe_video(&in_mp4).unwrap();
+
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let core = Arc::new(AppCore::load(tx));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut zero_cut = VideoEditState::new_for_source(&src);
+        zero_cut.trim_mode = TrimMode::CutOut;
+        zero_cut.trim_in = 0.0;
+        zero_cut.trim_out = src.duration;
+        assert!(
+            export_video(&core, 1, &src, &zero_cut, dir.path(), &cancel).is_err(),
+            "CutOut covering full clip must fail"
+        );
+
+        // 3. Live FFmpeg boxblur across tiny-to-medium box pixel sizes [4..64] must never error.
+        for px in [4u32, 8, 12, 16, 20, 24, 28, 32, 64] {
+            let blurs = [BlurRegion {
+                x: 0.1,
+                y: 0.1,
+                w: (px as f32 / src.width as f32).clamp(0.02, 1.0),
+                h: (px as f32 / src.height as f32).clamp(0.02, 1.0),
+                delogo: false,
+            }];
+            let fc = build_blur_graph_segment("0:v", "vout", src.width, src.height, &blurs, "t").join(";");
+            let mut cmd = Command::new(&ffmpeg);
+            #[cfg(windows)]
+            cmd.creation_flags(CREATE_NO_WINDOW);
+            let out_f = dir.path().join(format!("blur_{}.mp4", px));
+            cmd.args([
+                "-y",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-i",
+            ])
+            .arg(&in_mp4)
+            .args(["-filter_complex", &fc, "-map", "[vout]", "-c:v", "libx264", "-pix_fmt", "yuv420p"])
+            .arg(&out_f);
+            let res = run_command_with_timeout(&mut cmd, Duration::from_secs(20), "boxblur test").unwrap();
+            assert!(
+                res.status.success(),
+                "boxblur failed for px={} fc={}: {}",
+                px,
+                fc,
+                String::from_utf8_lossy(&res.stderr)
+            );
+        }
+
+        // 4. GIF & MP3 quick export must succeed (never fail with "Unsupported export format").
+        let av_mp4 = dir.path().join("av_test.mp4");
+        let mut gen_av = Command::new(&ffmpeg);
+        #[cfg(windows)]
+        gen_av.creation_flags(CREATE_NO_WINDOW);
+        gen_av
+            .args([
+                "-y",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=size=160x120:rate=15:duration=1.0",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:duration=1.0",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-shortest",
+            ])
+            .arg(&av_mp4);
+        assert!(run_command_with_timeout(&mut gen_av, Duration::from_secs(20), "gen av test").unwrap().status.success());
+        let av_src = probe_video(&av_mp4).unwrap();
+        for fmt in ["gif", "mp3"] {
+            let mut qe = VideoEditState::new_for_source(&av_src);
+            qe.format = fmt.into();
+            let qout = export_video(&core, 9, &av_src, &qe, dir.path(), &cancel).unwrap();
+            assert_eq!(qout.extension().and_then(|x| x.to_str()), Some(fmt));
+            assert!(std::fs::metadata(&qout).unwrap().len() > 0);
+        }
+        // Full-clip CutOut must display 0.0s, not 0.1s.
+        assert!(zero_cut.trimmed_duration(src.duration) < 0.05);
     }
 }

@@ -753,10 +753,16 @@ const KNOWN_SITE_AUTHS: &[(&str, &str, &[&str], &[&str])] = &[
         &["sessionid", "sid_tt", "sessionid_ss"],
     ),
     (
-        "youtube",
-        "YouTube",
-        &["youtube.com", "accounts.google.com", "google.com"],
-        &["LOGIN_INFO", "SAPISID", "__Secure-3PAPISID"],
+        "google",
+        "Google (YouTube & Drive)",
+        &[
+            "youtube.com",
+            "drive.google.com",
+            "docs.google.com",
+            "accounts.google.com",
+            "google.com",
+        ],
+        &["LOGIN_INFO", "SID", "__Secure-3PSID", "SAPISID", "__Secure-3PAPISID"],
     ),
     ("instagram", "Instagram", &["instagram.com"], &["sessionid"]),
     (
@@ -766,10 +772,23 @@ const KNOWN_SITE_AUTHS: &[(&str, &str, &[&str], &[&str])] = &[
         &["reddit_session", "token_v2"],
     ),
     (
-        "gdrive",
-        "Google Drive",
-        &["drive.google.com", "docs.google.com", "google.com"],
-        &["SID", "__Secure-3PSID", "SAPISID"],
+        "onedrive",
+        "OneDrive",
+        &[
+            "onedrive.live.com",
+            "1drv.ms",
+            "sharepoint.com",
+            "live.com",
+            "microsoftonline.com",
+        ],
+        &[
+            "FedAuth",
+            "rtFa",
+            "WLSSC",
+            "__Host-MSAAUTH",
+            "RPSSecAuth",
+            "NAP",
+        ],
     ),
 ];
 
@@ -800,8 +819,6 @@ const IGNORED_COOKIE_DOMAINS: &[&str] = &[
     "stripe.com",
     "appleid.apple.com",
     "apple.com",
-    "microsoftonline.com",
-    "live.com",
     "bing.com",
     "yahoo.com",
     "youtu.be",
@@ -867,8 +884,14 @@ pub fn list_signed_in_sites_from_cookies(
 
     for &(key, label, domains, auth_names) in KNOWN_SITE_AUTHS {
         let matched = match key {
-            "youtube" => has_cookie("youtube.com", auth_names),
-            "gdrive" => has_drive_domain && (has_cookie("google.com", auth_names) || has_cookie("drive.google.com", auth_names)),
+            "google" => {
+                has_cookie("youtube.com", &["LOGIN_INFO", "SAPISID", "__Secure-3PAPISID"])
+                    || (has_drive_domain
+                        && (has_cookie("google.com", &["SID", "__Secure-3PSID", "SAPISID"])
+                            || has_cookie("drive.google.com", &["SID", "__Secure-3PSID", "SAPISID"])))
+                    || has_cookie("google.com", &["SAPISID", "__Secure-3PAPISID"])
+            }
+            "onedrive" => domains.iter().any(|d| has_cookie(d, auth_names)),
             _ => domains.iter().any(|d| has_cookie(d, auth_names)),
         };
         if matched {
@@ -1043,6 +1066,19 @@ pub fn has_auth_cookie_in_header(url: &str, cookie_header: &str) -> bool {
             "__Secure-3PSID",
             "LOGIN_INFO",
         ])
+    } else if domain_matches_suffix(&host, "onedrive.live.com")
+        || domain_matches_suffix(&host, "1drv.ms")
+        || domain_matches_suffix(&host, "sharepoint.com")
+        || domain_matches_suffix(&host, "live.com")
+    {
+        has_non_empty(&[
+            "FedAuth",
+            "rtFa",
+            "WLSSC",
+            "__Host-MSAAUTH",
+            "RPSSecAuth",
+            "NAP",
+        ])
     } else {
         !cookie_header.trim().is_empty()
     }
@@ -1109,6 +1145,14 @@ pub fn site_display_name(raw_url: &str) -> String {
     }
 }
 
+pub fn error_needs_signin(err: &str) -> bool {
+    let low = err.to_ascii_lowercase();
+    low.contains("requires sign-in")
+        || low.contains("requires signing in")
+        || low.contains("yêu cầu đăng nhập")
+        || low.contains("cần đăng nhập lại")
+}
+
 pub fn signin_required_message(url: &str, expired: bool) -> String {
     let site = site_display_name(url);
     if expired {
@@ -1151,6 +1195,8 @@ pub fn signin_url_for_link(raw_url: &str) -> String {
     {
         "https://accounts.google.com/ServiceLogin?service=wise&continue=https://drive.google.com/"
             .into()
+    } else if host == "onedrive.live.com" || host == "1drv.ms" || host.ends_with(".sharepoint.com") {
+        "https://login.live.com/login.srf?wa=wsignin1.0&rpsnv=13&wreply=https%3A%2F%2Fonedrive.live.com%2F".into()
     } else if host == "reddit.com" || host.ends_with(".reddit.com") {
         "https://www.reddit.com/login/".into()
     } else {
@@ -3485,6 +3531,17 @@ pub async fn start_download_from_preview(
     playlist: bool,
     threads: u8,
 ) -> Result<DownloadItem, String> {
+    start_download_from_preview_with_skip(core, preview, format, playlist, threads, Vec::new()).await
+}
+
+pub async fn start_download_from_preview_with_skip(
+    core: Arc<AppCore>,
+    preview: LinkPreview,
+    format: String,
+    playlist: bool,
+    threads: u8,
+    pre_done_indices: Vec<usize>,
+) -> Result<DownloadItem, String> {
     if has_active_download_for_url(&core, &preview.url) {
         return Err("This link is already downloading.".into());
     }
@@ -3571,6 +3628,18 @@ pub async fn start_download_from_preview(
             },
             stage: None,
         };
+        if !pre_done_indices.is_empty() {
+            crate::state::lock_unpoison(&core.dl_runtime).insert(
+                id.clone(),
+                DownloadRuntime {
+                    part_path: PathBuf::new(),
+                    chunks: None,
+                    etag: None,
+                    last_modified: None,
+                    gallery_done: pre_done_indices,
+                },
+            );
+        }
         let rx = if can_start {
             Some(insert_cancel_entry(&core.dl_cancels, id.clone()))
         } else {
@@ -3713,6 +3782,69 @@ pub fn decide_engine_from_probe(
     Ok("yt-dlp")
 }
 
+/// Strips the per-video ` (~142 MB)` size estimate so saved quality preferences
+/// match across videos and container switches.
+pub fn normalize_quality_pref(label: &str) -> String {
+    match label.find(" (~") {
+        Some(idx) => label[..idx].trim().to_string(),
+        None => label.trim().to_string(),
+    }
+}
+
+/// Finds the best matching quality option in `opts` for a saved preference string.
+pub fn match_quality_pref(opts: &[String], saved: &str) -> Option<String> {
+    if opts.is_empty() {
+        return None;
+    }
+    let want = normalize_quality_pref(saved);
+    if want.is_empty() {
+        return None;
+    }
+    // 1) Exact match (ignoring size suffix)
+    if let Some(m) = opts.iter().find(|o| normalize_quality_pref(o).eq_ignore_ascii_case(&want)) {
+        return Some(m.clone());
+    }
+    // 2) Match height (e.g. "1080p60" matches "1080p (~42 MB)" or highest <= wanted height)
+    let parse_h = |s: &str| -> Option<u32> {
+        let base = normalize_quality_pref(s);
+        let digits: String = base.chars().take_while(|c| c.is_ascii_digit()).collect();
+        digits.parse::<u32>().ok().filter(|&h| h >= 144)
+    };
+    if let Some(want_h) = parse_h(&want) {
+        if let Some(m) = opts.iter().find(|o| parse_h(o) == Some(want_h)) {
+            return Some(m.clone());
+        }
+        if let Some(m) = opts
+            .iter()
+            .filter_map(|o| parse_h(o).filter(|&h| h <= want_h).map(|h| (h, o)))
+            .max_by_key(|(h, _)| *h)
+            .map(|(_, o)| o.clone())
+        {
+            return Some(m);
+        }
+    }
+    None
+}
+
+/// Removes raw query-string URLs (signed CDN tokens) from error messages before surfacing to UI.
+fn strip_url_tokens(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for word in raw.split_whitespace() {
+        if word.contains("http://") || word.contains("https://") {
+            if let Some(q) = word.find('?') {
+                out.push_str(&word[..q]);
+                out.push_str("?...");
+            } else {
+                out.push_str(word);
+            }
+        } else {
+            out.push_str(word);
+        }
+        out.push(' ');
+    }
+    out.trim_end().to_string()
+}
+
 pub fn classify_ytdlp_error_for_url(
     url: &str,
     raw: &str,
@@ -3751,7 +3883,7 @@ pub fn classify_ytdlp_error_for_url(
     if raw.trim().is_empty() {
         "yt-dlp download failed".into()
     } else {
-        raw.to_string()
+        strip_url_tokens(raw)
     }
 }
 
@@ -3967,9 +4099,11 @@ fn is_ytdlp_temp_track(name_lower: &str, stem_lower: Option<&str>) -> bool {
             return false;
         }
     }
-    if name_lower.contains(".part") || name_lower.ends_with(".ytdl") {
+    if name_lower.contains(".part") || name_lower.ends_with(".ytdl") || name_lower.contains(".temp.") {
         return true;
     }
+    // Only match yt-dlp sidecar extensions when there is a format/lang middle tag (e.g. `video.en.vtt` or `video.f137.mp4`),
+    // never bare `<stem>.jpg` / `<stem>.png` / `<stem>.srt` that may be an unrelated user file in the same folder.
     // Match only penultimate yt-dlp intermediate tracks like `video.f137.mp4` or `video.f251.webm`.
     let mut parts = name_lower.rsplit('.');
     let Some(ext) = parts.next() else {
@@ -4480,6 +4614,7 @@ pub async fn launch_signin_window(
     target_url: String,
     dark: bool,
     owner_hwnd: u64,
+    lang: String,
     mut cancel_rx: watch::Receiver<bool>,
 ) -> Result<SignInOutcome, String> {
     let exe = std::env::current_exe()
@@ -4490,6 +4625,9 @@ pub async fn launch_signin_window(
     fs::create_dir_all(&profile_dir)
         .map_err(|e| format!("Failed to prepare sign-in profile: {}", e))?;
     let start_url = signin_url_for_link(&target_url);
+    if start_url.is_empty() {
+        return Err("Invalid sign-in URL.".into());
+    }
     let site_name = site_display_name(&target_url);
 
     let mut cmd = Command::new(&exe);
@@ -4501,6 +4639,7 @@ pub async fn launch_signin_window(
         .arg(owner_hwnd.to_string())
         .arg(&site_name)
         .arg(&clear_domains_path)
+        .arg(&lang)
         .kill_on_drop(true)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
@@ -5296,11 +5435,11 @@ async fn run_ytdlp_download_inner(
         cmd.arg("--yes-playlist")
             .arg("--ignore-errors")
             .arg("-o")
-            .arg("%(playlist_title,channel|Playlist).60s/%(playlist_index&{} - |)s%(title).100s [%(id)s].%(ext)s");
+            .arg("%(playlist_title,channel|Playlist).40s/%(playlist_index&{} - |)s%(title).72s [%(id)s].%(ext)s");
     } else {
         cmd.arg("--no-playlist")
             .arg("-o")
-            .arg("%(title).100s [%(id)s].%(ext)s");
+            .arg("%(title).88s [%(id)s].%(ext)s");
     }
 
     if let Some(ref ff) = ffmpeg_path {
@@ -5488,10 +5627,26 @@ async fn run_ytdlp_download_inner(
                         break;
                     }
                 }
-                read_res = reader.read_until(b'\n', &mut buf) => {
+                read_res = tokio::time::timeout(Duration::from_secs(8), reader.read_until(b'\n', &mut buf)) => {
                     match read_res {
-                        Ok(0) | Err(_) => break,
-                        Ok(_) => {
+                        Err(_) => {
+                            update_item_and_emit(app, downloads, &item.id, |d| {
+                                let in_post = d.stage.as_deref().is_some_and(|st| {
+                                    let sl = st.to_ascii_lowercase();
+                                    sl.contains("merging")
+                                        || sl.contains("extracting")
+                                        || sl.contains("converting")
+                                        || sl.contains("embedding")
+                                });
+                                if !in_post && (d.speed_bps > 0.0 || d.stage.is_none()) {
+                                    d.speed_bps = 0.0;
+                                    d.stage = Some("Waiting for network...".into());
+                                }
+                            });
+                            continue;
+                        }
+                        Ok(Ok(0)) | Ok(Err(_)) => break,
+                        Ok(Ok(_)) => {
                             let line = decode_lossy_line(&buf);
                             if let Some(item_rest) = line.strip_prefix("HUSTFY_ITEM|") {
                                 let parts: Vec<&str> = item_rest.split('|').collect();
@@ -5641,6 +5796,9 @@ async fn run_ytdlp_download_inner(
                                     };
                                     if dl > 0 || total > 0 || pct.is_some() {
                                         update_item_and_emit(app, downloads, &item.id, |d| {
+                                            if d.stage.as_deref() == Some("Waiting for network...") {
+                                                d.stage = playlist_stage_prefix.clone();
+                                            }
                                             if let Some(p) = pct {
                                                 d.progress = p;
                                             } else if d.progress >= 99.9 && total == 0 {
@@ -6275,34 +6433,54 @@ async fn run_gallery_download(
             d.stage = Some(stage_label);
         });
 
-        let req = apply_extra_headers(
-            core.download_client
-                .get(&img.url)
-                .header(ACCEPT_ENCODING, "identity")
-                .timeout(Duration::from_secs(60)),
-            &img.url,
-            img.referer.as_deref(),
-        );
-        let send_res = tokio::select! {
-            _ = cancel_rx.changed() => {
-                if *cancel_rx.borrow() || !is_download_present(downloads, &item.id) {
-                    cancelled = true;
-                    break;
+        let mut attempt = 0u32;
+        let resp = loop {
+            let req = apply_extra_headers(
+                core.download_client
+                    .get(&img.url)
+                    .header(ACCEPT_ENCODING, "identity")
+                    .timeout(Duration::from_secs(60)),
+                &img.url,
+                img.referer.as_deref(),
+            );
+            let send_res = tokio::select! {
+                _ = cancel_rx.changed() => {
+                    if *cancel_rx.borrow() || !is_download_present(downloads, &item.id) {
+                        cancelled = true;
+                        break None;
+                    }
+                    continue;
                 }
-                continue;
+                r = req.send() => r,
+            };
+            match send_res {
+                Ok(r) if r.status().is_success() => break Some(r),
+                Ok(r) if r.status().is_server_error() || r.status() == reqwest::StatusCode::TOO_MANY_REQUESTS => {
+                    if attempt < 2 {
+                        attempt += 1;
+                        tokio::time::sleep(Duration::from_millis(600 * attempt as u64)).await;
+                        continue;
+                    }
+                    last_err = Some(format!("Image {} failed (HTTP {})", idx + 1, r.status().as_u16()));
+                    break None;
+                }
+                Ok(r) => {
+                    last_err = Some(format!("Image {} failed (HTTP {})", idx + 1, r.status().as_u16()));
+                    break None;
+                }
+                Err(_) => {
+                    if attempt < 2 {
+                        attempt += 1;
+                        tokio::time::sleep(Duration::from_millis(600 * attempt as u64)).await;
+                        continue;
+                    }
+                    last_err = Some(format!("Network error downloading image {}.", idx + 1));
+                    break None;
+                }
             }
-            r = req.send() => r,
         };
-        let resp = match send_res {
-            Ok(r) if r.status().is_success() => r,
-            Ok(r) => {
-                last_err = Some(format!("Image {} failed: HTTP {}", idx + 1, r.status()));
-                break;
-            }
-            Err(e) => {
-                last_err = Some(format!("Image {} failed: {}", idx + 1, e));
-                break;
-            }
+        let Some(resp) = resp else {
+            break;
         };
         let resp_ct = resp
             .headers()
@@ -6476,6 +6654,7 @@ async fn run_gallery_download(
                 d.file_path = fp.to_string_lossy().to_string();
             }
         });
+        persist_downloads(core);
     }
 
     if !remove_cancel_if_gen(cancels, &item.id, run_gen) || !is_download_present(downloads, &item.id) {
@@ -6677,6 +6856,7 @@ async fn run_ugoira_download(
                             dl_err = Some(e.to_string());
                             break;
                         }
+                        throttle_http_bytes(bytes.len()).await;
                         dl_bytes += bytes.len() as u64;
                         if last_emit.elapsed() >= Duration::from_millis(200) {
                             let dt = last_emit.elapsed().as_secs_f64().max(0.001);
@@ -11786,5 +11966,30 @@ mod tests {
                 allowed
             );
         }
+    }
+
+    #[test]
+    fn v230_unified_google_onedrive_and_quality_pref() {
+        assert!(signin_url_for_link("https://www.youtube.com/watch?v=dQw4w9WgXcQ").contains("accounts.google.com"));
+        assert!(signin_url_for_link("https://drive.google.com/file/d/abc/view").contains("accounts.google.com"));
+        assert!(signin_url_for_link("https://1drv.ms/u/s!abc").contains("login.live.com"));
+        assert!(signin_url_for_link("https://onedrive.live.com/?id=abc").contains("login.live.com"));
+        assert!(KNOWN_SITE_AUTHS.iter().any(|(k, lbl, _, _)| *k == "google" && lbl.contains("YouTube") && lbl.contains("Drive")));
+        assert!(KNOWN_SITE_AUTHS.iter().any(|(k, _, _, _)| *k == "onedrive"));
+
+        let opts = vec![
+            "Best".to_string(),
+            "1080p (~120 MB)".to_string(),
+            "720p (~60 MB)".to_string(),
+        ];
+        assert_eq!(normalize_quality_pref("1080p (~120 MB)"), "1080p");
+        assert_eq!(
+            match_quality_pref(&opts, "1080p (~999 MB)"),
+            Some("1080p (~120 MB)".to_string())
+        );
+        assert_eq!(
+            match_quality_pref(&opts, "720p"),
+            Some("720p (~60 MB)".to_string())
+        );
     }
 }

@@ -304,7 +304,7 @@ pub fn list_windows_ocr_languages() -> Vec<(String, String)> {
     use windows::Media::Ocr::OcrEngine;
     ensure_winrt_init();
     let Ok(langs) = OcrEngine::AvailableRecognizerLanguages() else {
-        return vec![("en-US".into(), "English (United States)".into())];
+        return Vec::new();
     };
     let mut out = Vec::new();
     let count = langs.Size().unwrap_or(0);
@@ -320,11 +320,7 @@ pub fn list_windows_ocr_languages() -> Vec<(String, String)> {
             }
         }
     }
-    if out.is_empty() {
-        vec![("en-US".into(), "English (United States)".into())]
-    } else {
-        out
-    }
+    out
 }
 
 #[cfg(not(windows))]

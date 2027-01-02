@@ -40,7 +40,9 @@ use std::os::windows::process::CommandExt;
 
 static CONV_PRESET: OnceLock<Mutex<String>> = OnceLock::new();
 static CONV_HW_ACCEL: AtomicBool = AtomicBool::new(false);
-static HW_H264_ENCODER: OnceLock<Option<&'static str>> = OnceLock::new();
+type HwEncoderCache = Option<(PathBuf, Option<&'static str>)>;
+static HW_H264_CACHE: std::sync::LazyLock<Mutex<HwEncoderCache>> =
+    std::sync::LazyLock::new(|| Mutex::new(None));
 
 pub fn sync_converter_settings(preset: &str, hw_accel: bool) {
     let norm = match preset {
@@ -59,32 +61,78 @@ fn current_conv_preset() -> String {
         .unwrap_or_else(|| "lossless".into())
 }
 
+fn push_ff_image_input(cmd: &mut std::process::Command, src: &Path) {
+    cmd.arg("-y");
+    let ext = src
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let has_pct = src
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.contains('%'));
+    if has_pct && matches!(ext.as_str(), "jpg" | "jpeg" | "png" | "bmp" | "tif" | "tiff" | "tga") {
+        cmd.args(["-f", "image2", "-pattern_type", "none"]);
+    }
+    cmd.arg("-i").arg(src);
+}
+
 fn preset_params(preset: &str) -> (&'static str, &'static str, &'static str, u8) {
     match preset {
-        "small" => ("26", "fast", "128k", 75),
-        "balanced" => ("22", "medium", "192k", 86),
+        "small" => ("28", "fast", "128k", 70),
+        "balanced" => ("23", "medium", "192k", 82),
         _ => ("18", "medium", "320k", 95),
     }
 }
 
-fn probe_hw_h264_encoder(bin: &Path) -> Option<&'static str> {
-    *HW_H264_ENCODER.get_or_init(|| {
+/// Real 1-frame null test encode for hardware H.264 encoders (nvenc -> qsv -> amf).
+/// Never relies on `ffmpeg -encoders` text output alone because Gyan.dev builds compile all three.
+pub fn probe_hw_h264_encoder(bin: &Path) -> Option<&'static str> {
+    {
+        let guard = crate::state::lock_unpoison(&HW_H264_CACHE);
+        if let Some((ref cached_bin, enc)) = *guard {
+            if cached_bin == bin {
+                return enc;
+            }
+        }
+    }
+    let mut found = None;
+    for candidate in ["h264_nvenc", "h264_qsv", "h264_amf"] {
         let mut cmd = std::process::Command::new(bin);
         #[cfg(windows)]
         cmd.creation_flags(CREATE_NO_WINDOW);
-        cmd.args(["-hide_banner", "-encoders"]);
-        let out = crate::state::run_command_with_timeout_cancel(
+        cmd.args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=black:s=256x256:d=0.04",
+            "-frames:v",
+            "1",
+            "-c:v",
+            candidate,
+            "-f",
+            "null",
+            "-",
+        ]);
+        if let Ok(out) = crate::state::run_command_with_timeout_cancel(
             &mut cmd,
-            Duration::from_secs(5),
-            "FFmpeg encoders probe",
+            Duration::from_secs(4),
+            "HW encoder probe",
             None,
-        )
-        .ok()?;
-        let txt = String::from_utf8_lossy(&out.stdout);
-        ["h264_nvenc", "h264_qsv", "h264_amf"]
-            .into_iter()
-            .find(|&candidate| txt.contains(candidate))
-    })
+        ) {
+            if out.status.success() {
+                found = Some(candidate);
+                break;
+            }
+        }
+    }
+    let mut guard = crate::state::lock_unpoison(&HW_H264_CACHE);
+    *guard = Some((bin.to_path_buf(), found));
+    found
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -141,6 +189,8 @@ pub struct ConverterJob {
     pub svg_detail: Option<u8>,
     #[serde(default)]
     pub ico_web_pack: bool,
+    #[serde(default)]
+    pub output_size_bytes: Option<u64>,
 }
 
 static OFFICE_COM_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
@@ -347,6 +397,7 @@ pub fn invalidate_engines_cache() {
     if let Some(m) = ENGINES_CACHE.get() {
         *m.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
+    *crate::state::lock_unpoison(&HW_H264_CACHE) = None;
 }
 
 fn detect_engines_cached_pair() -> (Vec<EngineStatus>, OfficeApps) {
@@ -962,10 +1013,21 @@ pub fn get_targets_for_ext(from_ext: &str) -> Vec<String> {
         "txt" => &["pdf", "docx", "md", "html", "rtf", "json"],
         _ => &["txt", "pdf"],
     };
-    list.iter()
+    let mut out: Vec<String> = list
+        .iter()
         .filter(|t| **t != from_ext)
         .map(|s| s.to_string())
-        .collect()
+        .collect();
+    // Append same-format target at the end so users can re-encode/compress in-place (e.g. MP4->MP4)
+    // without changing the default target (first element).
+    if matches!(
+        from_ext,
+        "mp4" | "mkv" | "mov" | "webm" | "jpg" | "png" | "webp" | "mp3" | "m4a"
+    ) && !out.iter().any(|t| t == from_ext)
+    {
+        out.push(from_ext.to_string());
+    }
+    out
 }
 
 pub fn resolve_engine(from_ext: &str, to_ext: &str) -> &'static str {
@@ -1159,6 +1221,7 @@ fn build_job(path: &Path, statuses: &[EngineStatus], office: &OfficeApps) -> Opt
         svg_preset: None,
         svg_detail: None,
         ico_web_pack: false,
+        output_size_bytes: None,
     })
 }
 
@@ -1234,8 +1297,12 @@ fn collect_supported_files_report(
                 continue;
             }
             collect_supported_files_report(&p, depth + 1, out, limit, skipped_unsupported, hit_cap);
-        } else if p.is_file() && category_for_ext(&normalize_ext(&p)) != "Other" {
-            out.push(p);
+        } else if p.is_file() {
+            if category_for_ext(&normalize_ext(&p)) != "Other" {
+                out.push(p);
+            } else {
+                *skipped_unsupported += 1;
+            }
         }
     }
 }
@@ -1569,6 +1636,7 @@ pub fn uninstall_tool_local(app_data_dir: &Path, name: &str) -> Result<String, S
             }
         }
     }
+    invalidate_engines_cache();
     Ok(format!("Uninstalled {}.", name))
 }
 
@@ -1698,6 +1766,7 @@ fn spawn_job_inner(
                 match final_result {
                     Ok((out, note)) => {
                         job.status = "done".into();
+                        job.output_size_bytes = fs::metadata(&out).ok().map(|m| m.len());
                         job.output_path = out.to_string_lossy().to_string();
                         job.quality_note = Some(note);
                         job.error = None;
@@ -2149,14 +2218,17 @@ fn convert_image_native_cancel(
                 };
                 let preset_name = current_conv_preset();
                 let (_, _, _, q_num) = preset_params(&preset_name);
-                let q_str = q_num.min(90).to_string();
                 let mut cmd = std::process::Command::new(&ff);
                 #[cfg(windows)]
                 cmd.creation_flags(CREATE_NO_WINDOW);
-                cmd.args(["-y", "-i"])
-                    .arg(&input_for_ff)
-                    .args(["-frames:v", "1", "-c:v", "libwebp", "-lossless", "0", "-quality", &q_str])
-                    .arg(dst);
+                push_ff_image_input(&mut cmd, &input_for_ff);
+                if preset_name == "lossless" {
+                    cmd.args(["-frames:v", "1", "-c:v", "libwebp", "-lossless", "1"]);
+                } else {
+                    let q_str = q_num.to_string();
+                    cmd.args(["-frames:v", "1", "-c:v", "libwebp", "-lossless", "0", "-quality", &q_str]);
+                }
+                cmd.arg(dst);
                 let out_res = crate::state::run_command_with_timeout_cancel(
                     &mut cmd,
                     Duration::from_secs(60),
@@ -2169,7 +2241,11 @@ fn convert_image_native_cancel(
                         return Err(e);
                     }
                     Ok(o) if o.status.success() && file_non_empty(dst) => {
-                        return Ok(format!("WebP Q{} (photo)", q_str));
+                        return Ok(if preset_name == "lossless" {
+                            "Lossless WebP".into()
+                        } else {
+                            format!("WebP Q{} (photo)", q_num)
+                        });
                     }
                     _ => {
                         let _ = fs::remove_file(dst);
@@ -2278,6 +2354,30 @@ fn convert_image_native_cancel(
                     } else {
                         anim_fallback_note = Some("Static frame 1 (FFmpeg missing)");
                     }
+                }
+            }
+            let preset_name = current_conv_preset();
+            let (_, _, _, q_num) = preset_params(&preset_name);
+            if preset_name != "lossless" {
+                if let Some(ff) = find_binary("ffmpeg") {
+                    let q_str = q_num.to_string();
+                    let mut cmd = std::process::Command::new(&ff);
+                    #[cfg(windows)]
+                    cmd.creation_flags(CREATE_NO_WINDOW);
+                    push_ff_image_input(&mut cmd, src);
+                    cmd.args(["-frames:v", "1", "-c:v", "libwebp", "-lossless", "0", "-quality", &q_str])
+                        .arg(dst);
+                    if let Ok(o) = crate::state::run_command_with_timeout_cancel(
+                        &mut cmd,
+                        Duration::from_secs(60),
+                        "FFmpeg WebP",
+                        cancel,
+                    ) {
+                        if o.status.success() && file_non_empty(dst) {
+                            return Ok(format!("WebP Q{}", q_num));
+                        }
+                    }
+                    let _ = fs::remove_file(dst);
                 }
             }
             write_lossless_webp(&img, dst)?;
@@ -5560,9 +5660,23 @@ pub fn convert_ffmpeg(
     let duration_secs = probe.duration_secs;
     let is_hdr_10 = probe.is_10bit_or_hdr();
     let audio_has_cover = probe.has_attached_pic && probe.video_codecs.is_empty();
+    let preset_name = current_conv_preset();
+    let (crf_val, enc_preset, aac_br, _) = preset_params(&preset_name);
+    let force_reencode = preset_name != "lossless";
+    if probed_ok
+        && matches!(target_ext, "wav" | "flac" | "m4a" | "aac" | "mp3" | "opus" | "ogg")
+        && probe.audio_codecs.is_empty()
+    {
+        return Err("This video has no audio track.".into());
+    }
+    if probed_ok && target_ext == "gif" && probe.video_codecs.is_empty() {
+        return Err("This file has no video track.".into());
+    }
     match target_ext {
         "mp4" | "mov" | "mkv" | "m4v" | "ts" | "webm" | "avi" => {
-            let skip_remux = if probed_ok {
+            let skip_remux = if force_reencode {
+                true
+            } else if probed_ok {
                 !probe.remux_compatible(target_ext)
             } else {
                 // Without ffprobe, be conservative for webm/avi -> mp4/mov/m4v.
@@ -5649,8 +5763,6 @@ pub fn convert_ffmpeg(
             }
 
             let scale_vf = scale_vf_with_color(&probe);
-            let preset_name = current_conv_preset();
-            let (crf_val, enc_preset, aac_br, _) = preset_params(&preset_name);
             let hw_enc = if CONV_HW_ACCEL.load(Ordering::Acquire) && !is_hdr_10 {
                 probe_hw_h264_encoder(bin)
             } else {
@@ -5698,9 +5810,9 @@ pub fn convert_ffmpeg(
                             "yuv420p",
                         ]);
                         match hw {
-                            "h264_nvenc" => c.args(["-cq", crf_val, "-preset", "p4"]),
+                            "h264_nvenc" => c.args(["-rc", "vbr", "-cq", crf_val, "-b:v", "0", "-preset", "p4"]),
                             "h264_qsv" => c.args(["-global_quality", crf_val]),
-                            _ => c.args(["-qp_i", crf_val, "-qp_p", crf_val]),
+                            _ => c.args(["-rc", "cqp", "-qp_i", crf_val, "-qp_p", crf_val]),
                         };
                         push_color_metadata(&mut c, &probe);
                         c.args(["-c:a", "aac", "-b:a", aac_br, "-movflags", "+faststart"]);
@@ -5779,7 +5891,7 @@ pub fn convert_ffmpeg(
                         AutoTranscode,
                         Drop,
                     }
-                    let build_mkv = |copy_audio: bool, sub_mode: MkvSubMode| {
+                    let build_mkv = |copy_audio: bool, sub_mode: MkvSubMode, use_hw: Option<&'static str>| {
                         let mut c = std::process::Command::new(bin);
                         c.arg("-y").arg("-i").arg(src);
                         if matches!(sub_mode, MkvSubMode::Drop) {
@@ -5799,6 +5911,13 @@ pub fn convert_ffmpeg(
                                 "-pix_fmt",
                                 "yuv420p10le",
                             ]);
+                        } else if let Some(hw) = use_hw {
+                            c.args(["-c:v", hw, "-pix_fmt", "yuv420p"]);
+                            match hw {
+                                "h264_nvenc" => c.args(["-rc", "vbr", "-cq", crf_val, "-b:v", "0", "-preset", "p4"]),
+                                "h264_qsv" => c.args(["-global_quality", crf_val]),
+                                _ => c.args(["-rc", "cqp", "-qp_i", crf_val, "-qp_p", crf_val]),
+                            };
                         } else {
                             c.args([
                                 "-c:v",
@@ -5812,7 +5931,7 @@ pub fn convert_ffmpeg(
                             ]);
                         }
                         push_color_metadata(&mut c, &probe);
-                        if copy_audio {
+                        if copy_audio && !force_reencode {
                             c.args(["-c:a", "copy"]);
                         } else {
                             c.args(["-c:a", "aac", "-b:a", aac_br]);
@@ -5848,8 +5967,23 @@ pub fn convert_ffmpeg(
                     } else {
                         format!("Re-encode (CRF {}, no subs)", crf_val)
                     };
+                    if let Some(hw) = hw_enc {
+                        match run_ffmpeg_with_progress(
+                            build_mkv(!force_reencode, sub_mode, Some(hw)),
+                            dst,
+                            duration_secs,
+                            cancel,
+                            on_progress,
+                        ) {
+                            Ok(()) => return Ok(format!("HW {} (Q{})", hw, crf_val)),
+                            Err(e) if e == "Cancelled" => return Err(e),
+                            Err(_) => {
+                                let _ = fs::remove_file(dst);
+                            }
+                        }
+                    }
                     match run_ffmpeg_with_progress(
-                        build_mkv(true, sub_mode),
+                        build_mkv(!force_reencode, sub_mode, None),
                         dst,
                         duration_secs,
                         cancel,
@@ -5861,8 +5995,21 @@ pub fn convert_ffmpeg(
                             let _ = fs::remove_file(dst);
                         }
                     }
+                    if force_reencode {
+                        if !has_any_subs {
+                            return Err("MKV encode failed".into());
+                        }
+                        return run_ffmpeg_with_progress(
+                            build_mkv(false, MkvSubMode::Drop, None),
+                            dst,
+                            duration_secs,
+                            cancel,
+                            on_progress,
+                        )
+                        .map(|_| mkv_note);
+                    }
                     match run_ffmpeg_with_progress(
-                        build_mkv(false, sub_mode),
+                        build_mkv(false, sub_mode, None),
                         dst,
                         duration_secs,
                         cancel,
@@ -5873,7 +6020,7 @@ pub fn convert_ffmpeg(
                         Err(_) => {
                             let _ = fs::remove_file(dst);
                             run_ffmpeg_with_progress(
-                                build_mkv(false, MkvSubMode::Drop),
+                                build_mkv(false, MkvSubMode::Drop, None),
                                 dst,
                                 duration_secs,
                                 cancel,
@@ -5885,66 +6032,71 @@ pub fn convert_ffmpeg(
                 }
                 "avi" => {
                     // AVI only plays reliably with MP3/AC3/PCM audio, never AAC/Opus.
+                    let mp3_q = match preset_name.as_str() {
+                        "small" => "5",
+                        "balanced" => "3",
+                        _ => "2",
+                    };
                     cmd.args([
                         "-vf",
                         "scale=trunc(iw/2)*2:trunc(ih/2)*2",
                         "-c:v",
                         "libx264",
                         "-crf",
-                        "18",
+                        crf_val,
                         "-preset",
-                        "medium",
+                        enc_preset,
                         "-pix_fmt",
                         "yuv420p",
                         "-c:a",
                         "libmp3lame",
                         "-q:a",
-                        "2",
+                        mp3_q,
                     ]);
-                    "HQ re-encode (MP3 audio)"
+                    "Re-encode (MP3 audio)"
                 }
                 "webm" => {
+                    let vp9_crf = match preset_name.as_str() {
+                        "small" => "36",
+                        "balanced" => "30",
+                        _ => "20",
+                    };
+                    let opus_br = match preset_name.as_str() {
+                        "small" => "96k",
+                        "balanced" => "128k",
+                        _ => "256k",
+                    };
                     let sp = color_setparams_parts(&probe);
                     if !sp.is_empty() {
                         cmd.args(["-vf", &format!("setparams={}", sp.join(":"))]);
                     }
-                    if is_hdr_10 {
-                        cmd.args([
-                            "-c:v",
-                            "libvpx-vp9",
-                            "-profile:v",
-                            "2",
-                            "-crf",
-                            "20",
-                            "-b:v",
-                            "0",
-                            "-deadline",
-                            "good",
-                            "-cpu-used",
-                            "2",
-                            "-pix_fmt",
-                            "yuv420p10le",
-                            "-row-mt",
-                            "1",
-                        ]);
+                    let has_alpha = probe.has_alpha_pix_fmt();
+                    let pix_fmt = if has_alpha {
+                        "yuva420p"
+                    } else if is_hdr_10 {
+                        "yuv420p10le"
                     } else {
-                        cmd.args([
-                            "-c:v",
-                            "libvpx-vp9",
-                            "-crf",
-                            "20",
-                            "-b:v",
-                            "0",
-                            "-deadline",
-                            "good",
-                            "-cpu-used",
-                            "2",
-                            "-pix_fmt",
-                            "yuv420p",
-                            "-row-mt",
-                            "1",
-                        ]);
+                        "yuv420p"
+                    };
+                    if is_hdr_10 && !has_alpha {
+                        cmd.args(["-profile:v", "2"]);
                     }
+                    cmd.args([
+                        "-c:v",
+                        "libvpx-vp9",
+                        "-crf",
+                        vp9_crf,
+                        "-b:v",
+                        "0",
+                        "-deadline",
+                        "good",
+                        "-cpu-used",
+                        "2",
+                        "-pix_fmt",
+                        pix_fmt,
+                        "-row-mt",
+                        "1",
+                    ]);
                     push_color_metadata(&mut cmd, &probe);
                     cmd.args([
                         "-af",
@@ -5952,12 +6104,14 @@ pub fn convert_ffmpeg(
                         "-c:a",
                         "libopus",
                         "-b:a",
-                        "256k",
+                        opus_br,
                     ]);
-                    if is_hdr_10 {
+                    if has_alpha {
+                        "VP9/Opus (alpha)"
+                    } else if is_hdr_10 {
                         "HQ 10-bit VP9/Opus"
                     } else {
-                        "HQ re-encode (VP9/Opus)"
+                        "VP9/Opus re-encode"
                     }
                 }
                 _ => "HQ re-encode",
@@ -6010,9 +6164,7 @@ pub fn convert_ffmpeg(
             Ok("Lossless FLAC".into())
         }
         "m4a" | "aac" => {
-            let preset_name = current_conv_preset();
-            let (_, _, aac_br, _) = preset_params(&preset_name);
-            let can_copy = !probed_ok || probe.remux_compatible(target_ext);
+            let can_copy = !force_reencode && (!probed_ok || probe.remux_compatible(target_ext));
             if can_copy {
                 if target_ext == "m4a"
                     && audio_has_cover
@@ -6074,30 +6226,45 @@ pub fn convert_ffmpeg(
             Ok(format!("AAC {}", aac_br))
         }
         "mp3" => {
+            let mp3_q = match preset_name.as_str() {
+                "small" => "5",
+                "balanced" => "2",
+                _ => "0",
+            };
+            let mp3_note = match preset_name.as_str() {
+                "small" => "MP3 V5 (~130k)",
+                "balanced" => "MP3 V2 (~190k)",
+                _ => "MP3 V0 (~245-320k)",
+            };
             if audio_has_cover
                 && try_audio_with_cover(
                     bin,
                     src,
                     dst,
                     duration_secs,
-                    &["-c:a", "libmp3lame", "-q:a", "0"],
+                    &["-c:a", "libmp3lame", "-q:a", mp3_q],
                     true,
                     cancel,
                     on_progress,
                 )?
             {
-                return Ok("MP3 V0 (~245-320k, cover art)".into());
+                return Ok(format!("{} (cover art)", mp3_note));
             }
             let mut cmd = std::process::Command::new(bin);
             cmd.arg("-y")
                 .arg("-i")
                 .arg(src)
-                .args(["-vn", "-map_metadata", "0", "-c:a", "libmp3lame", "-q:a", "0"])
+                .args(["-vn", "-map_metadata", "0", "-c:a", "libmp3lame", "-q:a", mp3_q])
                 .arg(dst);
             run_ffmpeg_with_progress(cmd, dst, duration_secs, cancel, on_progress)?;
-            Ok("MP3 V0 (~245-320k)".into())
+            Ok(mp3_note.into())
         }
         "opus" => {
+            let opus_br = match preset_name.as_str() {
+                "small" => "96k",
+                "balanced" => "128k",
+                _ => "192k",
+            };
             let mut cmd = std::process::Command::new(bin);
             cmd.arg("-y")
                 .arg("-i")
@@ -6109,21 +6276,26 @@ pub fn convert_ffmpeg(
                     "-c:a",
                     "libopus",
                     "-b:a",
-                    "192k",
+                    opus_br,
                 ])
                 .arg(dst);
             run_ffmpeg_with_progress(cmd, dst, duration_secs, cancel, on_progress)?;
-            Ok("Opus 192k".into())
+            Ok(format!("Opus {}", opus_br))
         }
         "ogg" => {
+            let ogg_q = match preset_name.as_str() {
+                "small" => "3",
+                "balanced" => "5",
+                _ => "8",
+            };
             let mut cmd = std::process::Command::new(bin);
             cmd.arg("-y")
                 .arg("-i")
                 .arg(src)
-                .args(["-vn", "-c:a", "libvorbis", "-q:a", "8"])
+                .args(["-vn", "-c:a", "libvorbis", "-q:a", ogg_q])
                 .arg(dst);
             run_ffmpeg_with_progress(cmd, dst, duration_secs, cancel, on_progress)?;
-            Ok("Vorbis Q8".into())
+            Ok(format!("Vorbis Q{}", ogg_q))
         }
         "gif" => {
             let mut cmd = std::process::Command::new(bin);
@@ -6137,9 +6309,14 @@ pub fn convert_ffmpeg(
             Ok("HQ Palette GIF".into())
         }
         "avif" => {
+            let avif_crf = match preset_name.as_str() {
+                "small" => "34",
+                "balanced" => "28",
+                _ => "18",
+            };
             let has_alpha = probe.has_alpha_pix_fmt();
             let mut cmd = std::process::Command::new(bin);
-            cmd.arg("-y").arg("-i").arg(src);
+            push_ff_image_input(&mut cmd, src);
             if has_alpha {
                 // libaom-av1 drops yuva420p; encode color + alpha as dual AV1 streams, capped at 1 frame each.
                 cmd.args([
@@ -6156,7 +6333,7 @@ pub fn convert_ffmpeg(
                     "-c:v",
                     "libaom-av1",
                     "-crf",
-                    "18",
+                    avif_crf,
                     "-cpu-used",
                     "4",
                     "-still-picture",
@@ -6169,7 +6346,7 @@ pub fn convert_ffmpeg(
                     "-c:v",
                     "libaom-av1",
                     "-crf",
-                    "18",
+                    avif_crf,
                     "-cpu-used",
                     "4",
                     "-still-picture",
@@ -6180,11 +6357,16 @@ pub fn convert_ffmpeg(
             }
             cmd.arg(dst);
             run_ffmpeg_with_progress(cmd, dst, duration_secs, cancel, on_progress)?;
-            Ok(if has_alpha { "AVIF HQ (alpha)" } else { "AVIF HQ" }.into())
+            Ok(if has_alpha { "AVIF (alpha)" } else { "AVIF" }.into())
         }
         "jpg" | "jpeg" => {
+            let qv = match preset_name.as_str() {
+                "small" => "7",
+                "balanced" => "4",
+                _ => "2",
+            };
             let mut cmd = std::process::Command::new(bin);
-            cmd.arg("-y").arg("-i").arg(src);
+            push_ff_image_input(&mut cmd, src);
             if probe.has_alpha_pix_fmt() {
                 // Composite transparency onto white matte to match Rust Native image export.
                 cmd.args([
@@ -6192,33 +6374,43 @@ pub fn convert_ffmpeg(
                     "[0:v]format=rgba,split[fg][bg];[bg]drawbox=color=white@1:t=fill[w];[w][fg]overlay=format=auto",
                 ]);
             }
-            cmd.args(["-frames:v", "1", "-update", "1", "-q:v", "2"]).arg(dst);
+            cmd.args(["-frames:v", "1", "-update", "1", "-q:v", qv]).arg(dst);
             run_ffmpeg_with_progress(cmd, dst, duration_secs, cancel, on_progress)?;
-            Ok("HQ JPEG".into())
+            Ok(match preset_name.as_str() {
+                "small" => "Compact JPEG",
+                "balanced" => "Balanced JPEG",
+                _ => "HQ JPEG",
+            }.into())
         }
         "png" => {
             let mut cmd = std::process::Command::new(bin);
-            cmd.arg("-y")
-                .arg("-i")
-                .arg(src)
-                .args(["-frames:v", "1", "-update", "1"])
+            push_ff_image_input(&mut cmd, src);
+            cmd.args(["-frames:v", "1", "-update", "1"])
                 .arg(dst);
             run_ffmpeg_with_progress(cmd, dst, duration_secs, cancel, on_progress)?;
             Ok("Lossless PNG".into())
         }
         "webp" => {
             let mut cmd = std::process::Command::new(bin);
-            cmd.arg("-y")
-                .arg("-i")
-                .arg(src)
-                .args(["-frames:v", "1", "-c:v", "libwebp", "-lossless", "1"])
-                .arg(dst);
+            push_ff_image_input(&mut cmd, src);
+            if preset_name == "lossless" {
+                cmd.args(["-frames:v", "1", "-c:v", "libwebp", "-lossless", "1"]);
+            } else {
+                let (_, _, _, q_num) = preset_params(&preset_name);
+                let q_str = q_num.to_string();
+                cmd.args(["-frames:v", "1", "-c:v", "libwebp", "-lossless", "0", "-quality", &q_str]);
+            }
+            cmd.arg(dst);
             run_ffmpeg_with_progress(cmd, dst, duration_secs, cancel, on_progress)?;
-            Ok("Lossless WebP".into())
+            Ok(if preset_name == "lossless" {
+                "Lossless WebP".into()
+            } else {
+                format!("WebP Q{}", preset_params(&preset_name).3)
+            })
         }
         "bmp" => {
             let mut cmd = std::process::Command::new(bin);
-            cmd.arg("-y").arg("-i").arg(src);
+            push_ff_image_input(&mut cmd, src);
             if probe.has_alpha_pix_fmt() {
                 cmd.args([
                     "-filter_complex",
@@ -6231,10 +6423,8 @@ pub fn convert_ffmpeg(
         }
         "tiff" | "tif" => {
             let mut cmd = std::process::Command::new(bin);
-            cmd.arg("-y")
-                .arg("-i")
-                .arg(src)
-                .args(["-frames:v", "1", "-update", "1"])
+            push_ff_image_input(&mut cmd, src);
+            cmd.args(["-frames:v", "1", "-update", "1"])
                 .arg(dst);
             run_ffmpeg_with_progress(cmd, dst, duration_secs, cancel, on_progress)?;
             Ok("Lossless".into())
@@ -6747,6 +6937,7 @@ mod tests {
             svg_preset: None,
             svg_detail: None,
             ico_web_pack: false,
+            output_size_bytes: None,
         };
         crate::state::lock_unpoison(&core.converter_jobs).push(job);
         cancel_convert_job(&core, "q-test-1");
@@ -6968,6 +7159,7 @@ mod tests {
             svg_preset: None,
             svg_detail: None,
             ico_web_pack: false,
+            output_size_bytes: None,
         };
         let job_deleted = ConverterJob {
             id: "deleted".into(),
@@ -7207,6 +7399,7 @@ mod tests {
                 svg_preset: None,
                 svg_detail: None,
                 ico_web_pack: false,
+                output_size_bytes: None,
             };
             let mut noop = |_p: f32| {};
             let (first_png, extra_pngs, note) = execute_conversion(&job, Some(dir.path()), &cancel, &mut noop).unwrap();
@@ -7339,7 +7532,7 @@ mod tests {
         }
         DynamicImage::ImageRgb8(rgb.clone()).save_with_format(&src_jpg, ImageFormat::Jpeg).unwrap();
         DynamicImage::ImageRgb8(rgb).save_with_format(&src_png, ImageFormat::Png).unwrap();
-        assert_eq!(convert_image_native(&src_jpg, &dst_jpg_webp, "webp").unwrap(), "WebP Q90 (photo)");
+        assert_eq!(convert_image_native(&src_jpg, &dst_jpg_webp, "webp").unwrap(), "Lossless WebP");
         assert_eq!(convert_image_native(&src_png, &dst_png_webp, "webp").unwrap(), "Lossless WebP");
         assert!(file_non_empty(&dst_jpg_webp) && file_non_empty(&dst_png_webp));
 
@@ -7463,8 +7656,8 @@ mod tests {
     fn v200_converter_options_and_preset_params() {
         assert_eq!(MAX_DROP_FILES, 200);
         assert_eq!(preset_params("lossless"), ("18", "medium", "320k", 95));
-        assert_eq!(preset_params("balanced"), ("22", "medium", "192k", 86));
-        assert_eq!(preset_params("small"), ("26", "fast", "128k", 75));
+        assert_eq!(preset_params("balanced"), ("23", "medium", "192k", 82));
+        assert_eq!(preset_params("small"), ("28", "fast", "128k", 70));
 
         let dir = tempdir().unwrap();
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
@@ -7489,6 +7682,7 @@ mod tests {
             svg_preset: None,
             svg_detail: None,
             ico_web_pack: false,
+            output_size_bytes: None,
         };
         core.converter_jobs.lock().unwrap().push(job);
         let updated = set_converter_job_options(&core, &jid, Some("Line Art".into()), Some(15), true)

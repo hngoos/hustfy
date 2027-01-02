@@ -5,7 +5,7 @@
   #define OutputDir "dist"
 #endif
 #ifndef AppVersion
-  #define AppVersion "2.2.5"
+  #define AppVersion "2.3.0"
 #endif
 
 [Setup]

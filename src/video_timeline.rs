@@ -154,19 +154,28 @@ impl canvas::Program<TimelineEvent> for OverlayStripProgram {
                 let x_in = time_to_x(self.trim_in, dur, tx, tw);
                 let x_out = time_to_x(self.trim_out, dur, tx, tw);
 
-                if (pos.x - x_in).abs() <= HANDLE_HIT
-                    && pos.y >= STRIP_Y - 8.0
-                    && pos.y <= STRIP_Y + STRIP_H + 8.0
-                {
-                    state.drag = Some(DragKind::TrimIn);
-                    return Some(canvas::Action::capture());
-                }
-                if (pos.x - x_out).abs() <= HANDLE_HIT
-                    && pos.y >= STRIP_Y - 8.0
-                    && pos.y <= STRIP_Y + STRIP_H + 8.0
-                {
-                    state.drag = Some(DragKind::TrimOut);
-                    return Some(canvas::Action::capture());
+                let in_strip_y = pos.y >= STRIP_Y - 8.0 && pos.y <= STRIP_Y + STRIP_H + 8.0;
+                if in_strip_y {
+                    let d_in = (pos.x - x_in).abs();
+                    let d_out = (pos.x - x_out).abs();
+                    let hit_in = d_in <= HANDLE_HIT;
+                    let hit_out = d_out <= HANDLE_HIT;
+                    if hit_in && hit_out {
+                        // Pick closer handle; when overlapping near 0.0 or right edge, allow pulling free!
+                        let pick_out = if (d_out - d_in).abs() <= 2.0 {
+                            pos.x >= x_in || self.trim_in <= 0.05
+                        } else {
+                            d_out < d_in
+                        };
+                        state.drag = Some(if pick_out { DragKind::TrimOut } else { DragKind::TrimIn });
+                        return Some(canvas::Action::capture());
+                    } else if hit_in {
+                        state.drag = Some(DragKind::TrimIn);
+                        return Some(canvas::Action::capture());
+                    } else if hit_out {
+                        state.drag = Some(DragKind::TrimOut);
+                        return Some(canvas::Action::capture());
+                    }
                 }
                 state.drag = Some(DragKind::Playhead);
                 let t = x_to_time(pos.x, dur, tx, tw);
@@ -260,6 +269,14 @@ impl canvas::Program<TimelineEvent> for OverlayStripProgram {
         } else {
             cyan
         };
+        // High-contrast readable timecode text color on Light #FFFFFF vs Dark #0A0A0A
+        let label_accent = if self.dark {
+            accent
+        } else if self.trim_mode == TrimMode::CutOut {
+            Color::from_rgb8(0xB9, 0x1C, 0x1C)
+        } else {
+            Color::from_rgb8(0x03, 0x69, 0xA1)
+        };
         let dim = Color::from_rgba8(0x09, 0x0C, 0x14, if self.dark { 0.72 } else { 0.56 });
 
         let mut ov = canvas::Frame::new(renderer, bounds.size());
@@ -324,28 +341,29 @@ impl canvas::Program<TimelineEvent> for OverlayStripProgram {
             }
         }
 
-        // Bottom timecode labels with anti-overlap guard
-        let in_x = (x_in - 16.0).clamp(tx, (tx + tw - 46.0).max(tx));
-        let out_x = (x_out - 20.0).clamp(tx, (tx + tw - 42.0).max(tx));
+        // Bottom timecode labels with anti-overlap guard (handles >= 1 hour HH:MM:SS.t)
+        let lbl_w = if dur >= 3600.0 { 66.0_f32 } else { 46.0_f32 };
+        let in_x = (x_in - 16.0).clamp(tx, (tx + tw - lbl_w).max(tx));
+        let out_x = (x_out - 20.0).clamp(tx, (tx + tw - lbl_w).max(tx));
         ov.fill_text(Text {
             content: format_timecode(self.trim_in),
             position: Point::new(in_x, STRIP_Y + STRIP_H + 6.0),
-            color: accent,
+            color: label_accent,
             size: 10.5.into(),
             ..Text::default()
         });
-        if (out_x - in_x).abs() > 46.0 {
+        if (out_x - in_x).abs() > lbl_w + 6.0 {
             ov.fill_text(Text {
                 content: format_timecode(self.trim_out),
                 position: Point::new(out_x, STRIP_Y + STRIP_H + 6.0),
-                color: accent,
+                color: label_accent,
                 size: 10.5.into(),
                 ..Text::default()
             });
         }
         if tw > 220.0 {
-            let mid_x = tx + tw * 0.5 - 16.0;
-            if (mid_x - in_x).abs() > 54.0 && (mid_x - out_x).abs() > 54.0 {
+            let mid_x = tx + tw * 0.5 - lbl_w * 0.4;
+            if (mid_x - in_x).abs() > lbl_w + 12.0 && (mid_x - out_x).abs() > lbl_w + 12.0 {
                 ov.fill_text(Text {
                     content: format_timecode(dur),
                     position: Point::new(mid_x, STRIP_Y + STRIP_H + 6.0),

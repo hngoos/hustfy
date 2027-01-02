@@ -1253,9 +1253,21 @@ pub fn read_exif_metadata(input: &Path) -> Result<Vec<(String, String)>, String>
     ));
     rows.push(("File Size".into(), format!("{} bytes", meta.len())));
 
-    // Use header-only dimension probe instead of decoding the entire bitmap.
+    // Use header-only dimension probe + EXIF orientation so portrait photos report oriented dims.
+    let mut orient_swap = false;
+    if let Ok(file) = File::open(input) {
+        let mut reader = BufReader::new(file);
+        if let Ok(exif_data) = exif::Reader::new().read_from_container(&mut reader) {
+            if let Some(f) = exif_data.get_field(exif::Tag::Orientation, exif::In::PRIMARY) {
+                if let Some(v) = f.value.get_uint(0) {
+                    orient_swap = matches!(v, 5..=8);
+                }
+            }
+        }
+    }
     if let Ok((w, h)) = image::image_dimensions(input) {
-        rows.push(("Dimensions".into(), format!("{} × {} px", w, h)));
+        let (ow, oh) = if orient_swap { (h, w) } else { (w, h) };
+        rows.push(("Dimensions".into(), format!("{} × {} px", ow, oh)));
     }
     if let Ok(reader) = ImageReader::open(input).and_then(|r| r.with_guessed_format()) {
         if let Some(fmt) = reader.format() {
