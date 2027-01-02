@@ -1,13 +1,13 @@
 use crate::icons;
-use crate::image_canvas::{self, CanvasEvent, CanvasMode};
 use crate::theme;
 use crate::video_player::VideoPlayer;
-use crate::video_timeline::{self, TimelineEvent};
+use crate::video_timeline::{self, TimelineEvent, TimelineTool};
+use crate::video_viewer::{self, ViewerEvent, ViewerOverlay};
 use hustfy_lib::downloader;
 use hustfy_lib::i18n::Lang;
 use hustfy_lib::state::AppCore;
 use hustfy_lib::video_tools::{
-    self, BlurRegion, VideoClip, VideoExportOpts, VideoResolution, VideoSource, VideoTimeline,
+    self, BlurRegion, VideoExportOpts, VideoResolution, VideoSource, VideoTimeline,
 };
 use iced::widget::image as iced_image;
 use iced::widget::{
@@ -21,8 +21,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum InspectorTab {
-    Clip,
+pub enum RightTab {
+    Source,
+    Properties,
     Export,
 }
 
@@ -35,18 +36,12 @@ pub enum ViewerMode {
 
 #[derive(Debug, Clone)]
 pub enum VideoMessage {
-    PickVideos,
-    PickAudio,
-    VideosPicked(Vec<PathBuf>),
-    AudioPicked(Option<PathBuf>),
+    PickMedia,
+    MediaPicked(Vec<PathBuf>),
     SourcesProbed {
         seq: u64,
         sources: Vec<VideoSource>,
         errors: Vec<String>,
-    },
-    AudioProbed {
-        seq: u64,
-        res: Result<video_tools::AudioClip, String>,
     },
     FilmstripLoaded {
         source_idx: usize,
@@ -60,21 +55,29 @@ pub enum VideoMessage {
         h: u32,
     },
     Timeline(TimelineEvent),
-    Canvas(CanvasEvent),
+    Viewer(ViewerEvent),
+
+    // Top toolbar actions
+    SetTool(TimelineTool),
     TogglePlay,
     Nudge(f64),
     SplitAtPlayhead,
     DeleteSelected,
+    UnlinkSelected,
     MoveSelected(isize),
     Undo,
     Redo,
     ClearAll,
     GrabFrame,
     FrameGrabbed(Result<PathBuf, String>),
+    TogglePreviewQuality,
+    OpenExportTab,
 
-    // Inspector tabs & viewer mode
-    SetInspectorTab(InspectorTab),
+    // Right panel & viewer mode
+    SetRightTab(RightTab),
     SetViewerMode(ViewerMode),
+    AppendSource(usize),
+    RemoveSource(usize),
 
     // Clip edits
     InInputChanged(String),
@@ -88,14 +91,8 @@ pub enum VideoMessage {
     SetBlurDelogo(bool),
     ClearBlurs,
     SpeedPicked(String),
-    VolumeChanged(f32),
-    ToggleMute,
-
-    // Audio Track A2 edits
     AudioVolumeChanged(f32),
-    ToggleAudioMute,
-    ToggleAudioLoop(bool),
-    RemoveAudioTrack,
+    ToggleAudioClipMute,
 
     // Export options
     FormatPicked(String),
@@ -112,7 +109,7 @@ pub enum VideoMessage {
     },
     OpenFile(String),
     OpenPath(String),
-    DismissNotice,
+    NoOp,
 
     // Timeline zoom
     ZoomIn,
@@ -123,7 +120,7 @@ pub enum VideoMessage {
 #[derive(Clone)]
 struct UndoSnap {
     timeline: VideoTimeline,
-    selected_clip: Option<usize>,
+    selected_clip_id: Option<u64>,
     playhead: f64,
 }
 
@@ -133,22 +130,22 @@ pub struct VideoWorkspace {
     core: Arc<AppCore>,
     timeline: VideoTimeline,
     filmstrips: Vec<Vec<(iced_image::Handle, u32, u32)>>,
-    selected_clip: Option<usize>,
-    audio_selected: bool,
+    selected_clip_id: Option<u64>,
+    tool: TimelineTool,
     playhead: f64,
     timeline_zoom: f32,
     timeline_scroll: f32,
-    inspector_tab: InspectorTab,
+    right_tab: RightTab,
     viewer_mode: ViewerMode,
     blur_is_delogo: bool,
     crop_aspect: String,
+    half_res_preview: bool,
 
     preview_handle: Option<iced_image::Handle>,
     preview_size: (u32, u32),
     frame_seq: u64,
     frame_latest: Arc<AtomicU64>,
     probe_seq: u64,
-    audio_probe_seq: u64,
     player: VideoPlayer,
 
     in_str: String,
@@ -166,6 +163,7 @@ pub struct VideoWorkspace {
     undo_stack: Vec<UndoSnap>,
     redo_stack: Vec<UndoSnap>,
     trim_undo_saved: bool,
+    crop_undo_saved: bool,
 
     notice: Option<(String, bool)>,
     picking: bool,
@@ -177,22 +175,22 @@ impl VideoWorkspace {
             core,
             timeline: VideoTimeline::default(),
             filmstrips: Vec::new(),
-            selected_clip: None,
-            audio_selected: false,
+            selected_clip_id: None,
+            tool: TimelineTool::Select,
             playhead: 0.0,
             timeline_zoom: 1.0,
             timeline_scroll: 0.0,
-            inspector_tab: InspectorTab::Clip,
+            right_tab: RightTab::Source,
             viewer_mode: ViewerMode::Preview,
             blur_is_delogo: false,
             crop_aspect: "Free".into(),
+            half_res_preview: false,
 
             preview_handle: None,
             preview_size: (0, 0),
             frame_seq: 0,
             frame_latest: Arc::new(AtomicU64::new(0)),
             probe_seq: 0,
-            audio_probe_seq: 0,
             player: VideoPlayer::new(),
 
             in_str: String::new(),
@@ -210,6 +208,7 @@ impl VideoWorkspace {
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             trim_undo_saved: false,
+            crop_undo_saved: false,
 
             notice: None,
             picking: false,
@@ -263,41 +262,22 @@ impl VideoWorkspace {
     }
 
     pub fn open_with_files(&mut self, paths: Vec<PathBuf>) -> Task<VideoMessage> {
-        let vids: Vec<PathBuf> = paths
+        let valid: Vec<PathBuf> = paths
             .into_iter()
-            .filter(|p| p.is_file() && video_tools::is_video_path(p))
+            .filter(|p| p.is_file() && (video_tools::is_video_path(p) || video_tools::is_audio_path(p)))
             .collect();
-        if vids.is_empty() {
+        if valid.is_empty() {
             return Task::none();
         }
-        self.update(VideoMessage::VideosPicked(vids))
+        self.update(VideoMessage::MediaPicked(valid))
     }
 
     pub fn handle_dropped_paths(&mut self, paths: Vec<PathBuf>) -> Task<VideoMessage> {
-        let mut vids = Vec::new();
-        let mut first_audio = None;
-        for p in paths {
-            if !p.is_file() {
-                continue;
-            }
-            if video_tools::is_video_path(&p) {
-                vids.push(p);
-            } else if first_audio.is_none() && video_tools::is_audio_path(&p) {
-                first_audio = Some(p);
-            }
-        }
-        let mut tasks = Vec::new();
-        if !vids.is_empty() {
-            tasks.push(self.update(VideoMessage::VideosPicked(vids)));
-        }
-        if let Some(ap) = first_audio {
-            tasks.push(self.update(VideoMessage::AudioPicked(Some(ap))));
-        }
-        Task::batch(tasks)
+        self.open_with_files(paths)
     }
 
     pub fn shortcut_toggle_play(&mut self) -> Task<VideoMessage> {
-        if self.timeline.clips.is_empty() {
+        if self.timeline.video_clips.is_empty() && self.timeline.audio_clips.is_empty() {
             return Task::none();
         }
         self.update(VideoMessage::TogglePlay)
@@ -319,6 +299,14 @@ impl VideoWorkspace {
         self.update(VideoMessage::Undo)
     }
 
+    pub fn shortcut_select_tool(&mut self) -> Task<VideoMessage> {
+        self.update(VideoMessage::SetTool(TimelineTool::Select))
+    }
+
+    pub fn shortcut_blade_tool(&mut self) -> Task<VideoMessage> {
+        self.update(VideoMessage::SetTool(TimelineTool::Blade))
+    }
+
     fn output_dir(&self) -> PathBuf {
         PathBuf::from(
             hustfy_lib::state::lock_unpoison(&self.core.config)
@@ -330,7 +318,7 @@ impl VideoWorkspace {
     fn push_undo(&mut self) {
         self.undo_stack.push(UndoSnap {
             timeline: self.timeline.clone(),
-            selected_clip: self.selected_clip,
+            selected_clip_id: self.selected_clip_id,
             playhead: self.playhead,
         });
         if self.undo_stack.len() > MAX_UNDO {
@@ -339,13 +327,28 @@ impl VideoWorkspace {
         self.redo_stack.clear();
     }
 
+    fn selected_video_idx(&self) -> Option<usize> {
+        let id = self.selected_clip_id?;
+        self.timeline.video_clip_idx_by_id(id)
+    }
+
+    fn selected_audio_idx(&self) -> Option<usize> {
+        let id = self.selected_clip_id?;
+        self.timeline.audio_clip_idx_by_id(id)
+    }
+
     fn sync_trim_inputs(&mut self) {
-        if let Some(idx) = self.selected_clip {
-            if let Some(c) = self.timeline.clips.get(idx) {
-                self.in_str = video_tools::format_timecode(c.src_in);
-                self.out_str = video_tools::format_timecode(c.src_out);
-                return;
-            }
+        if let Some(vi) = self.selected_video_idx() {
+            let c = &self.timeline.video_clips[vi];
+            self.in_str = video_tools::format_timecode(c.src_in);
+            self.out_str = video_tools::format_timecode(c.src_out);
+            return;
+        }
+        if let Some(ai) = self.selected_audio_idx() {
+            let c = &self.timeline.audio_clips[ai];
+            self.in_str = video_tools::format_timecode(c.src_in);
+            self.out_str = video_tools::format_timecode(c.src_out);
+            return;
         }
         self.in_str.clear();
         self.out_str.clear();
@@ -354,12 +357,12 @@ impl VideoWorkspace {
     fn schedule_frame_decode(&mut self, debounce_ms: u64) -> Task<VideoMessage> {
         self.frame_seq = self.frame_seq.wrapping_add(1);
         self.frame_latest.store(self.frame_seq, Ordering::Release);
-        let Some((idx, src_t)) = self.timeline.locate_at(self.playhead) else {
+        let Some((idx, src_t)) = self.timeline.locate_video_at(self.playhead) else {
             self.preview_handle = None;
             self.preview_size = (0, 0);
             return Task::none();
         };
-        let clip = &self.timeline.clips[idx];
+        let clip = &self.timeline.video_clips[idx];
         let Some(src) = self.timeline.sources.get(clip.source_idx) else {
             return Task::none();
         };
@@ -369,6 +372,7 @@ impl VideoWorkspace {
         let rot = clip.rotate_deg;
         let fh = clip.flip_h;
         let fv = clip.flip_v;
+        let max_side = if self.half_res_preview { 960 } else { 1920 };
         Task::perform(
             async move {
                 if debounce_ms > 0 {
@@ -381,7 +385,7 @@ impl VideoWorkspace {
                     if latest.load(Ordering::Acquire) != seq {
                         return None;
                     }
-                    video_tools::extract_frame_rgba(&path, src_t, 860, rot, fh, fv).ok()
+                    video_tools::extract_frame_rgba(&path, src_t, max_side, rot, fh, fv).ok()
                 })
                 .await
                 .ok()
@@ -395,47 +399,60 @@ impl VideoWorkspace {
                     w,
                     h,
                 },
-                None => VideoMessage::DismissNotice, // ignored below if no-op
+                None => VideoMessage::NoOp,
+            },
+        )
+    }
+
+    fn spawn_filmstrip_task(
+        source_idx: usize,
+        path: PathBuf,
+        duration: f64,
+    ) -> Task<VideoMessage> {
+        let p_clone = path.clone();
+        Task::perform(
+            async move {
+                let raw = tokio::task::spawn_blocking(move || {
+                    video_tools::extract_filmstrip(&p_clone, duration, 10).unwrap_or_default()
+                })
+                .await
+                .unwrap_or_default();
+                let thumbs = raw
+                    .into_iter()
+                    .map(|(rgba, w, h)| (iced_image::Handle::from_rgba(w, h, rgba), w, h))
+                    .collect();
+                (source_idx, path, thumbs)
+            },
+            |(source_idx, path, thumbs)| VideoMessage::FilmstripLoaded {
+                source_idx,
+                path,
+                thumbs,
             },
         )
     }
 
     pub fn update(&mut self, msg: VideoMessage) -> Task<VideoMessage> {
         match msg {
-            VideoMessage::PickVideos => {
+            VideoMessage::PickMedia => {
                 if self.picking {
                     return Task::none();
                 }
                 self.picking = true;
+                let mut exts: Vec<&str> = video_tools::VIDEO_EXTENSIONS.to_vec();
+                exts.extend_from_slice(video_tools::AUDIO_EXTENSIONS);
                 Task::perform(
                     async move {
                         let res = rfd::AsyncFileDialog::new()
-                            .add_filter("Video", video_tools::VIDEO_EXTENSIONS)
+                            .add_filter("Video & Audio", &exts)
                             .pick_files()
                             .await;
                         res.map(|list| list.into_iter().map(|h| h.path().to_path_buf()).collect())
                             .unwrap_or_default()
                     },
-                    VideoMessage::VideosPicked,
+                    VideoMessage::MediaPicked,
                 )
             }
-            VideoMessage::PickAudio => {
-                if self.picking {
-                    return Task::none();
-                }
-                self.picking = true;
-                Task::perform(
-                    async move {
-                        let res = rfd::AsyncFileDialog::new()
-                            .add_filter("Audio", video_tools::AUDIO_EXTENSIONS)
-                            .pick_file()
-                            .await;
-                        res.map(|h| h.path().to_path_buf())
-                    },
-                    VideoMessage::AudioPicked,
-                )
-            }
-            VideoMessage::VideosPicked(paths) => {
+            VideoMessage::MediaPicked(paths) => {
                 self.picking = false;
                 if paths.is_empty() {
                     return Task::none();
@@ -449,7 +466,7 @@ impl VideoWorkspace {
                             let mut sources = Vec::new();
                             let mut errors = Vec::new();
                             for p in paths {
-                                match video_tools::probe_video(&p) {
+                                match video_tools::probe_media(&p) {
                                     Ok(s) => sources.push(s),
                                     Err(e) => errors.push(e),
                                 }
@@ -464,24 +481,6 @@ impl VideoWorkspace {
                         sources,
                         errors,
                     },
-                )
-            }
-            VideoMessage::AudioPicked(opt) => {
-                self.picking = false;
-                let Some(path) = opt else {
-                    return Task::none();
-                };
-                self.audio_probe_seq = self.audio_probe_seq.wrapping_add(1);
-                let seq = self.audio_probe_seq;
-                Task::perform(
-                    async move {
-                        let res =
-                            tokio::task::spawn_blocking(move || video_tools::probe_audio(&path))
-                                .await
-                                .unwrap_or_else(|e| Err(e.to_string()));
-                        (seq, res)
-                    },
-                    |(seq, res)| VideoMessage::AudioProbed { seq, res },
                 )
             }
             VideoMessage::SourcesProbed {
@@ -503,62 +502,26 @@ impl VideoWorkspace {
                 let mut strip_tasks = Vec::new();
                 for src in sources {
                     let prev_len = self.timeline.sources.len();
-                    let idx = self.timeline.add_source_clip(src.clone());
-                    if self.selected_clip.is_none() {
-                        self.selected_clip = Some(idx);
+                    let s_idx = self.timeline.import_source(src.clone());
+                    let created = self.timeline.append_source_to_timeline(s_idx);
+                    if self.selected_clip_id.is_none() {
+                        self.selected_clip_id = created;
                     }
                     if self.timeline.sources.len() > prev_len {
-                        let s_idx = self.timeline.sources.len() - 1;
-                        let p = src.path.clone();
-                        let d = src.duration;
                         self.filmstrips.truncate(prev_len);
                         self.filmstrips.push(Vec::new());
-                        strip_tasks.push(Task::perform(
-                            async move {
-                                let raw = tokio::task::spawn_blocking(move || {
-                                    video_tools::extract_filmstrip(&p, d, 10).unwrap_or_default()
-                                })
-                                .await
-                                .unwrap_or_default();
-                                let thumbs = raw
-                                    .into_iter()
-                                    .map(|(rgba, w, h)| {
-                                        (iced_image::Handle::from_rgba(w, h, rgba), w, h)
-                                    })
-                                    .collect();
-                                (s_idx, src.path, thumbs)
-                            },
-                            |(source_idx, path, thumbs)| VideoMessage::FilmstripLoaded {
-                                source_idx,
-                                path,
-                                thumbs,
-                            },
-                        ));
+                        if !src.is_audio_only {
+                            strip_tasks.push(Self::spawn_filmstrip_task(
+                                s_idx,
+                                src.path,
+                                src.duration,
+                            ));
+                        }
                     }
                 }
                 self.sync_trim_inputs();
                 strip_tasks.push(self.schedule_frame_decode(0));
                 Task::batch(strip_tasks)
-            }
-            VideoMessage::AudioProbed { seq, res } => {
-                if seq != self.audio_probe_seq {
-                    return Task::none();
-                }
-                match res {
-                Ok(clip) => {
-                    self.stop_playback();
-                    self.push_undo();
-                    self.timeline.audio_track = Some(clip);
-                    self.audio_selected = true;
-                    self.inspector_tab = InspectorTab::Clip;
-                    self.notice = None;
-                    Task::none()
-                }
-                Err(e) => {
-                    self.notice = Some((e, true));
-                    Task::none()
-                }
-                }
             }
             VideoMessage::FilmstripLoaded {
                 source_idx,
@@ -589,19 +552,30 @@ impl VideoWorkspace {
                     self.stop_playback();
                     let total = self.timeline.total_duration();
                     self.playhead = t.clamp(0.0, total);
-                    self.schedule_frame_decode(45)
-                }
-                TimelineEvent::SelectClip { idx, seek_t } => {
-                    self.stop_playback();
-                    self.selected_clip = Some(idx);
-                    self.audio_selected = false;
-                    self.inspector_tab = InspectorTab::Clip;
-                    self.playhead = seek_t.clamp(0.0, self.timeline.total_duration());
-                    self.sync_trim_inputs();
                     self.schedule_frame_decode(40)
                 }
+                TimelineEvent::SelectClip { clip_id, seek_t } => {
+                    self.stop_playback();
+                    self.selected_clip_id = Some(clip_id);
+                    self.playhead = seek_t.clamp(0.0, self.timeline.total_duration());
+                    self.sync_trim_inputs();
+                    self.schedule_frame_decode(35)
+                }
+                TimelineEvent::BladeSplit { clip_id, t } => {
+                    self.stop_playback();
+                    self.push_undo();
+                    if let Some(right_id) = self.timeline.split_at(t, Some(clip_id)) {
+                        self.selected_clip_id = Some(right_id);
+                        self.playhead = t.clamp(0.0, self.timeline.total_duration());
+                        self.sync_trim_inputs();
+                        return self.schedule_frame_decode(0);
+                    } else {
+                        self.undo_stack.pop();
+                    }
+                    Task::none()
+                }
                 TimelineEvent::TrimClip {
-                    idx,
+                    clip_id,
                     new_in,
                     new_out,
                 } => {
@@ -610,19 +584,24 @@ impl VideoWorkspace {
                         self.push_undo();
                         self.trim_undo_saved = true;
                     }
-                    self.timeline.trim_clip_edges(idx, new_in, new_out);
+                    self.timeline.trim_clip_edges(clip_id, new_in, new_out);
                     let total = self.timeline.total_duration();
                     self.playhead = self.playhead.clamp(0.0, total);
                     self.sync_trim_inputs();
-                    self.schedule_frame_decode(60)
+                    self.schedule_frame_decode(55)
                 }
                 TimelineEvent::TrimCommit => {
                     self.trim_undo_saved = false;
                     self.schedule_frame_decode(0)
                 }
-                TimelineEvent::SelectAudioTrack => {
-                    self.audio_selected = true;
-                    self.inspector_tab = InspectorTab::Clip;
+                TimelineEvent::ToggleTrackMute(track_idx) => {
+                    self.stop_playback();
+                    self.timeline.toggle_audio_track_mute(track_idx);
+                    Task::none()
+                }
+                TimelineEvent::ToggleTrackSolo(track_idx) => {
+                    self.stop_playback();
+                    self.timeline.toggle_audio_track_solo(track_idx);
                     Task::none()
                 }
                 TimelineEvent::ScrollBy(dx) => {
@@ -630,19 +609,26 @@ impl VideoWorkspace {
                     Task::none()
                 }
             },
-            VideoMessage::Canvas(ev) => {
-                let Some(idx) = self.selected_clip else {
+            VideoMessage::Viewer(ev) => {
+                let Some(vi) = self.selected_video_idx() else {
                     return Task::none();
                 };
                 match ev {
-                    CanvasEvent::CropChanged(rect) if self.viewer_mode == ViewerMode::Crop => {
-                        if let Some(c) = self.timeline.clips.get_mut(idx) {
+                    ViewerEvent::CropChanged(rect) if self.viewer_mode == ViewerMode::Crop => {
+                        if !self.crop_undo_saved {
+                            self.push_undo();
+                            self.crop_undo_saved = true;
+                        }
+                        if let Some(c) = self.timeline.video_clips.get_mut(vi) {
                             c.crop = Some(rect);
                         }
                     }
-                    CanvasEvent::RedactBoxAdded(rect) if self.viewer_mode == ViewerMode::Blur => {
+                    ViewerEvent::CropCommit => {
+                        self.crop_undo_saved = false;
+                    }
+                    ViewerEvent::BlurBoxAdded(rect) if self.viewer_mode == ViewerMode::Blur => {
                         self.push_undo();
-                        if let Some(c) = self.timeline.clips.get_mut(idx) {
+                        if let Some(c) = self.timeline.video_clips.get_mut(vi) {
                             c.blurs.push(BlurRegion {
                                 x: rect[0],
                                 y: rect[1],
@@ -656,8 +642,12 @@ impl VideoWorkspace {
                 }
                 Task::none()
             }
+            VideoMessage::SetTool(t) => {
+                self.tool = t;
+                Task::none()
+            }
             VideoMessage::TogglePlay => {
-                if self.timeline.clips.is_empty() {
+                if self.timeline.video_clips.is_empty() && self.timeline.audio_clips.is_empty() {
                     return Task::none();
                 }
                 if self.player.is_playing() {
@@ -668,7 +658,10 @@ impl VideoWorkspace {
                 if self.playhead >= total - 0.12 {
                     self.playhead = 0.0;
                 }
-                if let Err(e) = self.player.start(&self.timeline, self.playhead) {
+                if let Err(e) =
+                    self.player
+                        .start(&self.timeline, self.playhead, self.half_res_preview)
+                {
                     self.notice = Some((e, true));
                 } else {
                     self.notice = None;
@@ -676,7 +669,7 @@ impl VideoWorkspace {
                 Task::none()
             }
             VideoMessage::Nudge(delta) => {
-                if self.timeline.clips.is_empty() {
+                if self.timeline.video_clips.is_empty() && self.timeline.audio_clips.is_empty() {
                     return Task::none();
                 }
                 self.stop_playback();
@@ -685,14 +678,13 @@ impl VideoWorkspace {
                 self.schedule_frame_decode(30)
             }
             VideoMessage::SplitAtPlayhead => {
-                if self.timeline.clips.is_empty() {
+                if self.timeline.video_clips.is_empty() && self.timeline.audio_clips.is_empty() {
                     return Task::none();
                 }
                 self.stop_playback();
                 self.push_undo();
-                if let Some(right_idx) = self.timeline.split_at(self.playhead) {
-                    self.selected_clip = Some(right_idx);
-                    self.audio_selected = false;
+                if let Some(right_id) = self.timeline.split_at(self.playhead, None) {
+                    self.selected_clip_id = Some(right_id);
                     self.sync_trim_inputs();
                 } else {
                     self.undo_stack.pop();
@@ -700,34 +692,43 @@ impl VideoWorkspace {
                 Task::none()
             }
             VideoMessage::DeleteSelected => {
-                let Some(idx) = self.selected_clip else {
+                let Some(cid) = self.selected_clip_id else {
                     return Task::none();
                 };
                 self.stop_playback();
                 self.push_undo();
-                self.timeline.delete_clip(idx);
-                if self.timeline.clips.is_empty() {
-                    self.selected_clip = None;
-                    self.playhead = 0.0;
-                    self.preview_handle = None;
-                    self.preview_size = (0, 0);
-                    self.sync_trim_inputs();
+                if !self.timeline.delete_clip(cid) {
+                    self.undo_stack.pop();
                     return Task::none();
                 }
-                let new_idx = idx.min(self.timeline.clips.len() - 1);
-                self.selected_clip = Some(new_idx);
-                self.playhead = self.playhead.clamp(0.0, self.timeline.total_duration());
+                self.selected_clip_id = self
+                    .timeline
+                    .video_clips
+                    .first()
+                    .map(|c| c.id)
+                    .or_else(|| self.timeline.audio_clips.first().map(|c| c.id));
+                let total = self.timeline.total_duration();
+                self.playhead = self.playhead.clamp(0.0, total);
                 self.sync_trim_inputs();
                 self.schedule_frame_decode(0)
             }
+            VideoMessage::UnlinkSelected => {
+                let Some(cid) = self.selected_clip_id else {
+                    return Task::none();
+                };
+                if self.timeline.is_clip_linked(cid) {
+                    self.push_undo();
+                    self.timeline.unlink_clip(cid);
+                }
+                Task::none()
+            }
             VideoMessage::MoveSelected(delta) => {
-                let Some(idx) = self.selected_clip else {
+                let Some(cid) = self.selected_clip_id else {
                     return Task::none();
                 };
                 self.stop_playback();
                 self.push_undo();
-                if let Some(new_idx) = self.timeline.move_clip(idx, delta) {
-                    self.selected_clip = Some(new_idx);
+                if self.timeline.move_video_clip(cid, delta).is_some() {
                     return self.schedule_frame_decode(0);
                 } else {
                     self.undo_stack.pop();
@@ -741,11 +742,11 @@ impl VideoWorkspace {
                 self.stop_playback();
                 self.redo_stack.push(UndoSnap {
                     timeline: self.timeline.clone(),
-                    selected_clip: self.selected_clip,
+                    selected_clip_id: self.selected_clip_id,
                     playhead: self.playhead,
                 });
                 self.timeline = snap.timeline;
-                self.selected_clip = snap.selected_clip;
+                self.selected_clip_id = snap.selected_clip_id;
                 self.playhead = snap.playhead;
                 self.sync_trim_inputs();
                 self.schedule_frame_decode(0)
@@ -757,11 +758,11 @@ impl VideoWorkspace {
                 self.stop_playback();
                 self.undo_stack.push(UndoSnap {
                     timeline: self.timeline.clone(),
-                    selected_clip: self.selected_clip,
+                    selected_clip_id: self.selected_clip_id,
                     playhead: self.playhead,
                 });
                 self.timeline = snap.timeline;
-                self.selected_clip = snap.selected_clip;
+                self.selected_clip_id = snap.selected_clip_id;
                 self.playhead = snap.playhead;
                 self.sync_trim_inputs();
                 self.schedule_frame_decode(0)
@@ -773,8 +774,7 @@ impl VideoWorkspace {
                 self.stop_playback();
                 self.timeline = VideoTimeline::default();
                 self.filmstrips.clear();
-                self.selected_clip = None;
-                self.audio_selected = false;
+                self.selected_clip_id = None;
                 self.playhead = 0.0;
                 self.preview_handle = None;
                 self.preview_size = (0, 0);
@@ -782,14 +782,16 @@ impl VideoWorkspace {
                 self.redo_stack.clear();
                 self.last_output = None;
                 self.notice = None;
+                self.viewer_mode = ViewerMode::Preview;
+                self.right_tab = RightTab::Source;
                 self.sync_trim_inputs();
                 Task::none()
             }
             VideoMessage::GrabFrame => {
-                let Some((idx, src_t)) = self.timeline.locate_at(self.playhead) else {
+                let Some((idx, src_t)) = self.timeline.locate_video_at(self.playhead) else {
                     return Task::none();
                 };
-                let clip = self.timeline.clips[idx].clone();
+                let clip = self.timeline.video_clips[idx].clone();
                 let Some(src) = self.timeline.sources.get(clip.source_idx).cloned() else {
                     return Task::none();
                 };
@@ -818,22 +820,70 @@ impl VideoWorkspace {
                 }
                 Task::none()
             }
-            VideoMessage::SetInspectorTab(tab) => {
-                self.inspector_tab = tab;
+            VideoMessage::TogglePreviewQuality => {
+                self.half_res_preview = !self.half_res_preview;
+                if self.player.is_playing() {
+                    let pos = self.playhead;
+                    let _ = self.player.start(&self.timeline, pos, self.half_res_preview);
+                    return Task::none();
+                }
+                self.schedule_frame_decode(0)
+            }
+            VideoMessage::OpenExportTab => {
+                self.right_tab = RightTab::Export;
+                Task::none()
+            }
+            VideoMessage::SetRightTab(tab) => {
+                self.right_tab = tab;
                 Task::none()
             }
             VideoMessage::SetViewerMode(mode) => {
                 self.stop_playback();
                 self.viewer_mode = mode;
                 if mode == ViewerMode::Crop {
-                    if let Some(idx) = self.selected_clip {
-                        if let Some(c) = self.timeline.clips.get_mut(idx) {
-                            if c.crop.is_none() {
-                                c.crop = Some([0.05, 0.05, 0.9, 0.9]);
-                            }
+                    if let Some(vi) = self.selected_video_idx() {
+                        if self.timeline.video_clips[vi].crop.is_none() {
+                            self.timeline.video_clips[vi].crop = Some([0.05, 0.05, 0.9, 0.9]);
                         }
                     }
                 }
+                self.schedule_frame_decode(0)
+            }
+            VideoMessage::AppendSource(s_idx) => {
+                if s_idx >= self.timeline.sources.len() {
+                    return Task::none();
+                }
+                self.stop_playback();
+                self.push_undo();
+                if let Some(cid) = self.timeline.append_source_to_timeline(s_idx) {
+                    self.selected_clip_id = Some(cid);
+                    self.sync_trim_inputs();
+                    return self.schedule_frame_decode(0);
+                }
+                Task::none()
+            }
+            VideoMessage::RemoveSource(s_idx) => {
+                if s_idx >= self.timeline.sources.len() {
+                    return Task::none();
+                }
+                self.stop_playback();
+                self.push_undo();
+                self.timeline.remove_source(s_idx);
+                if s_idx < self.filmstrips.len() {
+                    self.filmstrips.remove(s_idx);
+                }
+                if let Some(sel) = self.selected_clip_id {
+                    if !self.timeline.clip_exists(sel) {
+                        self.selected_clip_id = self
+                            .timeline
+                            .video_clips
+                            .first()
+                            .map(|c| c.id)
+                            .or_else(|| self.timeline.audio_clips.first().map(|c| c.id));
+                    }
+                }
+                self.playhead = self.playhead.clamp(0.0, self.timeline.total_duration());
+                self.sync_trim_inputs();
                 self.schedule_frame_decode(0)
             }
             VideoMessage::InInputChanged(s) => {
@@ -845,15 +895,16 @@ impl VideoWorkspace {
                 Task::none()
             }
             VideoMessage::ApplyTrimInputs => {
-                let Some(idx) = self.selected_clip else {
+                let Some(cid) = self.selected_clip_id else {
                     return Task::none();
                 };
-                let ni = video_tools::parse_timecode(&self.in_str);
-                let no = video_tools::parse_timecode(&self.out_str);
-                if let (Some(a), Some(b)) = (ni, no) {
+                if let (Some(a), Some(b)) = (
+                    video_tools::parse_timecode(&self.in_str),
+                    video_tools::parse_timecode(&self.out_str),
+                ) {
                     self.stop_playback();
                     self.push_undo();
-                    self.timeline.trim_clip_edges(idx, a, b);
+                    self.timeline.trim_clip_edges(cid, a, b);
                     self.playhead = self.playhead.clamp(0.0, self.timeline.total_duration());
                     self.sync_trim_inputs();
                     return self.schedule_frame_decode(0);
@@ -861,64 +912,56 @@ impl VideoWorkspace {
                 Task::none()
             }
             VideoMessage::RotateClip(deg) => {
-                let Some(idx) = self.selected_clip else {
+                let Some(vi) = self.selected_video_idx() else {
                     return Task::none();
                 };
                 self.stop_playback();
                 self.push_undo();
-                if let Some(c) = self.timeline.clips.get_mut(idx) {
-                    c.rotate_deg = ((c.rotate_deg as i32 + deg).rem_euclid(360)) as u16;
-                    c.crop = None;
-                    c.blurs.clear();
-                }
+                let c = &mut self.timeline.video_clips[vi];
+                c.rotate_deg = ((c.rotate_deg as i32 + deg).rem_euclid(360)) as u16;
+                c.crop = None;
+                c.blurs.clear();
                 self.schedule_frame_decode(0)
             }
             VideoMessage::FlipH => {
-                let Some(idx) = self.selected_clip else {
+                let Some(vi) = self.selected_video_idx() else {
                     return Task::none();
                 };
                 self.stop_playback();
                 self.push_undo();
-                if let Some(c) = self.timeline.clips.get_mut(idx) {
-                    c.flip_h = !c.flip_h;
-                }
+                self.timeline.video_clips[vi].flip_h = !self.timeline.video_clips[vi].flip_h;
                 self.schedule_frame_decode(0)
             }
             VideoMessage::FlipV => {
-                let Some(idx) = self.selected_clip else {
+                let Some(vi) = self.selected_video_idx() else {
                     return Task::none();
                 };
                 self.stop_playback();
                 self.push_undo();
-                if let Some(c) = self.timeline.clips.get_mut(idx) {
-                    c.flip_v = !c.flip_v;
-                }
+                self.timeline.video_clips[vi].flip_v = !self.timeline.video_clips[vi].flip_v;
                 self.schedule_frame_decode(0)
             }
             VideoMessage::CropAspectPicked(label) => {
                 self.crop_aspect = label.clone();
-                if let Some(idx) = self.selected_clip {
-                    if let Some(c) = self.timeline.clips.get_mut(idx) {
-                        if let Some(ratio) = aspect_from_label(&label) {
-                            let (iw, ih) = self
-                                .timeline
-                                .sources
-                                .get(c.source_idx)
-                                .map(|s| video_tools::oriented_dims(s.width, s.height, c.rotate_deg))
-                                .unwrap_or((16, 9));
-                            let cur = c.crop.unwrap_or([0.05, 0.05, 0.9, 0.9]);
-                            c.crop = Some(image_canvas::snap_crop_to_aspect(cur, ratio, iw, ih));
-                        }
+                if let Some(vi) = self.selected_video_idx() {
+                    if let Some(ratio) = aspect_from_label(&label) {
+                        let c = &mut self.timeline.video_clips[vi];
+                        let (iw, ih) = self
+                            .timeline
+                            .sources
+                            .get(c.source_idx)
+                            .map(|s| video_tools::oriented_dims(s.width, s.height, c.rotate_deg))
+                            .unwrap_or((16, 9));
+                        let cur = c.crop.unwrap_or([0.05, 0.05, 0.9, 0.9]);
+                        c.crop = Some(video_viewer::snap_crop_to_aspect(cur, ratio, iw, ih));
                     }
                 }
                 Task::none()
             }
             VideoMessage::ResetCrop => {
-                if let Some(idx) = self.selected_clip {
+                if let Some(vi) = self.selected_video_idx() {
                     self.push_undo();
-                    if let Some(c) = self.timeline.clips.get_mut(idx) {
-                        c.crop = None;
-                    }
+                    self.timeline.video_clips[vi].crop = None;
                 }
                 self.viewer_mode = ViewerMode::Preview;
                 Task::none()
@@ -928,67 +971,42 @@ impl VideoWorkspace {
                 Task::none()
             }
             VideoMessage::ClearBlurs => {
-                if let Some(idx) = self.selected_clip {
+                if let Some(vi) = self.selected_video_idx() {
                     self.push_undo();
-                    if let Some(c) = self.timeline.clips.get_mut(idx) {
-                        c.blurs.clear();
-                    }
+                    self.timeline.video_clips[vi].blurs.clear();
                 }
                 Task::none()
             }
             VideoMessage::SpeedPicked(label) => {
-                let Some(idx) = self.selected_clip else {
+                let Some(cid) = self.selected_clip_id else {
                     return Task::none();
                 };
                 let spd: f32 = label.trim_end_matches('x').parse().unwrap_or(1.0);
                 self.stop_playback();
                 self.push_undo();
-                if let Some(c) = self.timeline.clips.get_mut(idx) {
-                    c.speed = spd.clamp(0.25, 4.0);
-                }
+                self.timeline.set_clip_speed(cid, spd);
                 self.playhead = self.playhead.clamp(0.0, self.timeline.total_duration());
                 Task::none()
             }
-            VideoMessage::VolumeChanged(v) => {
-                if let Some(idx) = self.selected_clip {
-                    if let Some(c) = self.timeline.clips.get_mut(idx) {
-                        c.volume = v.clamp(0.0, 2.0);
-                    }
-                }
-                Task::none()
-            }
-            VideoMessage::ToggleMute => {
-                if let Some(idx) = self.selected_clip {
-                    self.push_undo();
-                    if let Some(c) = self.timeline.clips.get_mut(idx) {
-                        c.muted = !c.muted;
-                    }
-                }
-                Task::none()
-            }
             VideoMessage::AudioVolumeChanged(v) => {
-                if let Some(ref mut a) = self.timeline.audio_track {
-                    a.volume = v.clamp(0.0, 2.0);
+                if let Some(ai) = self.selected_audio_idx() {
+                    self.timeline.audio_clips[ai].volume = v.clamp(0.0, 2.0);
+                } else if let Some(vi) = self.selected_video_idx() {
+                    if let Some(lg) = self.timeline.video_clips[vi].link_group {
+                        for ac in &mut self.timeline.audio_clips {
+                            if ac.link_group == Some(lg) {
+                                ac.volume = v.clamp(0.0, 2.0);
+                            }
+                        }
+                    }
                 }
                 Task::none()
             }
-            VideoMessage::ToggleAudioMute => {
-                if let Some(ref mut a) = self.timeline.audio_track {
-                    a.muted = !a.muted;
+            VideoMessage::ToggleAudioClipMute => {
+                if let Some(ai) = self.selected_audio_idx() {
+                    self.push_undo();
+                    self.timeline.audio_clips[ai].muted = !self.timeline.audio_clips[ai].muted;
                 }
-                Task::none()
-            }
-            VideoMessage::ToggleAudioLoop(v) => {
-                if let Some(ref mut a) = self.timeline.audio_track {
-                    a.loop_to_fit = v;
-                }
-                Task::none()
-            }
-            VideoMessage::RemoveAudioTrack => {
-                self.stop_playback();
-                self.push_undo();
-                self.timeline.audio_track = None;
-                self.audio_selected = false;
                 Task::none()
             }
             VideoMessage::FormatPicked(fmt) => {
@@ -1020,7 +1038,10 @@ impl VideoWorkspace {
                 self.export_opts.target_mb = if trimmed.is_empty() {
                     None
                 } else {
-                    trimmed.parse::<f32>().ok().filter(|v| v.is_finite() && *v > 0.0)
+                    trimmed
+                        .parse::<f32>()
+                        .ok()
+                        .filter(|v| v.is_finite() && *v > 0.0)
                 };
                 Task::none()
             }
@@ -1029,7 +1050,7 @@ impl VideoWorkspace {
                 Task::none()
             }
             VideoMessage::StartExport => {
-                if self.exporting || self.timeline.clips.is_empty() {
+                if self.exporting || self.timeline.video_clips.is_empty() {
                     return Task::none();
                 }
                 self.stop_playback();
@@ -1095,7 +1116,7 @@ impl VideoWorkspace {
                 }
                 Task::none()
             }
-            VideoMessage::DismissNotice => Task::none(),
+            VideoMessage::NoOp => Task::none(),
             VideoMessage::ZoomIn => {
                 self.timeline_zoom = (self.timeline_zoom * 1.4).min(10.0);
                 Task::none()
@@ -1122,25 +1143,28 @@ impl VideoWorkspace {
         drag_hover: bool,
         lang: Lang,
     ) -> Element<'_, VideoMessage> {
-        if self.timeline.clips.is_empty() {
+        if self.timeline.sources.is_empty()
+            && self.timeline.video_clips.is_empty()
+            && self.timeline.audio_clips.is_empty()
+        {
             let ready = video_tools::ffmpeg_ready();
             let mut drop_col = column![
-                icons::video(26.0, p.muted),
+                icons::video(28.0, p.muted),
                 text(lang.pick(
-                    "Drop videos here to edit",
-                    "Kéo thả video vào đây để chỉnh sửa",
+                    "Drop videos or audio here to start editing",
+                    "Kéo thả video hoặc âm thanh vào đây để bắt đầu",
                 ))
                 .size(14.5)
                 .color(p.text),
                 text(lang.pick(
-                    "Timeline cut · Split & ripple delete · Crop · Rotate · Blur/Delogo · Speed · Audio A2 · Target MB",
-                    "Timeline cắt đoạn · Dao cắt & xóa nối liền · Crop · Xoay · Che logo · Tốc độ · Nhạc nền A2 · Nén MB",
+                    "Multi-track timeline (V1, A1, A2...) · Linked edits · Crop · Blur/Logo · Fast copy",
+                    "Timeline đa track (V1, A1, A2...) · Tách âm tự động · Crop · Che logo · Cắt nhanh",
                 ))
                 .size(11.5)
                 .color(p.muted),
                 space::vertical().height(6),
-                button(text(lang.pick("Choose Video", "Chọn video")).size(12.5))
-                    .on_press_maybe(ready.then_some(VideoMessage::PickVideos))
+                button(text(lang.pick("Import Media", "Thêm tệp")).size(12.5))
+                    .on_press_maybe(ready.then_some(VideoMessage::PickMedia))
                     .padding(Padding::from([8, 18]))
                     .style(theme::primary_btn_style(p)),
             ]
@@ -1165,95 +1189,216 @@ impl VideoWorkspace {
                 .into();
         }
 
-        // Top toolbar
-        let top_bar = row![
-            button(
-                row![icons::video(13.0, p.text), text(lang.pick("Add Clip", "Thêm video")).size(11.5)]
-                    .spacing(6)
-                    .align_y(Alignment::Center)
-            )
-            .on_press(VideoMessage::PickVideos)
-            .padding(Padding::from([5, 10]))
-            .style(theme::secondary_btn_style(p)),
-            button(
-                row![icons::music(13.0, p.text), text(lang.pick("Audio (A2)", "Nhạc nền (A2)")).size(11.5)]
-                    .spacing(6)
-                    .align_y(Alignment::Center)
-            )
-            .on_press(VideoMessage::PickAudio)
-            .padding(Padding::from([5, 10]))
-            .style(theme::secondary_btn_style(p)),
-            space::horizontal(),
-            button(icons::undo(13.5, p.text))
-                .on_press_maybe((!self.undo_stack.is_empty()).then_some(VideoMessage::Undo))
-                .padding(Padding::from([5, 8]))
-                .style(theme::ghost_btn_style(p)),
-            button(icons::redo(13.5, p.text))
-                .on_press_maybe((!self.redo_stack.is_empty()).then_some(VideoMessage::Redo))
-                .padding(Padding::from([5, 8]))
-                .style(theme::ghost_btn_style(p)),
-            button(text(lang.pick("Clear", "Xóa hết")).size(11.5).color(p.error_fg))
-                .on_press_maybe((!self.exporting).then_some(VideoMessage::ClearAll))
-                .padding(Padding::from([5, 10]))
-                .style(theme::ghost_btn_style(p)),
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center);
+        // 1. Single unified Top Toolbar
+        let sel_linked = self
+            .selected_clip_id
+            .is_some_and(|id| self.timeline.is_clip_linked(id));
+        let has_video_sel = self.selected_video_idx().is_some();
+        let has_any_clip =
+            !self.timeline.video_clips.is_empty() || !self.timeline.audio_clips.is_empty();
 
-        // Viewer canvas
-        let active_clip: Option<&VideoClip> =
-            self.selected_clip.and_then(|i| self.timeline.clips.get(i));
-        let canvas_mode = match (self.viewer_mode, active_clip) {
-            (ViewerMode::Crop, Some(c)) => CanvasMode::Crop {
+        let toolbar = container(
+            row![
+                tip_btn(
+                    button(icons::pointer(13.5, if self.tool == TimelineTool::Select { p.primary_fg } else { p.text }))
+                        .on_press(VideoMessage::SetTool(TimelineTool::Select))
+                        .padding(Padding::from([5, 8]))
+                        .style(theme::filter_btn_style(p, self.tool == TimelineTool::Select)),
+                    lang.pick("Select (V)", "Chọn (V)"),
+                    p,
+                ),
+                tip_btn(
+                    button(icons::scissors(13.5, if self.tool == TimelineTool::Blade { p.primary_fg } else { p.text }))
+                        .on_press(VideoMessage::SetTool(TimelineTool::Blade))
+                        .padding(Padding::from([5, 8]))
+                        .style(theme::filter_btn_style(p, self.tool == TimelineTool::Blade)),
+                    lang.pick("Blade cut tool (B)", "Dao cắt trên timeline (B)"),
+                    p,
+                ),
+                bar_sep(p),
+                tip_btn(
+                    button(text(lang.pick("Split", "Cắt đôi")).size(11.0))
+                        .on_press_maybe(has_any_clip.then_some(VideoMessage::SplitAtPlayhead))
+                        .padding(Padding::from([5, 9]))
+                        .style(theme::secondary_btn_style(p)),
+                    lang.pick("Split at playhead (S)", "Cắt đôi tại vạch đỏ (S)"),
+                    p,
+                ),
+                tip_btn(
+                    button(icons::trash(13.5, p.error_fg))
+                        .on_press_maybe(self.selected_clip_id.is_some().then_some(VideoMessage::DeleteSelected))
+                        .padding(Padding::from([5, 8]))
+                        .style(theme::secondary_btn_style(p)),
+                    lang.pick("Delete selected clip (Del)", "Xóa clip đã chọn (Del)"),
+                    p,
+                ),
+                tip_btn(
+                    button(
+                        row![
+                            icons::unlink(13.0, if sel_linked { p.text } else { p.muted }),
+                            text(lang.pick("Unlink", "Tách")).size(11.0),
+                        ]
+                        .spacing(4)
+                        .align_y(Alignment::Center),
+                    )
+                    .on_press_maybe(sel_linked.then_some(VideoMessage::UnlinkSelected))
+                    .padding(Padding::from([5, 8]))
+                    .style(theme::secondary_btn_style(p)),
+                    lang.pick(
+                        "Unlink video & audio tracks to edit separately",
+                        "Tách liên kết hình và tiếng để sửa riêng từng track",
+                    ),
+                    p,
+                ),
+                bar_sep(p),
+                button(text("Crop").size(11.0))
+                    .on_press_maybe(has_video_sel.then_some(VideoMessage::SetViewerMode(
+                        if self.viewer_mode == ViewerMode::Crop {
+                            ViewerMode::Preview
+                        } else {
+                            ViewerMode::Crop
+                        }
+                    )))
+                    .padding(Padding::from([5, 9]))
+                    .style(theme::filter_btn_style(p, self.viewer_mode == ViewerMode::Crop)),
+                button(text(lang.pick("Blur / Logo", "Che logo")).size(11.0))
+                    .on_press_maybe(has_video_sel.then_some(VideoMessage::SetViewerMode(
+                        if self.viewer_mode == ViewerMode::Blur {
+                            ViewerMode::Preview
+                        } else {
+                            ViewerMode::Blur
+                        }
+                    )))
+                    .padding(Padding::from([5, 9]))
+                    .style(theme::filter_btn_style(p, self.viewer_mode == ViewerMode::Blur)),
+                tip_btn(
+                    button(icons::camera(13.5, p.text))
+                        .on_press_maybe((!self.timeline.video_clips.is_empty()).then_some(VideoMessage::GrabFrame))
+                        .padding(Padding::from([5, 8]))
+                        .style(theme::secondary_btn_style(p)),
+                    lang.pick("Save current frame (PNG)", "Chụp khung hình hiện tại (PNG)"),
+                    p,
+                ),
+                bar_sep(p),
+                tip_btn(
+                    button(icons::undo(13.5, p.text))
+                        .on_press_maybe((!self.undo_stack.is_empty()).then_some(VideoMessage::Undo))
+                        .padding(Padding::from([5, 7]))
+                        .style(theme::ghost_btn_style(p)),
+                    lang.pick("Undo (Ctrl+Z)", "Hoàn tác (Ctrl+Z)"),
+                    p,
+                ),
+                tip_btn(
+                    button(icons::redo(13.5, p.text))
+                        .on_press_maybe((!self.redo_stack.is_empty()).then_some(VideoMessage::Redo))
+                        .padding(Padding::from([5, 7]))
+                        .style(theme::ghost_btn_style(p)),
+                    lang.pick("Redo", "Làm lại"),
+                    p,
+                ),
+                space::horizontal(),
+                tip_btn(
+                    button(text(if self.half_res_preview { "1/2" } else { "Full" }).size(11.0))
+                        .on_press(VideoMessage::TogglePreviewQuality)
+                        .padding(Padding::from([5, 9]))
+                        .style(theme::secondary_btn_style(p)),
+                    lang.pick("Toggle preview resolution (Full / Half)", "Chuyển chất lượng xem trước (Full / 1/2)"),
+                    p,
+                ),
+                button(text(lang.pick("Export", "Xuất")).size(11.5))
+                    .on_press(VideoMessage::OpenExportTab)
+                    .padding(Padding::from([5, 13]))
+                    .style(theme::primary_btn_style(p)),
+            ]
+            .spacing(5)
+            .align_y(Alignment::Center),
+        )
+        .padding(Padding::from([6, 8]))
+        .width(Length::Fill)
+        .style(theme::card_style(p));
+
+        // 2. Center-Left: Pure-black Program Monitor + minimal transport strip
+        let active_vc = self.selected_video_idx().map(|i| &self.timeline.video_clips[i]);
+        let overlay = match (self.viewer_mode, active_vc) {
+            (ViewerMode::Crop, Some(c)) => ViewerOverlay::Crop {
                 rect: c.crop.unwrap_or([0.05, 0.05, 0.9, 0.9]),
                 aspect: aspect_from_label(&self.crop_aspect),
-                circle: false,
             },
-            (ViewerMode::Blur, Some(c)) => CanvasMode::Redact {
-                boxes: c.blurs.iter().map(|b| [b.x, b.y, b.w, b.h]).collect(),
+            (ViewerMode::Blur, Some(c)) => ViewerOverlay::Blur {
+                boxes: c.blurs.iter().map(|b| ([b.x, b.y, b.w, b.h], b.delogo)).collect(),
             },
-            _ => CanvasMode::Preview,
+            _ => ViewerOverlay::None,
         };
         let viewer_area: Element<'_, VideoMessage> = if let Some(ref handle) = self.preview_handle {
             let (pw, ph) = self.preview_size;
             container(
-                image_canvas::interactive_canvas_ex(
-                    handle.clone(),
-                    pw,
-                    ph,
-                    canvas_mode,
-                    1.0,
-                    [0.0, 0.0],
-                    dark,
-                )
-                .map(VideoMessage::Canvas),
+                video_viewer::program_monitor(handle.clone(), pw, ph, overlay)
+                    .map(VideoMessage::Viewer),
             )
             .width(Length::Fill)
             .height(Length::Fill)
-            .style(theme::card_style(p))
+            .style(move |_| container::Style {
+                background: Some(iced::Background::Color(iced::Color::BLACK)),
+                border: iced::Border {
+                    color: p.border,
+                    width: 1.0,
+                    radius: 6.0.into(),
+                },
+                ..Default::default()
+            })
             .into()
         } else {
-            container(text(lang.pick("Loading frame…", "Đang tải khung hình…")).size(12.0).color(p.muted))
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .center_x(Length::Fill)
-                .center_y(Length::Fill)
-                .style(theme::card_style(p))
-                .into()
+            container(
+                text(if self.timeline.video_clips.is_empty() {
+                    lang.pick("No video clip on timeline", "Chưa có video trên timeline")
+                } else {
+                    lang.pick("Loading frame…", "Đang tải khung hình…")
+                })
+                .size(12.0)
+                .color(p.muted),
+            )
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .center_x(Length::Fill)
+            .center_y(Length::Fill)
+            .style(move |_| container::Style {
+                background: Some(iced::Background::Color(iced::Color::BLACK)),
+                border: iced::Border {
+                    color: p.border,
+                    width: 1.0,
+                    radius: 6.0.into(),
+                },
+                ..Default::default()
+            })
+            .into()
         };
 
-        // Viewer transport bar
         let total = self.timeline.total_duration();
         let playing = self.player.is_playing();
+        let meta_info = self
+            .timeline
+            .locate_video_at(self.playhead)
+            .and_then(|(i, _)| self.timeline.sources.get(self.timeline.video_clips[i].source_idx))
+            .map(|s| format!("{}×{} · {:.0}fps", s.width, s.height, s.fps))
+            .unwrap_or_default();
+
         let transport = row![
+            button(text("-0.5s").size(10.5))
+                .on_press_maybe(has_any_clip.then_some(VideoMessage::Nudge(-0.5)))
+                .padding(Padding::from([4, 7]))
+                .style(theme::ghost_btn_style(p)),
             button(if playing {
-                icons::pause(13.5, p.primary_fg)
+                icons::pause(13.0, p.primary_fg)
             } else {
-                icons::play(13.5, p.primary_fg)
+                icons::play(13.0, p.primary_fg)
             })
-            .on_press(VideoMessage::TogglePlay)
-            .padding(Padding::from([6, 10]))
+            .on_press_maybe(has_any_clip.then_some(VideoMessage::TogglePlay))
+            .padding(Padding::from([5, 11]))
             .style(theme::primary_btn_style(p)),
+            button(text("+0.5s").size(10.5))
+                .on_press_maybe(has_any_clip.then_some(VideoMessage::Nudge(0.5)))
+                .padding(Padding::from([4, 7]))
+                .style(theme::ghost_btn_style(p)),
             text(format!(
                 "{} / {}",
                 video_tools::format_timecode(self.playhead),
@@ -1261,60 +1406,37 @@ impl VideoWorkspace {
             ))
             .size(11.5)
             .color(p.text),
-            tip_btn(
-                button(icons::scissors(13.5, p.text))
-                    .on_press(VideoMessage::SplitAtPlayhead)
-                    .padding(Padding::from([5, 8]))
-                    .style(theme::secondary_btn_style(p)),
-                lang.pick("Split at playhead (S)", "Cắt đôi tại vạch đỏ (S)"),
-                p,
-            ),
-            tip_btn(
-                button(icons::trash(13.5, p.error_fg))
-                    .on_press_maybe(self.selected_clip.is_some().then_some(VideoMessage::DeleteSelected))
-                    .padding(Padding::from([5, 8]))
-                    .style(theme::secondary_btn_style(p)),
-                lang.pick("Delete clip (Del)", "Xóa đoạn chọn (Del)"),
-                p,
-            ),
-            tip_btn(
-                button(icons::camera(13.5, p.text))
-                    .on_press(VideoMessage::GrabFrame)
-                    .padding(Padding::from([5, 8]))
-                    .style(theme::secondary_btn_style(p)),
-                lang.pick("Save current frame (PNG)", "Chụp khung hình hiện tại (PNG)"),
-                p,
-            ),
             space::horizontal(),
-            button(text(lang.pick("View", "Xem")).size(11.0))
-                .on_press(VideoMessage::SetViewerMode(ViewerMode::Preview))
-                .padding(Padding::from([4, 8]))
-                .style(theme::filter_btn_style(p, self.viewer_mode == ViewerMode::Preview)),
-            button(text("Crop").size(11.0))
-                .on_press(VideoMessage::SetViewerMode(ViewerMode::Crop))
-                .padding(Padding::from([4, 8]))
-                .style(theme::filter_btn_style(p, self.viewer_mode == ViewerMode::Crop)),
-            button(text(lang.pick("Blur / Logo", "Che logo")).size(11.0))
-                .on_press(VideoMessage::SetViewerMode(ViewerMode::Blur))
-                .padding(Padding::from([4, 8]))
-                .style(theme::filter_btn_style(p, self.viewer_mode == ViewerMode::Blur)),
+            text(meta_info).size(11.0).color(p.muted),
         ]
         .spacing(6)
         .align_y(Alignment::Center);
 
-        let viewer_col = column![viewer_area, transport].spacing(8).width(Length::FillPortion(3)).height(Length::Fill);
-
-        // Inspector sidebar
-        let inspector = self.view_inspector(p, lang);
-
-        let mid_row = row![viewer_col, inspector]
-            .spacing(12)
+        let monitor_col = column![viewer_area, transport]
+            .spacing(6)
             .width(Length::Fill)
             .height(Length::Fill);
 
-        // Timeline bar
+        // 3. Right Panel (300px): Source (default) / Properties / Export
+        let right_panel = self.view_right_panel(p, lang);
+
+        let mid_row = row![monitor_col, right_panel]
+            .spacing(10)
+            .width(Length::Fill)
+            .height(Length::Fill);
+
+        // 4. Bottom: 2-layer scrollable multi-track Timeline (V1, A1, A2, A3...)
+        let n_audio = self.timeline.visible_audio_track_count();
         let tl_header = row![
-            text(lang.pick("Timeline", "Dòng thời gian")).size(11.5).color(p.muted),
+            text(format!(
+                "V1 · {}",
+                (0..n_audio)
+                    .map(|i| format!("A{}", i + 1))
+                    .collect::<Vec<_>>()
+                    .join(" · ")
+            ))
+            .size(11.0)
+            .color(p.muted),
             space::horizontal(),
             button(text("-").size(11.5))
                 .on_press(VideoMessage::ZoomOut)
@@ -1328,16 +1450,20 @@ impl VideoWorkspace {
                 .on_press(VideoMessage::ZoomIn)
                 .padding(Padding::from([2, 8]))
                 .style(theme::ghost_btn_style(p)),
+            button(text(lang.pick("Clear", "Xóa hết")).size(11.0).color(p.error_fg))
+                .on_press_maybe((!self.exporting).then_some(VideoMessage::ClearAll))
+                .padding(Padding::from([2, 8]))
+                .style(theme::ghost_btn_style(p)),
         ]
-        .spacing(6)
+        .spacing(5)
         .align_y(Alignment::Center);
 
         let tl_canvas = video_timeline::timeline_canvas(
             &self.timeline,
             &self.filmstrips,
             self.playhead,
-            self.selected_clip,
-            self.audio_selected,
+            self.selected_clip_id,
+            self.tool,
             self.timeline_zoom,
             self.timeline_scroll,
             p,
@@ -1346,230 +1472,350 @@ impl VideoWorkspace {
         )
         .map(VideoMessage::Timeline);
 
-        let tl_box = container(column![tl_header, tl_canvas].spacing(6))
-            .padding(10)
+        let tl_scroll = container(
+            scrollable(tl_canvas)
+                .width(Length::Fill)
+                .direction(theme::hidden_scroll_dir())
+                .style(theme::scroll_style(p)),
+        )
+        .width(Length::Fill)
+        .max_height(210.0);
+
+        let tl_box = container(column![tl_header, tl_scroll].spacing(5))
+            .padding(8)
             .width(Length::Fill)
             .style(theme::card_style(p));
 
-        column![top_bar, mid_row, tl_box]
-            .spacing(10)
+        column![toolbar, mid_row, tl_box]
+            .spacing(8)
             .width(Length::Fill)
             .height(Length::Fill)
             .into()
     }
 
-    fn view_inspector(&self, p: theme::Palette, lang: Lang) -> Element<'_, VideoMessage> {
+    fn view_right_panel(&self, p: theme::Palette, lang: Lang) -> Element<'_, VideoMessage> {
         let tabs = row![
-            button(text("Clip").size(11.5))
-                .on_press(VideoMessage::SetInspectorTab(InspectorTab::Clip))
-                .padding(Padding::from([5, 12]))
+            button(text(lang.pick("Source", "Nguồn")).size(11.0))
+                .on_press(VideoMessage::SetRightTab(RightTab::Source))
+                .padding(Padding::from([5, 6]))
                 .width(Length::Fill)
-                .style(theme::filter_btn_style(p, self.inspector_tab == InspectorTab::Clip)),
-            button(text(lang.pick("Export", "Xuất tệp")).size(11.5))
-                .on_press(VideoMessage::SetInspectorTab(InspectorTab::Export))
-                .padding(Padding::from([5, 12]))
+                .style(theme::filter_btn_style(p, self.right_tab == RightTab::Source)),
+            button(text(lang.pick("Props", "Thuộc tính")).size(11.0))
+                .on_press(VideoMessage::SetRightTab(RightTab::Properties))
+                .padding(Padding::from([5, 6]))
                 .width(Length::Fill)
-                .style(theme::filter_btn_style(p, self.inspector_tab == InspectorTab::Export)),
+                .style(theme::filter_btn_style(p, self.right_tab == RightTab::Properties)),
+            button(text(lang.pick("Export", "Xuất")).size(11.0))
+                .on_press(VideoMessage::SetRightTab(RightTab::Export))
+                .padding(Padding::from([5, 6]))
+                .width(Length::Fill)
+                .style(theme::filter_btn_style(p, self.right_tab == RightTab::Export)),
         ]
-        .spacing(6);
+        .spacing(4);
 
-        let mut body = Column::new().spacing(10).width(Length::Fill);
+        let mut body = Column::new().spacing(8).width(Length::Fill);
 
-        match self.inspector_tab {
-            InspectorTab::Clip => {
-                if let Some(idx) = self.selected_clip {
-                    if let Some(clip) = self.timeline.clips.get(idx) {
-                        let can_left = idx > 0;
-                        let can_right = idx + 1 < self.timeline.clips.len();
-                        body = body
-                            .push(
-                                row![
-                                    text(lang.pick("Order", "Thứ tự")).size(11.5).color(p.muted).width(Length::Fill),
-                                    button(text("←").size(11.5))
-                                        .on_press_maybe(can_left.then_some(VideoMessage::MoveSelected(-1)))
-                                        .padding(Padding::from([3, 9]))
-                                        .style(theme::secondary_btn_style(p)),
-                                    button(text("→").size(11.5))
-                                        .on_press_maybe(can_right.then_some(VideoMessage::MoveSelected(1)))
-                                        .padding(Padding::from([3, 9]))
-                                        .style(theme::secondary_btn_style(p)),
-                                ]
-                                .spacing(6)
-                                .align_y(Alignment::Center),
-                            )
-                            .push(text(lang.pick("Trim (MM:SS.d)", "Cắt mốc (MM:SS.d)")).size(11.5).color(p.muted))
-                            .push(
-                                row![
-                                    text_input("00:00.0", &self.in_str)
-                                        .on_input(VideoMessage::InInputChanged)
-                                        .on_submit(VideoMessage::ApplyTrimInputs)
-                                        .size(11.5)
-                                        .padding(Padding::from([5, 8]))
-                                        .width(Length::Fill)
-                                        .style(theme::input_style(p)),
-                                    text_input("00:00.0", &self.out_str)
-                                        .on_input(VideoMessage::OutInputChanged)
-                                        .on_submit(VideoMessage::ApplyTrimInputs)
-                                        .size(11.5)
-                                        .padding(Padding::from([5, 8]))
-                                        .width(Length::Fill)
-                                        .style(theme::input_style(p)),
-                                    button(text("OK").size(11.0))
-                                        .on_press(VideoMessage::ApplyTrimInputs)
-                                        .padding(Padding::from([5, 8]))
-                                        .style(theme::secondary_btn_style(p)),
-                                ]
-                                .spacing(5),
-                            )
-                            .push(text(lang.pick("Transform", "Xoay & Lật")).size(11.5).color(p.muted))
-                            .push(
-                                row![
-                                    button(text("⟲ 90°").size(11.0))
-                                        .on_press(VideoMessage::RotateClip(-90))
-                                        .padding(Padding::from([4, 8]))
-                                        .style(theme::secondary_btn_style(p)),
-                                    button(text("⟳ 90°").size(11.0))
-                                        .on_press(VideoMessage::RotateClip(90))
-                                        .padding(Padding::from([4, 8]))
-                                        .style(theme::secondary_btn_style(p)),
-                                    button(text(lang.pick("Flip H", "Lật ngang")).size(11.0))
-                                        .on_press(VideoMessage::FlipH)
-                                        .padding(Padding::from([4, 8]))
-                                        .style(theme::filter_btn_style(p, clip.flip_h)),
-                                    button(text(lang.pick("Flip V", "Lật dọc")).size(11.0))
-                                        .on_press(VideoMessage::FlipV)
-                                        .padding(Padding::from([4, 8]))
-                                        .style(theme::filter_btn_style(p, clip.flip_v)),
-                                ]
-                                .spacing(5),
-                            );
+        match self.right_tab {
+            RightTab::Source => {
+                body = body.push(
+                    button(
+                        row![
+                            icons::upload(12.5, p.primary_fg),
+                            text(lang.pick("Add files", "Thêm tệp")).size(11.5),
+                        ]
+                        .spacing(6)
+                        .align_y(Alignment::Center),
+                    )
+                    .on_press(VideoMessage::PickMedia)
+                    .padding(Padding::from([6, 12]))
+                    .width(Length::Fill)
+                    .style(theme::primary_btn_style(p)),
+                );
 
-                        // Crop aspect controls
-                        let aspects: Vec<String> = ["Free", "16:9", "9:16", "1:1", "4:3", "4:5"]
-                            .iter()
-                            .map(|s| s.to_string())
-                            .collect();
-                        body = body.push(
+                for (s_idx, src) in self.timeline.sources.iter().enumerate() {
+                    let pill_txt = if src.is_audio_only {
+                        format!("Audio · {}A", src.audio_streams.len())
+                    } else if src.audio_streams.is_empty() {
+                        "V".into()
+                    } else {
+                        format!("V+{}A", src.audio_streams.len())
+                    };
+                    let dim_txt = if src.is_audio_only {
+                        video_tools::format_timecode(src.duration)
+                    } else {
+                        format!("{}×{} · {}", src.width, src.height, video_tools::format_timecode(src.duration))
+                    };
+                    let card = container(
+                        column![
                             row![
-                                text("Crop").size(11.5).color(p.muted).width(Length::Fill),
-                                pick_list(aspects, Some(self.crop_aspect.clone()), VideoMessage::CropAspectPicked)
-                                    .text_size(11.0)
-                                    .padding(Padding::from([4, 8]))
-                                    .width(92)
-                                    .style(theme::pick_style(p))
-                                    .menu_style(theme::menu_style(p)),
-                                button(text(lang.pick("Reset", "Bỏ")).size(11.0))
-                                    .on_press_maybe(clip.crop.is_some().then_some(VideoMessage::ResetCrop))
-                                    .padding(Padding::from([4, 8]))
-                                    .style(theme::ghost_btn_style(p)),
+                                if src.is_audio_only {
+                                    icons::music(12.0, p.success)
+                                } else {
+                                    icons::video(12.0, p.muted)
+                                },
+                                text(&src.name).size(11.5).color(p.text).width(Length::Fill),
+                                container(text(pill_txt).size(9.5).color(p.text))
+                                    .padding(Padding::from([1, 5]))
+                                    .style(theme::card_style(p)),
                             ]
                             .spacing(6)
                             .align_y(Alignment::Center),
+                            row![
+                                text(dim_txt).size(10.5).color(p.muted).width(Length::Fill),
+                                button(text(lang.pick("+ Timeline", "+ Timeline")).size(10.0))
+                                    .on_press(VideoMessage::AppendSource(s_idx))
+                                    .padding(Padding::from([2, 7]))
+                                    .style(theme::secondary_btn_style(p)),
+                                button(icons::close(11.5, p.error_fg))
+                                    .on_press(VideoMessage::RemoveSource(s_idx))
+                                    .padding(Padding::from([2, 5]))
+                                    .style(theme::ghost_btn_style(p)),
+                            ]
+                            .spacing(4)
+                            .align_y(Alignment::Center),
+                        ]
+                        .spacing(5),
+                    )
+                    .padding(8)
+                    .width(Length::Fill)
+                    .style(theme::dropzone_style(p, false));
+                    body = body.push(card);
+                }
+            }
+            RightTab::Properties => {
+                if let Some(vi) = self.selected_video_idx() {
+                    let clip = &self.timeline.video_clips[vi];
+                    let can_left = vi > 0;
+                    let can_right = vi + 1 < self.timeline.video_clips.len();
+                    let linked_vol = clip
+                        .link_group
+                        .and_then(|lg| {
+                            self.timeline
+                                .audio_clips
+                                .iter()
+                                .find(|a| a.link_group == Some(lg))
+                                .map(|a| a.volume)
+                        });
+                    body = body
+                        .push(
+                            row![
+                                text(lang.pick("Order (V1)", "Thứ tự (V1)")).size(11.5).color(p.muted).width(Length::Fill),
+                                button(text("←").size(11.5))
+                                    .on_press_maybe(can_left.then_some(VideoMessage::MoveSelected(-1)))
+                                    .padding(Padding::from([3, 8]))
+                                    .style(theme::secondary_btn_style(p)),
+                                button(text("→").size(11.5))
+                                    .on_press_maybe(can_right.then_some(VideoMessage::MoveSelected(1)))
+                                    .padding(Padding::from([3, 8]))
+                                    .style(theme::secondary_btn_style(p)),
+                            ]
+                            .spacing(5)
+                            .align_y(Alignment::Center),
+                        )
+                        .push(text(lang.pick("Trim (MM:SS.d)", "Cắt mốc (MM:SS.d)")).size(11.0).color(p.muted))
+                        .push(
+                            row![
+                                text_input("00:00.0", &self.in_str)
+                                    .on_input(VideoMessage::InInputChanged)
+                                    .on_submit(VideoMessage::ApplyTrimInputs)
+                                    .size(11.0)
+                                    .padding(Padding::from([4, 7]))
+                                    .width(Length::Fill)
+                                    .style(theme::input_style(p)),
+                                text_input("00:00.0", &self.out_str)
+                                    .on_input(VideoMessage::OutInputChanged)
+                                    .on_submit(VideoMessage::ApplyTrimInputs)
+                                    .size(11.0)
+                                    .padding(Padding::from([4, 7]))
+                                    .width(Length::Fill)
+                                    .style(theme::input_style(p)),
+                                button(text("OK").size(10.5))
+                                    .on_press(VideoMessage::ApplyTrimInputs)
+                                    .padding(Padding::from([4, 8]))
+                                    .style(theme::secondary_btn_style(p)),
+                            ]
+                            .spacing(4),
+                        )
+                        .push(text(lang.pick("Transform", "Xoay & Lật")).size(11.0).color(p.muted))
+                        .push(
+                            row![
+                                button(text("⟲ 90°").size(10.5))
+                                    .on_press(VideoMessage::RotateClip(-90))
+                                    .padding(Padding::from([4, 7]))
+                                    .style(theme::secondary_btn_style(p)),
+                                button(text("⟳ 90°").size(10.5))
+                                    .on_press(VideoMessage::RotateClip(90))
+                                    .padding(Padding::from([4, 7]))
+                                    .style(theme::secondary_btn_style(p)),
+                                button(text(lang.pick("Flip H", "Lật H")).size(10.5))
+                                    .on_press(VideoMessage::FlipH)
+                                    .padding(Padding::from([4, 7]))
+                                    .style(theme::filter_btn_style(p, clip.flip_h)),
+                                button(text(lang.pick("Flip V", "Lật V")).size(10.5))
+                                    .on_press(VideoMessage::FlipV)
+                                    .padding(Padding::from([4, 7]))
+                                    .style(theme::filter_btn_style(p, clip.flip_v)),
+                            ]
+                            .spacing(4),
                         );
 
-                        // Blur / Remove Logo controls
-                        body = body.push(
+                    let aspects: Vec<String> = ["Free", "16:9", "9:16", "1:1", "4:3", "4:5"]
+                        .iter()
+                        .map(|s| s.to_string())
+                        .collect();
+                    body = body
+                        .push(
                             row![
-                                button(text(lang.pick("Blur", "Làm mờ")).size(11.0))
-                                    .on_press(VideoMessage::SetBlurDelogo(false))
+                                text("Crop").size(11.0).color(p.muted).width(Length::Fill),
+                                pick_list(aspects, Some(self.crop_aspect.clone()), VideoMessage::CropAspectPicked)
+                                    .text_size(11.0)
                                     .padding(Padding::from([4, 8]))
-                                    .style(theme::filter_btn_style(p, !self.blur_is_delogo)),
-                                button(text(lang.pick("Delogo", "Xóa logo")).size(11.0))
-                                    .on_press(VideoMessage::SetBlurDelogo(true))
-                                    .padding(Padding::from([4, 8]))
-                                    .style(theme::filter_btn_style(p, self.blur_is_delogo)),
-                                space::horizontal(),
-                                button(text(format!("{} ({})", lang.pick("Clear", "Xóa"), clip.blurs.len())).size(11.0))
-                                    .on_press_maybe((!clip.blurs.is_empty()).then_some(VideoMessage::ClearBlurs))
-                                    .padding(Padding::from([4, 8]))
+                                    .width(88)
+                                    .style(theme::pick_style(p))
+                                    .menu_style(theme::menu_style(p)),
+                                button(text(lang.pick("Reset", "Bỏ")).size(10.5))
+                                    .on_press_maybe(clip.crop.is_some().then_some(VideoMessage::ResetCrop))
+                                    .padding(Padding::from([4, 7]))
                                     .style(theme::ghost_btn_style(p)),
                             ]
                             .spacing(5)
                             .align_y(Alignment::Center),
-                        );
-
-                        // Speed & Volume
-                        let speeds: Vec<String> = ["0.25x", "0.5x", "0.75x", "1x", "1.25x", "1.5x", "2x", "3x", "4x"]
-                            .iter()
-                            .map(|s| s.to_string())
-                            .collect();
-                        let cur_spd = format_speed(clip.speed);
-                        body = body
-                            .push(
-                                row![
-                                    text(lang.pick("Speed", "Tốc độ")).size(11.5).color(p.muted).width(Length::Fill),
-                                    pick_list(speeds, Some(cur_spd), VideoMessage::SpeedPicked)
-                                        .text_size(11.0)
-                                        .padding(Padding::from([4, 8]))
-                                        .width(86)
-                                        .style(theme::pick_style(p))
-                                        .menu_style(theme::menu_style(p)),
-                                ]
-                                .align_y(Alignment::Center),
-                            )
-                            .push(
-                                row![
-                                    button(if clip.muted {
-                                        icons::volume_off(13.5, p.error_fg)
-                                    } else {
-                                        icons::volume_on(13.5, p.text)
-                                    })
-                                    .on_press(VideoMessage::ToggleMute)
-                                    .padding(Padding::from([3, 6]))
-                                    .style(theme::ghost_btn_style(p)),
-                                    text(format!("{:.0}%", clip.volume * 100.0)).size(11.5).color(p.text).width(42),
-                                    slider(0.0..=2.0, clip.volume, VideoMessage::VolumeChanged)
-                                        .step(0.05_f32)
-                                        .style(theme::slider_style(p)),
-                                ]
-                                .spacing(6)
-                                .align_y(Alignment::Center),
-                            );
-                    }
-                }
-
-                // Track A2 card section
-                if let Some(ref a2) = self.timeline.audio_track {
-                    body = body
-                        .push(container(space::horizontal()).height(1).width(Length::Fill).style(theme::divider_style(p)))
-                        .push(
-                            row![
-                                text(format!("A2 · {}", a2.name)).size(11.5).color(p.text).width(Length::Fill),
-                                button(icons::close(12.0, p.error_fg))
-                                    .on_press(VideoMessage::RemoveAudioTrack)
-                                    .padding(Padding::from([3, 6]))
-                                    .style(theme::ghost_btn_style(p)),
-                            ]
-                            .align_y(Alignment::Center),
                         )
                         .push(
                             row![
-                                button(if a2.muted {
+                                button(text(lang.pick("Blur", "Làm mờ")).size(10.5))
+                                    .on_press(VideoMessage::SetBlurDelogo(false))
+                                    .padding(Padding::from([4, 7]))
+                                    .style(theme::filter_btn_style(p, !self.blur_is_delogo)),
+                                button(text(lang.pick("Delogo", "Xóa logo")).size(10.5))
+                                    .on_press(VideoMessage::SetBlurDelogo(true))
+                                    .padding(Padding::from([4, 7]))
+                                    .style(theme::filter_btn_style(p, self.blur_is_delogo)),
+                                space::horizontal(),
+                                button(text(format!("{} ({})", lang.pick("Clear", "Xóa"), clip.blurs.len())).size(10.5))
+                                    .on_press_maybe((!clip.blurs.is_empty()).then_some(VideoMessage::ClearBlurs))
+                                    .padding(Padding::from([4, 7]))
+                                    .style(theme::ghost_btn_style(p)),
+                            ]
+                            .spacing(4)
+                            .align_y(Alignment::Center),
+                        );
+
+                    let speeds: Vec<String> = ["0.25x", "0.5x", "0.75x", "1x", "1.25x", "1.5x", "2x", "3x", "4x"]
+                        .iter()
+                        .map(|s| s.to_string())
+                        .collect();
+                    body = body.push(
+                        row![
+                            text(lang.pick("Speed", "Tốc độ")).size(11.0).color(p.muted).width(Length::Fill),
+                            pick_list(speeds, Some(format_speed(clip.speed)), VideoMessage::SpeedPicked)
+                                .text_size(11.0)
+                                .padding(Padding::from([4, 8]))
+                                .width(84)
+                                .style(theme::pick_style(p))
+                                .menu_style(theme::menu_style(p)),
+                        ]
+                        .align_y(Alignment::Center),
+                    );
+                    if let Some(lv) = linked_vol {
+                        body = body.push(
+                            row![
+                                text(lang.pick("Linked vol", "Âm liên kết")).size(11.0).color(p.muted).width(70),
+                                text(format!("{:.0}%", lv * 100.0)).size(11.0).color(p.text).width(38),
+                                slider(0.0..=2.0, lv, VideoMessage::AudioVolumeChanged)
+                                    .step(0.05_f32)
+                                    .style(theme::slider_style(p)),
+                            ]
+                            .spacing(5)
+                            .align_y(Alignment::Center),
+                        );
+                    }
+                } else if let Some(ai) = self.selected_audio_idx() {
+                    let ac = &self.timeline.audio_clips[ai];
+                    let speeds: Vec<String> = ["0.25x", "0.5x", "0.75x", "1x", "1.25x", "1.5x", "2x", "3x", "4x"]
+                        .iter()
+                        .map(|s| s.to_string())
+                        .collect();
+                    body = body
+                        .push(
+                            text(format!(
+                                "Track A{} · {}",
+                                ac.track_idx + 1,
+                                self.timeline
+                                    .sources
+                                    .get(ac.source_idx)
+                                    .map(|s| s.name.as_str())
+                                    .unwrap_or("audio")
+                            ))
+                            .size(11.5)
+                            .color(p.text),
+                        )
+                        .push(text(lang.pick("Trim (MM:SS.d)", "Cắt mốc (MM:SS.d)")).size(11.0).color(p.muted))
+                        .push(
+                            row![
+                                text_input("00:00.0", &self.in_str)
+                                    .on_input(VideoMessage::InInputChanged)
+                                    .on_submit(VideoMessage::ApplyTrimInputs)
+                                    .size(11.0)
+                                    .padding(Padding::from([4, 7]))
+                                    .width(Length::Fill)
+                                    .style(theme::input_style(p)),
+                                text_input("00:00.0", &self.out_str)
+                                    .on_input(VideoMessage::OutInputChanged)
+                                    .on_submit(VideoMessage::ApplyTrimInputs)
+                                    .size(11.0)
+                                    .padding(Padding::from([4, 7]))
+                                    .width(Length::Fill)
+                                    .style(theme::input_style(p)),
+                                button(text("OK").size(10.5))
+                                    .on_press(VideoMessage::ApplyTrimInputs)
+                                    .padding(Padding::from([4, 8]))
+                                    .style(theme::secondary_btn_style(p)),
+                            ]
+                            .spacing(4),
+                        )
+                        .push(
+                            row![
+                                button(if ac.muted {
                                     icons::volume_off(13.0, p.error_fg)
                                 } else {
                                     icons::volume_on(13.0, p.text)
                                 })
-                                .on_press(VideoMessage::ToggleAudioMute)
+                                .on_press(VideoMessage::ToggleAudioClipMute)
                                 .padding(Padding::from([3, 6]))
                                 .style(theme::ghost_btn_style(p)),
-                                text(format!("{:.0}%", a2.volume * 100.0)).size(11.0).color(p.text).width(40),
-                                slider(0.0..=2.0, a2.volume, VideoMessage::AudioVolumeChanged)
+                                text(format!("{:.0}%", ac.volume * 100.0)).size(11.0).color(p.text).width(40),
+                                slider(0.0..=2.0, ac.volume, VideoMessage::AudioVolumeChanged)
                                     .step(0.05_f32)
                                     .style(theme::slider_style(p)),
                             ]
-                            .spacing(6)
+                            .spacing(5)
                             .align_y(Alignment::Center),
                         )
                         .push(
-                            checkbox(a2.loop_to_fit)
-                                .label(lang.pick("Loop audio to fit video", "Lặp nhạc phủ hết video"))
-                                .on_toggle(VideoMessage::ToggleAudioLoop)
-                                .style(theme::checkbox_style(p))
-                                .text_size(11.5),
+                            row![
+                                text(lang.pick("Speed", "Tốc độ")).size(11.0).color(p.muted).width(Length::Fill),
+                                pick_list(speeds, Some(format_speed(ac.speed)), VideoMessage::SpeedPicked)
+                                    .text_size(11.0)
+                                    .padding(Padding::from([4, 8]))
+                                    .width(84)
+                                    .style(theme::pick_style(p))
+                                    .menu_style(theme::menu_style(p)),
+                            ]
+                            .align_y(Alignment::Center),
                         );
+                } else {
+                    body = body.push(
+                        text(lang.pick(
+                            "Select a clip on the timeline to edit its properties.",
+                            "Chọn một clip trên timeline để chỉnh thuộc tính.",
+                        ))
+                        .size(11.5)
+                        .color(p.muted),
+                    );
                 }
             }
-            InspectorTab::Export => {
+            RightTab::Export => {
                 let fmts: Vec<String> = ["MP4", "MKV", "WebM", "MOV"]
                     .iter()
                     .map(|s| s.to_string())
@@ -1592,16 +1838,12 @@ impl VideoWorkspace {
                     .push(
                         row![
                             text(lang.pick("Format", "Định dạng")).size(11.5).color(p.muted).width(Length::Fill),
-                            pick_list(
-                                fmts,
-                                Some(self.export_opts.format.to_uppercase()),
-                                VideoMessage::FormatPicked,
-                            )
-                            .text_size(11.5)
-                            .padding(Padding::from([4, 9]))
-                            .width(105)
-                            .style(theme::pick_style(p))
-                            .menu_style(theme::menu_style(p)),
+                            pick_list(fmts, Some(self.export_opts.format.to_uppercase()), VideoMessage::FormatPicked)
+                                .text_size(11.5)
+                                .padding(Padding::from([4, 9]))
+                                .width(104)
+                                .style(theme::pick_style(p))
+                                .menu_style(theme::menu_style(p)),
                         ]
                         .align_y(Alignment::Center),
                     )
@@ -1611,7 +1853,7 @@ impl VideoWorkspace {
                             pick_list(res_opts, Some(cur_res), VideoMessage::ResolutionPicked)
                                 .text_size(11.5)
                                 .padding(Padding::from([4, 9]))
-                                .width(105)
+                                .width(104)
                                 .style(theme::pick_style(p))
                                 .menu_style(theme::menu_style(p)),
                         ]
@@ -1620,20 +1862,16 @@ impl VideoWorkspace {
                     .push(
                         row![
                             text(lang.pick("Loop", "Lặp video")).size(11.5).color(p.muted).width(Length::Fill),
-                            pick_list(
-                                loops,
-                                Some(format!("{}x", self.export_opts.loop_count)),
-                                VideoMessage::LoopChanged,
-                            )
-                            .text_size(11.5)
-                            .padding(Padding::from([4, 9]))
-                            .width(74)
-                            .style(theme::pick_style(p))
-                            .menu_style(theme::menu_style(p)),
+                            pick_list(loops, Some(format!("{}x", self.export_opts.loop_count)), VideoMessage::LoopChanged)
+                                .text_size(11.5)
+                                .padding(Padding::from([4, 9]))
+                                .width(72)
+                                .style(theme::pick_style(p))
+                                .menu_style(theme::menu_style(p)),
                         ]
                         .align_y(Alignment::Center),
                     )
-                    .push(text(lang.pick("Target size (MB)", "Dung lượng mục tiêu (MB)")).size(11.5).color(p.muted))
+                    .push(text(lang.pick("Target size (MB)", "Dung lượng mục tiêu (MB)")).size(11.0).color(p.muted))
                     .push(
                         row![
                             button(text(lang.pick("Off", "Tắt")).size(10.5))
@@ -1664,17 +1902,14 @@ impl VideoWorkspace {
                     )
                     .push(
                         checkbox(self.export_opts.frame_accurate)
-                            .label(lang.pick(
-                                "Frame-accurate cut (re-encode)",
-                                "Cắt chính xác từng khung hình",
-                            ))
+                            .label(lang.pick("Frame-accurate cut", "Cắt chính xác từng frame"))
                             .on_toggle(VideoMessage::ToggleFrameAccurate)
                             .style(theme::checkbox_style(p))
-                            .text_size(11.5),
+                            .text_size(11.0),
                     )
                     .push(
                         text(if fast_copy {
-                            lang.pick("Mode: Fast copy (lossless, ~1s)", "Chế độ: Cắt nhanh nguyên bản (~1 giây)")
+                            lang.pick("Mode: Fast copy (lossless)", "Chế độ: Cắt nhanh nguyên bản")
                         } else {
                             lang.pick("Mode: Smart re-encode (GPU/CPU)", "Chế độ: Render thông minh (GPU/CPU)")
                         })
@@ -1704,9 +1939,9 @@ impl VideoWorkspace {
                         );
                 } else {
                     body = body.push(
-                        button(text(lang.pick("Export Video", "Xuất video")).size(12.5))
-                            .on_press(VideoMessage::StartExport)
-                            .padding(Padding::from([8, 16]))
+                        button(text(lang.pick("Export Video", "Xuất video")).size(12.0))
+                            .on_press_maybe((!self.timeline.video_clips.is_empty()).then_some(VideoMessage::StartExport))
+                            .padding(Padding::from([8, 14]))
                             .width(Length::Fill)
                             .style(theme::primary_btn_style(p)),
                     );
@@ -1751,12 +1986,20 @@ impl VideoWorkspace {
             .width(Length::Fill)
             .height(Length::Fill),
         )
-        .padding(12)
-        .width(292)
+        .padding(10)
+        .width(300)
         .height(Length::Fill)
         .style(theme::card_style(p))
         .into()
     }
+}
+
+fn bar_sep<'a>(p: theme::Palette) -> Element<'a, VideoMessage> {
+    container(space::horizontal())
+        .width(1)
+        .height(18)
+        .style(theme::divider_style(p))
+        .into()
 }
 
 fn format_speed(spd: f32) -> String {
@@ -1804,7 +2047,7 @@ fn tip_btn<'a>(
         container(text(label).size(11.0).color(p.text))
             .padding(Padding::from([4, 8]))
             .style(theme::card_style(p)),
-        tooltip::Position::Top,
+        tooltip::Position::Bottom,
     )
     .into()
 }

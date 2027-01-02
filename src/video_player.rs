@@ -1,5 +1,5 @@
 use hustfy_lib::state::{find_binary, lock_unpoison, ScopedJob, CREATE_NO_WINDOW};
-use hustfy_lib::video_tools::{build_preview_args, VideoTimeline};
+use hustfy_lib::video_tools::{build_preview_args, rgb24_to_opaque_rgba, VideoTimeline};
 use std::io::Read;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,7 +17,6 @@ pub struct DecodedFrame {
     pub rgba: Vec<u8>,
 }
 
-const PREVIEW_MAX_W: u32 = 720;
 const PREVIEW_FPS: u32 = 24;
 
 #[cfg(windows)]
@@ -237,26 +236,32 @@ impl VideoPlayer {
             .is_some_and(|s| !s.finished.load(Ordering::Acquire))
     }
 
-    pub fn start(&mut self, timeline: &VideoTimeline, start_t: f64) -> Result<(), String> {
+    pub fn start(
+        &mut self,
+        timeline: &VideoTimeline,
+        start_t: f64,
+        half_res: bool,
+    ) -> Result<(), String> {
         self.stop();
         let ffmpeg = find_binary("ffmpeg")
             .ok_or("FFmpeg not found. Install FFmpeg in Settings → Updates.")?;
         let (v_args, a_args, out_w, out_h) =
-            build_preview_args(timeline, start_t, PREVIEW_MAX_W, PREVIEW_FPS)
-                .ok_or("Add a video clip first")?;
+            build_preview_args(timeline, start_t, half_res, PREVIEW_FPS)
+                .ok_or("Add a media clip first")?;
 
         let stop = Arc::new(AtomicBool::new(false));
         let finished = Arc::new(AtomicBool::new(false));
         let latest_frame = Arc::new(Mutex::new(None));
         let start_clock = Instant::now();
-        let frame_bytes = (out_w as usize) * (out_h as usize) * 4;
+        // Preview decoder outputs packed rgb24; expand to strictly opaque RGBA.
+        let frame_bytes = (out_w as usize) * (out_h as usize) * 3;
         let has_audio = timeline.has_any_audible_audio();
 
-        // Spawn video FFmpeg process
         let mut v_cmd = Command::new(&ffmpeg);
         #[cfg(windows)]
         v_cmd.creation_flags(CREATE_NO_WINDOW);
-        v_cmd.args(&v_args)
+        v_cmd
+            .args(&v_args)
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
         let mut v_proc = v_cmd
@@ -271,7 +276,6 @@ impl VideoPlayer {
         let v_stdout = v_proc.stdout.take();
         let video_child = Arc::new(Mutex::new(Some(v_proc)));
 
-        // Optional audio FFmpeg process
         let (audio_job, audio_child, a_stdout) = if has_audio {
             let mut a_cmd = Command::new(&ffmpeg);
             #[cfg(windows)]
@@ -303,13 +307,13 @@ impl VideoPlayer {
         let total_dur = timeline.total_duration();
         let video_thread = Some(std::thread::spawn(move || {
             if let Some(mut stdout) = v_stdout {
-                let mut buf = vec![0u8; frame_bytes];
+                let mut rgb_buf = vec![0u8; frame_bytes];
                 let mut frame_idx: u64 = 0;
                 loop {
                     if stop_v.load(Ordering::Acquire) {
                         break;
                     }
-                    if stdout.read_exact(&mut buf).is_err() {
+                    if stdout.read_exact(&mut rgb_buf).is_err() {
                         break;
                     }
                     if stop_v.load(Ordering::Acquire) {
@@ -321,7 +325,6 @@ impl VideoPlayer {
                         let wait = (target_elapsed - actual_elapsed).min(0.25);
                         std::thread::sleep(Duration::from_secs_f64(wait));
                     } else if actual_elapsed > target_elapsed + 0.12 {
-                        // Drop late frame so playback stays synced with audio clock.
                         frame_idx += 1;
                         continue;
                     }
@@ -330,7 +333,7 @@ impl VideoPlayer {
                         timeline_pos: t_pos,
                         width: out_w,
                         height: out_h,
-                        rgba: buf.clone(),
+                        rgba: rgb24_to_opaque_rgba(&rgb_buf),
                     });
                     frame_idx += 1;
                 }
@@ -385,7 +388,6 @@ impl VideoPlayer {
         Ok(())
     }
 
-    /// Returns `(latest_decoded_frame, reached_end)`.
     pub fn poll_frame(&mut self) -> (Option<DecodedFrame>, bool) {
         let Some(ref s) = self.session else {
             return (None, false);
@@ -411,7 +413,6 @@ impl VideoPlayer {
             let _ = c.kill();
             let _ = c.wait();
         }
-        // Drop job objects to guarantee any child decoder process is terminated immediately.
         drop(s.video_job.take());
         drop(s.audio_job.take());
         if let Some(th) = s.video_thread.take() {

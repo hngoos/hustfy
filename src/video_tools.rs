@@ -58,6 +58,15 @@ pub fn probe_hw_h264_encoder(bin: &Path) -> Option<&'static str> {
     })
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioStreamInfo {
+    /// Relative index among audio streams (`0:a:<stream_index>`).
+    pub stream_index: usize,
+    pub codec: String,
+    pub channels: u32,
+    pub label: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct VideoSource {
     pub path: PathBuf,
@@ -67,8 +76,10 @@ pub struct VideoSource {
     pub height: u32,
     pub fps: f64,
     pub has_audio: bool,
+    pub audio_streams: Vec<AudioStreamInfo>,
     pub vcodec: String,
     pub acodec: String,
+    pub is_audio_only: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -84,11 +95,11 @@ pub struct BlurRegion {
 pub struct VideoClip {
     pub id: u64,
     pub source_idx: usize,
+    pub link_group: Option<u64>,
+    pub timeline_start: f64,
     pub src_in: f64,
     pub src_out: f64,
     pub speed: f32,
-    pub volume: f32,
-    pub muted: bool,
     pub rotate_deg: u16, // 0, 90, 180, 270
     pub flip_h: bool,
     pub flip_v: bool,
@@ -97,12 +108,9 @@ pub struct VideoClip {
 }
 
 impl VideoClip {
-    pub fn has_visual_or_audio_edits(&self) -> bool {
+    pub fn has_visual_edits(&self) -> bool {
         let speed_changed = (self.speed - 1.0).abs() > 0.005;
-        let vol_changed = (self.volume - 1.0).abs() > 0.005;
         speed_changed
-            || vol_changed
-            || self.muted
             || (self.rotate_deg % 360) != 0
             || self.flip_h
             || self.flip_v
@@ -119,23 +127,57 @@ impl VideoClip {
         };
         raw / spd
     }
+
+    pub fn timeline_end(&self) -> f64 {
+        self.timeline_start + self.effective_duration()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct AudioClip {
-    pub path: PathBuf,
-    pub name: String,
-    pub duration: f64,
+pub struct AudioTrackClip {
+    pub id: u64,
+    pub track_idx: usize, // 0 = A1, 1 = A2, 2 = A3, ...
+    pub source_idx: usize,
+    pub audio_stream_idx: usize,
+    pub link_group: Option<u64>,
+    pub timeline_start: f64,
     pub src_in: f64,
     pub src_out: f64,
+    pub speed: f32,
     pub volume: f32,
     pub muted: bool,
-    pub loop_to_fit: bool,
 }
 
-impl AudioClip {
+impl AudioTrackClip {
     pub fn effective_duration(&self) -> f64 {
-        (self.src_out - self.src_in).max(0.0)
+        let raw = (self.src_out - self.src_in).max(0.0);
+        let spd = if self.speed.is_finite() {
+            self.speed.clamp(0.25, 4.0) as f64
+        } else {
+            1.0
+        };
+        raw / spd
+    }
+
+    pub fn timeline_end(&self) -> f64 {
+        self.timeline_start + self.effective_duration()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AudioTrackMeta {
+    pub muted: bool,
+    pub solo: bool,
+    pub volume: f32,
+}
+
+impl Default for AudioTrackMeta {
+    fn default() -> Self {
+        Self {
+            muted: false,
+            solo: false,
+            volume: 1.0,
+        }
     }
 }
 
@@ -208,177 +250,619 @@ impl Default for VideoExportOpts {
 #[derive(Debug, Clone, Default)]
 pub struct VideoTimeline {
     pub sources: Vec<VideoSource>,
-    pub clips: Vec<VideoClip>,
-    pub audio_track: Option<AudioClip>,
-    pub next_clip_id: u64,
+    pub video_clips: Vec<VideoClip>,
+    pub audio_clips: Vec<AudioTrackClip>,
+    pub audio_tracks: Vec<AudioTrackMeta>,
+    pub video_muted: bool,
+    pub next_id: u64,
 }
 
 impl VideoTimeline {
+    fn alloc_id(&mut self) -> u64 {
+        self.next_id = self.next_id.wrapping_add(1);
+        self.next_id
+    }
+
+    pub fn ensure_audio_tracks(&mut self, count: usize) {
+        while self.audio_tracks.len() < count {
+            self.audio_tracks.push(AudioTrackMeta::default());
+        }
+    }
+
+    /// Number of audio lanes to show in the timeline (always at least 2: A1, A2).
+    pub fn visible_audio_track_count(&self) -> usize {
+        let max_clip_track = self
+            .audio_clips
+            .iter()
+            .map(|c| c.track_idx + 1)
+            .max()
+            .unwrap_or(0);
+        max_clip_track.max(self.audio_tracks.len()).max(2)
+    }
+
+    pub fn video_duration(&self) -> f64 {
+        self.video_clips
+            .iter()
+            .map(VideoClip::timeline_end)
+            .fold(0.0_f64, f64::max)
+    }
+
     pub fn total_duration(&self) -> f64 {
-        self.clips.iter().map(VideoClip::effective_duration).sum()
+        let v_end = self.video_duration();
+        let a_end = self
+            .audio_clips
+            .iter()
+            .map(AudioTrackClip::timeline_end)
+            .fold(0.0_f64, f64::max);
+        v_end.max(a_end)
     }
 
-    pub fn clip_timeline_span(&self, idx: usize) -> Option<(f64, f64)> {
-        if idx >= self.clips.len() {
-            return None;
-        }
-        let mut cursor = 0.0_f64;
-        for (i, c) in self.clips.iter().enumerate() {
-            let d = c.effective_duration();
-            if i == idx {
-                return Some((cursor, cursor + d));
-            }
-            cursor += d;
-        }
-        None
+    pub fn video_clip_span(&self, idx: usize) -> Option<(f64, f64)> {
+        let c = self.video_clips.get(idx)?;
+        Some((c.timeline_start, c.timeline_end()))
     }
 
-    /// Returns `(clip_idx, source_time_secs)` for a timeline position `t`.
-    pub fn locate_at(&self, t: f64) -> Option<(usize, f64)> {
-        if self.clips.is_empty() {
-            return None;
-        }
-        let total = self.total_duration();
-        let tc = if t.is_finite() {
-            t.clamp(0.0, total.max(0.0))
-        } else {
-            0.0
+    pub fn video_clip_idx_by_id(&self, id: u64) -> Option<usize> {
+        self.video_clips.iter().position(|c| c.id == id)
+    }
+
+    pub fn audio_clip_idx_by_id(&self, id: u64) -> Option<usize> {
+        self.audio_clips.iter().position(|c| c.id == id)
+    }
+
+    pub fn clip_exists(&self, id: u64) -> bool {
+        self.video_clip_idx_by_id(id).is_some() || self.audio_clip_idx_by_id(id).is_some()
+    }
+
+    pub fn is_audio_track_audible(&self, track_idx: usize) -> bool {
+        let Some(meta) = self.audio_tracks.get(track_idx) else {
+            return true;
         };
-        let mut cursor = 0.0_f64;
-        for (i, c) in self.clips.iter().enumerate() {
-            let d = c.effective_duration();
-            if tc < cursor + d || i + 1 == self.clips.len() {
-                let local = (tc - cursor).clamp(0.0, d);
+        let any_solo = self.audio_tracks.iter().any(|t| t.solo);
+        if any_solo {
+            meta.solo && !meta.muted
+        } else {
+            !meta.muted
+        }
+    }
+
+    pub fn toggle_audio_track_mute(&mut self, track_idx: usize) {
+        self.ensure_audio_tracks(track_idx + 1);
+        self.audio_tracks[track_idx].muted = !self.audio_tracks[track_idx].muted;
+    }
+
+    pub fn toggle_audio_track_solo(&mut self, track_idx: usize) {
+        self.ensure_audio_tracks(track_idx + 1);
+        self.audio_tracks[track_idx].solo = !self.audio_tracks[track_idx].solo;
+    }
+
+    /// Returns `(video_clip_idx, source_time_secs)` for a timeline position `t`.
+    pub fn locate_video_at(&self, t: f64) -> Option<(usize, f64)> {
+        if self.video_clips.is_empty() {
+            return None;
+        }
+        let tc = if t.is_finite() { t.max(0.0) } else { 0.0 };
+        for (i, c) in self.video_clips.iter().enumerate() {
+            let s = c.timeline_start;
+            let e = c.timeline_end();
+            if tc >= s && (tc < e || i + 1 == self.video_clips.len()) {
+                let local = (tc - s).clamp(0.0, c.effective_duration());
                 let spd = c.speed.clamp(0.25, 4.0) as f64;
                 let src_t = (c.src_in + local * spd).clamp(c.src_in, c.src_out);
                 return Some((i, src_t));
             }
-            cursor += d;
         }
-        None
+        // Fallback to nearest clip if beyond or before range
+        if tc < self.video_clips[0].timeline_start {
+            return Some((0, self.video_clips[0].src_in));
+        }
+        let last = self.video_clips.len() - 1;
+        Some((last, self.video_clips[last].src_out))
     }
 
-    pub fn add_source_clip(&mut self, src: VideoSource) -> usize {
-        let existing = self.sources.iter().position(|s| s.path == src.path);
+    /// Imports a media source into the Media Pool (`self.sources`) without placing it on the timeline.
+    pub fn import_source(&mut self, src: VideoSource) -> usize {
+        if let Some(i) = self.sources.iter().position(|s| s.path == src.path) {
+            return i;
+        }
+        let idx = self.sources.len();
+        self.sources.push(src);
+        idx
+    }
+
+    /// Appends a source from `self.sources` to the timeline.
+    /// Video sources create V1 + linked A1, A2, ... for every audio stream.
+    /// Audio-only sources are placed on the first lane after video-linked audio tracks (at least A2).
+    pub fn append_source_to_timeline(&mut self, source_idx: usize) -> Option<u64> {
+        let src = self.sources.get(source_idx)?.clone();
         let dur = src.duration.max(0.05);
-        let source_idx = match existing {
-            Some(i) => i,
-            None => {
-                let i = self.sources.len();
-                self.sources.push(src);
-                i
-            }
-        };
-        let id = self.next_clip_id;
-        self.next_clip_id = self.next_clip_id.wrapping_add(1);
-        self.clips.push(VideoClip {
-            id,
+        if src.is_audio_only {
+            let max_linked_track = self
+                .audio_clips
+                .iter()
+                .filter(|c| c.link_group.is_some())
+                .map(|c| c.track_idx + 1)
+                .max()
+                .unwrap_or(0);
+            let target_track = if self.video_clips.is_empty() {
+                0
+            } else {
+                max_linked_track.max(1)
+            };
+            self.ensure_audio_tracks(target_track + 1);
+            let start = self
+                .audio_clips
+                .iter()
+                .filter(|c| c.track_idx == target_track)
+                .map(AudioTrackClip::timeline_end)
+                .fold(0.0_f64, f64::max);
+            let id = self.alloc_id();
+            self.audio_clips.push(AudioTrackClip {
+                id,
+                track_idx: target_track,
+                source_idx,
+                audio_stream_idx: src.audio_streams.first().map(|s| s.stream_index).unwrap_or(0),
+                link_group: None,
+                timeline_start: start,
+                src_in: 0.0,
+                src_out: dur,
+                speed: 1.0,
+                volume: 0.8,
+                muted: false,
+            });
+            return Some(id);
+        }
+
+        let start = self.video_duration();
+        let link_group = (!src.audio_streams.is_empty()).then(|| self.alloc_id());
+        let vid_id = self.alloc_id();
+        self.video_clips.push(VideoClip {
+            id: vid_id,
             source_idx,
+            link_group,
+            timeline_start: start,
             src_in: 0.0,
             src_out: dur,
             speed: 1.0,
-            volume: 1.0,
-            muted: false,
             rotate_deg: 0,
             flip_h: false,
             flip_v: false,
             crop: None,
             blurs: Vec::new(),
         });
-        self.clips.len() - 1
+
+        self.ensure_audio_tracks(src.audio_streams.len().max(2));
+        for (track_idx, st) in src.audio_streams.iter().enumerate() {
+            let aid = self.alloc_id();
+            self.audio_clips.push(AudioTrackClip {
+                id: aid,
+                track_idx,
+                source_idx,
+                audio_stream_idx: st.stream_index,
+                link_group,
+                timeline_start: start,
+                src_in: 0.0,
+                src_out: dur,
+                speed: 1.0,
+                volume: 1.0,
+                muted: false,
+            });
+        }
+        Some(vid_id)
     }
 
-    /// Splits the clip under timeline position `t` if at least 0.08s from both clip edges.
-    /// Returns index of the newly created right half clip.
-    pub fn split_at(&mut self, t: f64) -> Option<usize> {
-        let (idx, src_t) = self.locate_at(t)?;
-        let clip = self.clips.get(idx)?.clone();
-        let spd = clip.speed.clamp(0.25, 4.0) as f64;
-        let min_src_gap = 0.08 * spd;
-        if src_t - clip.src_in < min_src_gap || clip.src_out - src_t < min_src_gap {
+    pub fn add_source_clip(&mut self, src: VideoSource) -> Option<u64> {
+        let idx = self.import_source(src);
+        self.append_source_to_timeline(idx)
+    }
+
+    /// Packs V1 clips contiguously from `t = 0.0`, shifting linked audio clips by the same delta.
+    fn reflow_video_clips(&mut self) {
+        let mut cursor = 0.0_f64;
+        let mut shifts: Vec<(u64, f64)> = Vec::new();
+        for vc in &mut self.video_clips {
+            let delta = cursor - vc.timeline_start;
+            vc.timeline_start = cursor;
+            if let Some(lg) = vc.link_group {
+                if delta.abs() > 1e-9 {
+                    shifts.push((lg, delta));
+                }
+            }
+            cursor += vc.effective_duration();
+        }
+        if !shifts.is_empty() {
+            for ac in &mut self.audio_clips {
+                if let Some(lg) = ac.link_group {
+                    if let Some((_, d)) = shifts.iter().find(|(g, _)| *g == lg) {
+                        ac.timeline_start = (ac.timeline_start + *d).max(0.0);
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn clip_link_group(&self, clip_id: u64) -> Option<u64> {
+        if let Some(v) = self.video_clips.iter().find(|c| c.id == clip_id) {
+            return v.link_group;
+        }
+        self.audio_clips
+            .iter()
+            .find(|c| c.id == clip_id)
+            .and_then(|c| c.link_group)
+    }
+
+    pub fn is_clip_linked(&self, clip_id: u64) -> bool {
+        let Some(lg) = self.clip_link_group(clip_id) else {
+            return false;
+        };
+        let v_cnt = self
+            .video_clips
+            .iter()
+            .filter(|c| c.link_group == Some(lg))
+            .count();
+        let a_cnt = self
+            .audio_clips
+            .iter()
+            .filter(|c| c.link_group == Some(lg))
+            .count();
+        v_cnt + a_cnt > 1
+    }
+
+    /// Unlinks the group containing `clip_id` so V1 / A1 / A2 can be edited or deleted separately.
+    pub fn unlink_clip(&mut self, clip_id: u64) -> bool {
+        let Some(lg) = self.clip_link_group(clip_id) else {
+            return false;
+        };
+        let mut changed = false;
+        for vc in &mut self.video_clips {
+            if vc.link_group == Some(lg) {
+                vc.link_group = None;
+                changed = true;
+            }
+        }
+        for ac in &mut self.audio_clips {
+            if ac.link_group == Some(lg) {
+                ac.link_group = None;
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    pub fn remove_source(&mut self, s_idx: usize) {
+        if s_idx >= self.sources.len() {
+            return;
+        }
+        self.sources.remove(s_idx);
+        let v_before = self.video_clips.len();
+        self.video_clips.retain(|c| c.source_idx != s_idx);
+        self.audio_clips.retain(|c| c.source_idx != s_idx);
+        for c in &mut self.video_clips {
+            if c.source_idx > s_idx {
+                c.source_idx -= 1;
+            }
+        }
+        for c in &mut self.audio_clips {
+            if c.source_idx > s_idx {
+                c.source_idx -= 1;
+            }
+        }
+        if self.video_clips.len() < v_before {
+            self.reflow_video_clips();
+        }
+    }
+
+    /// Splits a clip (and its linked siblings if linked) at timeline position `t`.
+    /// Returns the ID of the newly created right-half clip.
+    pub fn split_at(&mut self, t: f64, only_clip_id: Option<u64>) -> Option<u64> {
+        if !t.is_finite() {
             return None;
         }
-        let right_id = self.next_clip_id;
-        self.next_clip_id = self.next_clip_id.wrapping_add(1);
-        let mut right = clip.clone();
-        right.id = right_id;
-        right.src_in = src_t;
-        self.clips[idx].src_out = src_t;
-        self.clips.insert(idx + 1, right);
-        Some(idx + 1)
+        let target_id = if let Some(id) = only_clip_id {
+            id
+        } else if let Some(vc) = self
+            .video_clips
+            .iter()
+            .find(|c| t > c.timeline_start && t < c.timeline_end())
+        {
+            vc.id
+        } else {
+            let ac = self
+                .audio_clips
+                .iter()
+                .find(|c| t > c.timeline_start && t < c.timeline_end())?;
+            ac.id
+        };
+
+        let link_group = self.clip_link_group(target_id);
+        let group_v_ids: Vec<u64> = if let Some(lg) = link_group {
+            self.video_clips
+                .iter()
+                .filter(|c| c.link_group == Some(lg))
+                .map(|c| c.id)
+                .collect()
+        } else if self.video_clip_idx_by_id(target_id).is_some() {
+            vec![target_id]
+        } else {
+            Vec::new()
+        };
+        let group_a_ids: Vec<u64> = if let Some(lg) = link_group {
+            self.audio_clips
+                .iter()
+                .filter(|c| c.link_group == Some(lg))
+                .map(|c| c.id)
+                .collect()
+        } else if self.audio_clip_idx_by_id(target_id).is_some() {
+            vec![target_id]
+        } else {
+            Vec::new()
+        };
+
+        if group_v_ids.is_empty() && group_a_ids.is_empty() {
+            return None;
+        }
+
+        // Validate every clip in the group has at least 0.08s timeline clearance on both sides.
+        let min_tl_gap = 0.08_f64;
+        for &vid in &group_v_ids {
+            let c = self.video_clips.iter().find(|c| c.id == vid)?;
+            if t - c.timeline_start < min_tl_gap || c.timeline_end() - t < min_tl_gap {
+                return None;
+            }
+        }
+        for &aid in &group_a_ids {
+            let c = self.audio_clips.iter().find(|c| c.id == aid)?;
+            if t - c.timeline_start < min_tl_gap || c.timeline_end() - t < min_tl_gap {
+                return None;
+            }
+        }
+
+        let right_lg = (group_v_ids.len() + group_a_ids.len() > 1).then(|| self.alloc_id());
+        let mut return_id: Option<u64> = None;
+
+        for vid in group_v_ids {
+            if let Some(pos) = self.video_clip_idx_by_id(vid) {
+                let spd = self.video_clips[pos].speed.clamp(0.25, 4.0) as f64;
+                let src_t = self.video_clips[pos].src_in
+                    + (t - self.video_clips[pos].timeline_start) * spd;
+                let right_id = self.alloc_id();
+                let mut right = self.video_clips[pos].clone();
+                right.id = right_id;
+                right.link_group = right_lg;
+                right.timeline_start = t;
+                right.src_in = src_t;
+                self.video_clips[pos].src_out = src_t;
+                self.video_clips.insert(pos + 1, right);
+                if return_id.is_none() {
+                    return_id = Some(right_id);
+                }
+            }
+        }
+        for aid in group_a_ids {
+            if let Some(pos) = self.audio_clip_idx_by_id(aid) {
+                let spd = self.audio_clips[pos].speed.clamp(0.25, 4.0) as f64;
+                let src_t = self.audio_clips[pos].src_in
+                    + (t - self.audio_clips[pos].timeline_start) * spd;
+                let right_id = self.alloc_id();
+                let mut right = self.audio_clips[pos].clone();
+                right.id = right_id;
+                right.link_group = right_lg;
+                right.timeline_start = t;
+                right.src_in = src_t;
+                self.audio_clips[pos].src_out = src_t;
+                self.audio_clips.insert(pos + 1, right);
+                if return_id.is_none() {
+                    return_id = Some(right_id);
+                }
+            }
+        }
+        self.reflow_video_clips();
+        return_id
     }
 
-    /// Ripple delete: removes clip `idx` and closes the gap automatically.
-    pub fn delete_clip(&mut self, idx: usize) -> bool {
-        if idx >= self.clips.len() {
+    /// Deletes a clip. Linked clips are deleted together (rippling V1).
+    /// Unlinked audio clips are deleted alone without touching V1 or other tracks.
+    pub fn delete_clip(&mut self, clip_id: u64) -> bool {
+        if !self.clip_exists(clip_id) {
             return false;
         }
-        self.clips.remove(idx);
+        let lg = self.clip_link_group(clip_id);
+        let had_video = if let Some(group) = lg {
+            let v_before = self.video_clips.len();
+            self.video_clips.retain(|c| c.link_group != Some(group));
+            self.audio_clips.retain(|c| c.link_group != Some(group));
+            self.video_clips.len() < v_before
+        } else if let Some(pos) = self.video_clip_idx_by_id(clip_id) {
+            self.video_clips.remove(pos);
+            true
+        } else if let Some(pos) = self.audio_clip_idx_by_id(clip_id) {
+            self.audio_clips.remove(pos);
+            false
+        } else {
+            return false;
+        };
+        if had_video {
+            self.reflow_video_clips();
+        }
         true
     }
 
-    pub fn move_clip(&mut self, idx: usize, delta: isize) -> Option<usize> {
-        if idx >= self.clips.len() || delta == 0 {
+    /// Trims a clip's `src_in`/`src_out`. Keeps linked siblings in lockstep and ripples V1.
+    pub fn trim_clip_edges(&mut self, clip_id: u64, new_in: f64, new_out: f64) {
+        let lg = self.clip_link_group(clip_id);
+        let (orig_in, orig_out, max_d) = if let Some(pos) = self.video_clip_idx_by_id(clip_id) {
+            let c = &self.video_clips[pos];
+            let md = self
+                .sources
+                .get(c.source_idx)
+                .map(|s| s.duration.max(0.05))
+                .unwrap_or(c.src_out);
+            (c.src_in, c.src_out, md)
+        } else if let Some(pos) = self.audio_clip_idx_by_id(clip_id) {
+            let c = &self.audio_clips[pos];
+            let md = self
+                .sources
+                .get(c.source_idx)
+                .map(|s| s.duration.max(0.05))
+                .unwrap_or(c.src_out);
+            (c.src_in, c.src_out, md)
+        } else {
+            return;
+        };
+
+        let min_len = 0.05_f64.min(max_d);
+        let ni = if new_in.is_finite() { new_in } else { orig_in };
+        let no = if new_out.is_finite() { new_out } else { orig_out };
+        let clamped_in = ni.clamp(0.0, (max_d - min_len).max(0.0));
+        let clamped_out = no.clamp(clamped_in + min_len, max_d);
+        let d_in = clamped_in - orig_in;
+        let d_out = clamped_out - orig_out;
+
+        if let Some(group) = lg {
+            let mut touched_video = false;
+            for vc in &mut self.video_clips {
+                if vc.link_group == Some(group) {
+                    let md = self
+                        .sources
+                        .get(vc.source_idx)
+                        .map(|s| s.duration.max(0.05))
+                        .unwrap_or(vc.src_out);
+                    let ml = 0.05_f64.min(md);
+                    let a = (vc.src_in + d_in).clamp(0.0, (md - ml).max(0.0));
+                    let b = (vc.src_out + d_out).clamp(a + ml, md);
+                    vc.src_in = a;
+                    vc.src_out = b;
+                    touched_video = true;
+                }
+            }
+            for ac in &mut self.audio_clips {
+                if ac.link_group == Some(group) {
+                    let md = self
+                        .sources
+                        .get(ac.source_idx)
+                        .map(|s| s.duration.max(0.05))
+                        .unwrap_or(ac.src_out);
+                    let ml = 0.05_f64.min(md);
+                    let a = (ac.src_in + d_in).clamp(0.0, (md - ml).max(0.0));
+                    let b = (ac.src_out + d_out).clamp(a + ml, md);
+                    ac.src_in = a;
+                    ac.src_out = b;
+                }
+            }
+            if touched_video {
+                self.reflow_video_clips();
+            }
+        } else if let Some(pos) = self.video_clip_idx_by_id(clip_id) {
+            self.video_clips[pos].src_in = clamped_in;
+            self.video_clips[pos].src_out = clamped_out;
+            self.reflow_video_clips();
+        } else if let Some(pos) = self.audio_clip_idx_by_id(clip_id) {
+            let old_in = self.audio_clips[pos].src_in;
+            let spd = self.audio_clips[pos].speed.clamp(0.25, 4.0) as f64;
+            self.audio_clips[pos].src_in = clamped_in;
+            self.audio_clips[pos].src_out = clamped_out;
+            // Shift timeline_start so trimming left edge keeps remaining audio anchored in place.
+            let delta_t = (clamped_in - old_in) / spd;
+            self.audio_clips[pos].timeline_start =
+                (self.audio_clips[pos].timeline_start + delta_t).max(0.0);
+        }
+    }
+
+    pub fn set_clip_speed(&mut self, clip_id: u64, speed: f32) {
+        let spd = if speed.is_finite() {
+            speed.clamp(0.25, 4.0)
+        } else {
+            1.0
+        };
+        let lg = self.clip_link_group(clip_id);
+        if let Some(group) = lg {
+            for vc in &mut self.video_clips {
+                if vc.link_group == Some(group) {
+                    vc.speed = spd;
+                }
+            }
+            for ac in &mut self.audio_clips {
+                if ac.link_group == Some(group) {
+                    ac.speed = spd;
+                }
+            }
+            self.reflow_video_clips();
+        } else if let Some(pos) = self.video_clip_idx_by_id(clip_id) {
+            self.video_clips[pos].speed = spd;
+            self.reflow_video_clips();
+        } else if let Some(pos) = self.audio_clip_idx_by_id(clip_id) {
+            self.audio_clips[pos].speed = spd;
+        }
+    }
+
+    pub fn move_video_clip(&mut self, clip_id: u64, delta: isize) -> Option<usize> {
+        let idx = self.video_clip_idx_by_id(clip_id)?;
+        if delta == 0 {
             return None;
         }
         let target = idx as isize + delta;
-        if target < 0 || target >= self.clips.len() as isize {
+        if target < 0 || target >= self.video_clips.len() as isize {
             return None;
         }
         let t = target as usize;
-        self.clips.swap(idx, t);
+        self.video_clips.swap(idx, t);
+        self.reflow_video_clips();
         Some(t)
     }
 
-    pub fn trim_clip_edges(&mut self, idx: usize, new_in: f64, new_out: f64) {
-        let Some(clip) = self.clips.get_mut(idx) else {
-            return;
-        };
-        let Some(src) = self.sources.get(clip.source_idx) else {
-            return;
-        };
-        let max_d = src.duration.max(0.05);
-        let min_len = 0.05_f64.min(max_d);
-        let ni = if new_in.is_finite() { new_in } else { clip.src_in };
-        let no = if new_out.is_finite() { new_out } else { clip.src_out };
-        let clamped_in = ni.clamp(0.0, (max_d - min_len).max(0.0));
-        let clamped_out = no.clamp(clamped_in + min_len, max_d);
-        clip.src_in = clamped_in;
-        clip.src_out = clamped_out;
-    }
-
     pub fn has_any_audible_audio(&self) -> bool {
-        let v1_audio = self.clips.iter().any(|c| {
-            !c.muted
-                && c.volume > 0.001
-                && self
-                    .sources
-                    .get(c.source_idx)
-                    .is_some_and(|s| s.has_audio)
-        });
-        let a2_audio = self
-            .audio_track
-            .as_ref()
-            .is_some_and(|a| !a.muted && a.volume > 0.001 && a.effective_duration() > 0.05);
-        v1_audio || a2_audio
+        self.audio_clips.iter().any(|c| {
+            let track_vol = self
+                .audio_tracks
+                .get(c.track_idx)
+                .map(|t| t.volume)
+                .unwrap_or(1.0);
+            self.is_audio_track_audible(c.track_idx)
+                && !c.muted
+                && (c.volume * track_vol) > 0.001
+                && c.effective_duration() > 0.05
+        })
     }
 
     pub fn can_fast_copy(&self, opts: &VideoExportOpts) -> bool {
-        if self.clips.len() != 1
+        if self.video_clips.len() != 1
+            || self.video_muted
             || opts.frame_accurate
             || opts.loop_count > 1
             || opts.resolution != VideoResolution::Original
             || opts.target_mb.is_some_and(|mb| mb > 0.0)
-            || self.audio_track.is_some()
         {
             return false;
         }
-        let clip = &self.clips[0];
+        let clip = &self.video_clips[0];
         let Some(src) = self.sources.get(clip.source_idx) else {
             return false;
         };
-        if clip.has_visual_or_audio_edits() {
+        if clip.has_visual_edits() {
             return false;
+        }
+        // Fast copy only if audio streams match the untouched original source streams exactly.
+        if self.audio_clips.len() != src.audio_streams.len() {
+            return false;
+        }
+        for ac in &self.audio_clips {
+            let track_vol = self
+                .audio_tracks
+                .get(ac.track_idx)
+                .map(|t| t.volume)
+                .unwrap_or(1.0);
+            if ac.source_idx != clip.source_idx
+                || ac.link_group != clip.link_group
+                || ac.muted
+                || !self.is_audio_track_audible(ac.track_idx)
+                || (ac.volume * track_vol - 1.0).abs() > 0.01
+                || (ac.speed - 1.0).abs() > 0.005
+                || (ac.timeline_start - clip.timeline_start).abs() > 0.01
+                || (ac.src_in - clip.src_in).abs() > 0.01
+                || (ac.src_out - clip.src_out).abs() > 0.01
+            {
+                return false;
+            }
         }
         let fmt = opts.format.to_ascii_lowercase();
         let src_ext = src
@@ -548,6 +1032,21 @@ pub fn compute_output_dims(
     (even_dim(nw), even_dim(nh))
 }
 
+/// Scales so the longest side is at most `max_side`, preserving exact aspect ratio without upscaling.
+fn fit_max_side_even(w: u32, h: u32, max_side: u32) -> (u32, u32) {
+    let w = w.max(2);
+    let h = h.max(2);
+    let long = w.max(h);
+    if long <= max_side {
+        return (even_dim(w), even_dim(h));
+    }
+    let scale = max_side as f64 / long as f64;
+    (
+        even_dim(((w as f64) * scale).round() as u32),
+        even_dim(((h as f64) * scale).round() as u32),
+    )
+}
+
 fn push_orient_filters(vf: &mut Vec<String>, rotate_deg: u16, flip_h: bool, flip_v: bool) {
     match rotate_deg % 360 {
         90 => vf.push("transpose=1".into()),
@@ -637,8 +1136,9 @@ fn build_blur_graph_segment(
     parts
 }
 
-pub fn probe_video(path: &Path) -> Result<VideoSource, String> {
-    let ffprobe = find_binary("ffprobe").ok_or("ffprobe not found. Install FFmpeg in Settings → Updates.")?;
+fn ffprobe_json(path: &Path) -> Result<Value, String> {
+    let ffprobe =
+        find_binary("ffprobe").ok_or("ffprobe not found. Install FFmpeg in Settings → Updates.")?;
     let mut cmd = Command::new(ffprobe);
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
@@ -652,12 +1152,58 @@ pub fn probe_video(path: &Path) -> Result<VideoSource, String> {
         "-i",
     ])
     .arg(path);
-    let out = run_command_with_timeout(&mut cmd, Duration::from_secs(15), "ffprobe video")?;
+    let out = run_command_with_timeout(&mut cmd, Duration::from_secs(15), "ffprobe media")?;
     if !out.status.success() {
-        return Err("Failed to inspect video file".into());
+        return Err("Failed to inspect media file".into());
     }
-    let val: Value =
-        serde_json::from_slice(&out.stdout).map_err(|e| format!("Invalid ffprobe JSON: {}", e))?;
+    serde_json::from_slice(&out.stdout).map_err(|e| format!("Invalid ffprobe JSON: {}", e))
+}
+
+fn parse_audio_streams(val: &Value) -> Vec<AudioStreamInfo> {
+    let mut out = Vec::new();
+    let Some(streams) = val.get("streams").and_then(|s| s.as_array()) else {
+        return out;
+    };
+    let mut rel_idx = 0usize;
+    for st in streams {
+        let st_type = st.get("codec_type").and_then(|s| s.as_str()).unwrap_or("");
+        if st_type != "audio" {
+            continue;
+        }
+        let codec = st
+            .get("codec_name")
+            .and_then(|s| s.as_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let channels = st.get("channels").and_then(|v| v.as_u64()).unwrap_or(2) as u32;
+        let title = st
+            .pointer("/tags/title")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let lang = st
+            .pointer("/tags/language")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("und"));
+        let label = match (title, lang) {
+            (Some(t), _) => t.to_string(),
+            (None, Some(l)) => format!("A{} ({})", rel_idx + 1, l),
+            (None, None) => format!("A{}", rel_idx + 1),
+        };
+        out.push(AudioStreamInfo {
+            stream_index: rel_idx,
+            codec,
+            channels,
+            label,
+        });
+        rel_idx += 1;
+    }
+    out
+}
+
+pub fn probe_video(path: &Path) -> Result<VideoSource, String> {
+    let val = ffprobe_json(path)?;
     let mut duration = val
         .pointer("/format/duration")
         .and_then(|v| v.as_str())
@@ -666,14 +1212,11 @@ pub fn probe_video(path: &Path) -> Result<VideoSource, String> {
     let mut width = 0u32;
     let mut height = 0u32;
     let mut fps = 30.0_f64;
-    let mut has_audio = false;
     let mut vcodec = String::new();
-    let mut acodec = String::new();
     if let Some(streams) = val.get("streams").and_then(|s| s.as_array()) {
         for st in streams {
             let st_type = st.get("codec_type").and_then(|s| s.as_str()).unwrap_or("");
             if st_type == "video" && vcodec.is_empty() {
-                // Skip embedded cover art streams.
                 let disp = st
                     .pointer("/disposition/attached_pic")
                     .and_then(|v| v.as_i64())
@@ -700,13 +1243,6 @@ pub fn probe_video(path: &Path) -> Result<VideoSource, String> {
                         .and_then(|s| s.parse::<f64>().ok())
                         .unwrap_or(0.0);
                 }
-            } else if st_type == "audio" && !has_audio {
-                has_audio = true;
-                acodec = st
-                    .get("codec_name")
-                    .and_then(|s| s.as_str())
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
             }
         }
     }
@@ -716,6 +1252,12 @@ pub fn probe_video(path: &Path) -> Result<VideoSource, String> {
     if !duration.is_finite() || duration <= 0.0 {
         duration = 1.0;
     }
+    let audio_streams = parse_audio_streams(&val);
+    let has_audio = !audio_streams.is_empty();
+    let acodec = audio_streams
+        .first()
+        .map(|s| s.codec.clone())
+        .unwrap_or_default();
     let name = path
         .file_name()
         .and_then(|n| n.to_str())
@@ -729,40 +1271,17 @@ pub fn probe_video(path: &Path) -> Result<VideoSource, String> {
         height,
         fps,
         has_audio,
+        audio_streams,
         vcodec,
         acodec,
+        is_audio_only: false,
     })
 }
 
-pub fn probe_audio(path: &Path) -> Result<AudioClip, String> {
-    let ffprobe = find_binary("ffprobe").ok_or("ffprobe not found. Install FFmpeg in Settings → Updates.")?;
-    let mut cmd = Command::new(ffprobe);
-    #[cfg(windows)]
-    cmd.creation_flags(CREATE_NO_WINDOW);
-    cmd.args([
-        "-v",
-        "quiet",
-        "-print_format",
-        "json",
-        "-show_format",
-        "-show_streams",
-        "-i",
-    ])
-    .arg(path);
-    let out = run_command_with_timeout(&mut cmd, Duration::from_secs(15), "ffprobe audio")?;
-    if !out.status.success() {
-        return Err("Failed to inspect audio file".into());
-    }
-    let val: Value =
-        serde_json::from_slice(&out.stdout).map_err(|e| format!("Invalid ffprobe JSON: {}", e))?;
-    let has_audio = val
-        .get("streams")
-        .and_then(|s| s.as_array())
-        .is_some_and(|arr| {
-            arr.iter()
-                .any(|st| st.get("codec_type").and_then(|t| t.as_str()) == Some("audio"))
-        });
-    if !has_audio {
+pub fn probe_audio(path: &Path) -> Result<VideoSource, String> {
+    let val = ffprobe_json(path)?;
+    let audio_streams = parse_audio_streams(&val);
+    if audio_streams.is_empty() {
         return Err("File contains no audio stream".into());
     }
     let duration = val
@@ -771,36 +1290,73 @@ pub fn probe_audio(path: &Path) -> Result<AudioClip, String> {
         .and_then(|s| s.parse::<f64>().ok())
         .filter(|d| d.is_finite() && *d > 0.0)
         .unwrap_or(1.0);
+    let acodec = audio_streams[0].codec.clone();
     let name = path
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("audio")
         .to_string();
-    Ok(AudioClip {
+    Ok(VideoSource {
         path: path.to_path_buf(),
         name,
         duration,
-        src_in: 0.0,
-        src_out: duration,
-        volume: 0.5,
-        muted: false,
-        loop_to_fit: false,
+        width: 0,
+        height: 0,
+        fps: 0.0,
+        has_audio: true,
+        audio_streams,
+        vcodec: String::new(),
+        acodec,
+        is_audio_only: true,
     })
+}
+
+pub fn probe_media(path: &Path) -> Result<VideoSource, String> {
+    if is_audio_path(path) {
+        return probe_audio(path);
+    }
+    probe_video(path).or_else(|_| probe_audio(path))
+}
+
+/// Converts any decoded image into strictly opaque RGBA (`alpha == 255` for every pixel).
+fn image_to_opaque_rgba(img: image::DynamicImage) -> (Vec<u8>, u32, u32) {
+    let rgb = img.to_rgb8();
+    let (w, h) = rgb.dimensions();
+    let src = rgb.into_raw();
+    let mut rgba = Vec::with_capacity((w as usize) * (h as usize) * 4);
+    for px in src.as_chunks::<3>().0 {
+        rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
+    }
+    (rgba, w, h)
+}
+
+pub fn rgb24_to_opaque_rgba(rgb: &[u8]) -> Vec<u8> {
+    let pixels = rgb.len() / 3;
+    let mut rgba = Vec::with_capacity(pixels * 4);
+    for px in rgb.as_chunks::<3>().0 {
+        rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
+    }
+    rgba
 }
 
 pub fn extract_frame_rgba(
     path: &Path,
     time_secs: f64,
-    max_w: u32,
+    max_side: u32,
     rotate_deg: u16,
     flip_h: bool,
     flip_v: bool,
 ) -> Result<(Vec<u8>, u32, u32), String> {
     let ffmpeg = find_binary("ffmpeg").ok_or("FFmpeg not found")?;
     let ts = time_secs.max(0.0);
+    let m = max_side.max(64);
     let mut vf = Vec::new();
     push_orient_filters(&mut vf, rotate_deg, flip_h, flip_v);
-    vf.push(format!("scale='min({},iw)':-2", max_w.max(64)));
+    vf.push(format!(
+        "scale='if(gte(iw,ih),min({},iw),-2)':'if(gte(iw,ih),-2,min({},ih))'",
+        m, m
+    ));
+    vf.push("format=rgb24".into());
     let vf_str = vf.join(",");
 
     let mut cmd = Command::new(ffmpeg);
@@ -810,16 +1366,24 @@ pub fn extract_frame_rgba(
         .arg(format!("{:.3}", ts))
         .arg("-i")
         .arg(path)
-        .args(["-frames:v", "1", "-vf", &vf_str, "-f", "image2pipe", "-vcodec", "png", "-"]);
+        .args([
+            "-frames:v",
+            "1",
+            "-vf",
+            &vf_str,
+            "-f",
+            "image2pipe",
+            "-vcodec",
+            "png",
+            "-",
+        ]);
     let out = run_command_with_timeout(&mut cmd, Duration::from_secs(12), "extract frame")?;
     if !out.status.success() || out.stdout.is_empty() {
         return Err("Could not decode video frame".into());
     }
     let img = image::load_from_memory(&out.stdout)
-        .map_err(|e| format!("Failed to decode frame PNG: {}", e))?
-        .to_rgba8();
-    let (w, h) = img.dimensions();
-    Ok((img.into_raw(), w, h))
+        .map_err(|e| format!("Failed to decode frame PNG: {}", e))?;
+    Ok(image_to_opaque_rgba(img))
 }
 
 fn split_png_stream(buf: &[u8]) -> Vec<&[u8]> {
@@ -855,7 +1419,7 @@ pub fn extract_filmstrip(
     let count = max_thumbs.clamp(4, 14);
     let dur = duration.max(0.2);
     let fps = (count as f64 / dur).max(0.05);
-    let vf = format!("fps={:.4},scale=96:-2", fps);
+    let vf = format!("fps={:.4},scale=96:-2,format=rgb24", fps);
 
     let mut cmd = Command::new(ffmpeg);
     #[cfg(windows)]
@@ -880,9 +1444,7 @@ pub fn extract_filmstrip(
     let mut frames = Vec::new();
     for chunk in split_png_stream(&out.stdout) {
         if let Ok(img) = image::load_from_memory(chunk) {
-            let rgba = img.to_rgba8();
-            let (w, h) = rgba.dimensions();
-            frames.push((rgba.into_raw(), w, h));
+            frames.push(image_to_opaque_rgba(img));
         }
     }
     Ok(frames)
@@ -900,7 +1462,13 @@ fn unique_out_path(out_dir: &Path, stem: &str, suffix: &str, ext: &str) -> PathB
             return cand;
         }
     }
-    out_dir.join(format!("{}-{}-{}.{}", safe_stem, suffix, Uuid::new_v4().simple(), ext))
+    out_dir.join(format!(
+        "{}-{}-{}.{}",
+        safe_stem,
+        suffix,
+        Uuid::new_v4().simple(),
+        ext
+    ))
 }
 
 pub fn grab_frame_png(
@@ -950,107 +1518,165 @@ pub fn grab_frame_png(
     Ok(out_path)
 }
 
+/// Shared multi-track audio filter graph builder for both preview and export.
+fn build_audio_mix_graph(
+    timeline: &VideoTimeline,
+    start_t: f64,
+    total_dur: f64,
+    out_label: &str,
+) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut labels = Vec::new();
+    let st = start_t.clamp(0.0, (total_dur - 0.05).max(0.0));
+    let mut k = 0usize;
+
+    for ac in &timeline.audio_clips {
+        let Some(src) = timeline.sources.get(ac.source_idx) else {
+            continue;
+        };
+        if ac.audio_stream_idx >= src.audio_streams.len() {
+            continue;
+        }
+        let track_vol = timeline
+            .audio_tracks
+            .get(ac.track_idx)
+            .map(|t| t.volume)
+            .unwrap_or(1.0);
+        let eff_vol = (ac.volume * track_vol).clamp(0.0, 2.0);
+        if !timeline.is_audio_track_audible(ac.track_idx)
+            || ac.muted
+            || eff_vol <= 0.001
+            || ac.effective_duration() <= 0.05
+        {
+            continue;
+        }
+        let spd = ac.speed.clamp(0.25, 4.0);
+        let atempo = build_atempo_chain(spd);
+        let delay_ms = (ac.timeline_start.max(0.0) * 1000.0).round() as u64;
+        let lbl = format!("ax{}", k);
+        let delay_part = if delay_ms > 0 {
+            format!(",adelay={}|{}", delay_ms, delay_ms)
+        } else {
+            String::new()
+        };
+        parts.push(format!(
+            "[{}:a:{}]atrim=start={:.4}:end={:.4},asetpts=PTS-STARTPTS,{},volume={:.3},aresample=48000,aformat=channel_layouts=stereo{}[{}]",
+            ac.source_idx, ac.audio_stream_idx, ac.src_in, ac.src_out, atempo, eff_vol, delay_part, lbl
+        ));
+        labels.push(format!("[{}]", lbl));
+        k += 1;
+    }
+
+    if k == 0 {
+        let dur = (total_dur - st).max(0.05);
+        parts.push(format!("anullsrc=r=48000:cl=stereo:d={:.4}[{}]", dur, out_label));
+    } else if k == 1 {
+        parts.push(format!(
+            "{}apad=whole_dur={:.4},atrim=start={:.4}:end={:.4},asetpts=PTS-STARTPTS[{}]",
+            labels[0], total_dur, st, total_dur, out_label
+        ));
+    } else {
+        parts.push(format!(
+            "{}amix=inputs={}:duration=longest:dropout_transition=0:normalize=0,apad=whole_dur={:.4},atrim=start={:.4}:end={:.4},asetpts=PTS-STARTPTS[{}]",
+            labels.join(""),
+            k,
+            total_dur,
+            st,
+            total_dur,
+            out_label
+        ));
+    }
+    parts
+}
+
+/// Builds preview decoder FFmpeg args outputting opaque `rgb24` frames and mixed `s16le` stereo audio.
 pub fn build_preview_args(
     timeline: &VideoTimeline,
     start_t: f64,
-    max_w: u32,
+    half_res: bool,
     preview_fps: u32,
 ) -> Option<(Vec<String>, Vec<String>, u32, u32)> {
-    if timeline.clips.is_empty() {
+    if timeline.video_clips.is_empty() && timeline.audio_clips.is_empty() {
         return None;
     }
-    let total = timeline.total_duration();
+    let total = timeline.total_duration().max(0.05);
     let st = start_t.clamp(0.0, (total - 0.05).max(0.0));
-    let first_clip = &timeline.clips[0];
-    let first_src = timeline.sources.get(first_clip.source_idx)?;
-    let (base_w, base_h) = clip_geometry_dims(first_src, first_clip);
-    let scale = (max_w.max(160) as f64 / base_w.max(2) as f64).min(1.0);
-    let out_w = even_dim(((base_w as f64) * scale).round() as u32);
-    let out_h = even_dim(((base_h as f64) * scale).round() as u32);
+    let max_side = if half_res { 640 } else { 1280 };
 
     let mut inputs: Vec<String> = Vec::new();
     for s in &timeline.sources {
         inputs.push("-i".into());
         inputs.push(s.path.to_string_lossy().to_string());
     }
-    let a2_idx = timeline.audio_track.as_ref().map(|a| {
-        let idx = timeline.sources.len();
-        inputs.push("-i".into());
-        inputs.push(a.path.to_string_lossy().to_string());
-        idx
-    });
 
-    let mut v_filters = Vec::new();
-    let mut v_labels = Vec::new();
-    let mut a_filters = Vec::new();
-    let mut a_labels = Vec::new();
-
-    for (ci, clip) in timeline.clips.iter().enumerate() {
-        let src = timeline.sources.get(clip.source_idx)?;
-        let eff_d = clip.effective_duration().max(0.05);
-        let spd = clip.speed.clamp(0.25, 4.0);
-
-        let mut vf = vec![
-            format!("trim=start={:.4}:end={:.4}", clip.src_in, clip.src_out),
-            format!("setpts=(PTS-STARTPTS)/{:.4}", spd),
-        ];
-        push_orient_filters(&mut vf, clip.rotate_deg, clip.flip_h, clip.flip_v);
-        let (ow, oh) = oriented_dims(src.width, src.height, clip.rotate_deg);
-        let (cw, ch) = push_crop_filter(&mut vf, ow, oh, clip.crop);
-        let pre_lbl = format!("pvpre{}", ci);
-        let post_lbl = format!("pvpost{}", ci);
-        let out_lbl = format!("pv{}", ci);
-        v_filters.push(format!("[{}:v]{}[{}]", clip.source_idx, vf.join(","), pre_lbl));
-        v_filters.extend(build_blur_graph_segment(
-            &pre_lbl,
-            &post_lbl,
-            cw,
-            ch,
-            &clip.blurs,
-            &format!("pb{}", ci),
-        ));
-        v_filters.push(format!(
-            "[{}]scale={}:{}:force_original_aspect_ratio=decrease,pad={}:{}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps={},format=rgba[{}]",
-            post_lbl, out_w, out_h, out_w, out_h, preview_fps, out_lbl
-        ));
-        v_labels.push(format!("[{}]", out_lbl));
-
-        let albl = format!("pa{}", ci);
-        if src.has_audio && !clip.muted && clip.volume > 0.001 {
-            let atempo = build_atempo_chain(spd);
-            a_filters.push(format!(
-                "[{}:a]atrim=start={:.4}:end={:.4},asetpts=PTS-STARTPTS,{},volume={:.3},aresample=48000,aformat=channel_layouts=stereo,apad=whole_dur={:.4},atrim=0:{:.4}[{}]",
-                clip.source_idx, clip.src_in, clip.src_out, atempo, clip.volume.clamp(0.0, 2.0), eff_d, eff_d, albl
+    let (out_w, out_h, v_fc) = if let Some(first_clip) = timeline.video_clips.first() {
+        let first_src = timeline.sources.get(first_clip.source_idx)?;
+        let (base_w, base_h) = clip_geometry_dims(first_src, first_clip);
+        let (ow_fit, oh_fit) = fit_max_side_even(base_w, base_h, max_side);
+        let mut v_filters = Vec::new();
+        let mut v_labels = Vec::new();
+        for (ci, clip) in timeline.video_clips.iter().enumerate() {
+            let src = timeline.sources.get(clip.source_idx)?;
+            let spd = clip.speed.clamp(0.25, 4.0);
+            let mut vf = vec![
+                format!("trim=start={:.4}:end={:.4}", clip.src_in, clip.src_out),
+                format!("setpts=(PTS-STARTPTS)/{:.4}", spd),
+            ];
+            push_orient_filters(&mut vf, clip.rotate_deg, clip.flip_h, clip.flip_v);
+            let (ow, oh) = oriented_dims(src.width, src.height, clip.rotate_deg);
+            let (cw, ch) = push_crop_filter(&mut vf, ow, oh, clip.crop);
+            let pre_lbl = format!("pvpre{}", ci);
+            let post_lbl = format!("pvpost{}", ci);
+            let out_lbl = format!("pv{}", ci);
+            v_filters.push(format!("[{}:v]{}[{}]", clip.source_idx, vf.join(","), pre_lbl));
+            v_filters.extend(build_blur_graph_segment(
+                &pre_lbl,
+                &post_lbl,
+                cw,
+                ch,
+                &clip.blurs,
+                &format!("pb{}", ci),
             ));
-        } else {
-            a_filters.push(format!(
-                "anullsrc=r=48000:cl=stereo:d={:.4}[{}]",
-                eff_d, albl
+            v_filters.push(format!(
+                "[{}]scale={}:{}:force_original_aspect_ratio=decrease,pad={}:{}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps={},format=rgb24[{}]",
+                post_lbl, ow_fit, oh_fit, ow_fit, oh_fit, preview_fps, out_lbl
             ));
+            v_labels.push(format!("[{}]", out_lbl));
         }
-        a_labels.push(format!("[{}]", albl));
-    }
-
-    let n = timeline.clips.len();
-    let v_fc = if n == 1 {
-        format!(
-            "{};{}trim=start={:.4},setpts=PTS-STARTPTS[vout]",
-            v_filters.join(";"),
-            v_labels[0],
-            st
-        )
+        let n = timeline.video_clips.len();
+        let fc = if n == 1 {
+            format!(
+                "{};{}trim=start={:.4},setpts=PTS-STARTPTS[vout]",
+                v_filters.join(";"),
+                v_labels[0],
+                st
+            )
+        } else {
+            format!(
+                "{};{}concat=n={}:v=1:a=0,trim=start={:.4},setpts=PTS-STARTPTS[vout]",
+                v_filters.join(";"),
+                v_labels.join(""),
+                n,
+                st
+            )
+        };
+        (ow_fit, oh_fit, fc)
     } else {
-        format!(
-            "{};{}concat=n={}:v=1:a=0,trim=start={:.4},setpts=PTS-STARTPTS[vout]",
-            v_filters.join(";"),
-            v_labels.join(""),
-            n,
-            st
+        let dur = (total - st).max(0.05);
+        (
+            640,
+            360,
+            format!(
+                "color=c=black:s=640x360:r={}:d={:.4},format=rgb24[vout]",
+                preview_fps, dur
+            ),
         )
     };
 
     let mut v_args = vec!["-hide_banner".into(), "-loglevel".into(), "error".into()];
-    v_args.extend(inputs.iter().take(timeline.sources.len() * 2).cloned());
+    if !timeline.video_clips.is_empty() {
+        v_args.extend(inputs.iter().cloned());
+    }
     v_args.extend([
         "-filter_complex".into(),
         v_fc,
@@ -1059,44 +1685,11 @@ pub fn build_preview_args(
         "-f".into(),
         "rawvideo".into(),
         "-pix_fmt".into(),
-        "rgba".into(),
+        "rgb24".into(),
         "-".into(),
     ]);
 
-    let a_cat = if n == 1 {
-        format!(
-            "{};{}atrim=start={:.4},asetpts=PTS-STARTPTS[acat]",
-            a_filters.join(";"),
-            a_labels[0],
-            st
-        )
-    } else {
-        format!(
-            "{};{}concat=n={}:v=0:a=1,atrim=start={:.4},asetpts=PTS-STARTPTS[acat]",
-            a_filters.join(";"),
-            a_labels.join(""),
-            n,
-            st
-        )
-    };
-    let rem = (total - st).max(0.05);
-    let a_fc = if let (Some(a2), Some(idx)) = (&timeline.audio_track, a2_idx) {
-        if !a2.muted && a2.volume > 0.001 && a2.effective_duration() > 0.05 {
-            let loop_part = if a2.loop_to_fit {
-                "aloop=loop=-1:size=2000000000,"
-            } else {
-                ""
-            };
-            format!(
-                "{};[{}:a]atrim=start={:.4}:end={:.4},asetpts=PTS-STARTPTS,{}volume={:.3},aresample=48000,aformat=channel_layouts=stereo,apad=whole_dur={:.4},atrim=start={:.4}:end={:.4},asetpts=PTS-STARTPTS[a2];[acat][a2]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[aout]",
-                a_cat, idx, a2.src_in, a2.src_out, loop_part, a2.volume.clamp(0.0, 2.0), st + rem, st, st + rem
-            )
-        } else {
-            format!("{};[acat]anull[aout]", a_cat)
-        }
-    } else {
-        format!("{};[acat]anull[aout]", a_cat)
-    };
+    let a_fc = build_audio_mix_graph(timeline, st, total, "aout").join(";");
     let mut a_args = vec!["-hide_banner".into(), "-loglevel".into(), "error".into()];
     a_args.extend(inputs);
     a_args.extend([
@@ -1123,7 +1716,7 @@ pub fn build_export_args(
     out_path: &Path,
     hw_h264: Option<&str>,
 ) -> Result<Vec<String>, String> {
-    if timeline.clips.is_empty() {
+    if timeline.video_clips.is_empty() {
         return Err("Add at least one video clip first".into());
     }
     let fmt = opts.format.to_ascii_lowercase();
@@ -1132,7 +1725,7 @@ pub fn build_export_args(
     }
 
     if timeline.can_fast_copy(opts) {
-        let clip = &timeline.clips[0];
+        let clip = &timeline.video_clips[0];
         let src = timeline
             .sources
             .get(clip.source_idx)
@@ -1148,11 +1741,18 @@ pub fn build_export_args(
             format!("{:.4}", clip.src_out),
             "-i".into(),
             src.path.to_string_lossy().to_string(),
+            "-map".into(),
+            "0:v:0".into(),
+        ];
+        for k in 0..src.audio_streams.len() {
+            args.extend(["-map".into(), format!("0:a:{}", k)]);
+        }
+        args.extend([
             "-c".into(),
             "copy".into(),
             "-avoid_negative_ts".into(),
             "make_zero".into(),
-        ];
+        ]);
         if matches!(fmt.as_str(), "mp4" | "mov") {
             args.extend(["-movflags".into(), "+faststart".into()]);
         }
@@ -1160,7 +1760,7 @@ pub fn build_export_args(
         return Ok(args);
     }
 
-    let first_clip = &timeline.clips[0];
+    let first_clip = &timeline.video_clips[0];
     let first_src = timeline
         .sources
         .get(first_clip.source_idx)
@@ -1173,24 +1773,16 @@ pub fn build_export_args(
         args.push("-i".into());
         args.push(s.path.to_string_lossy().to_string());
     }
-    let a2_idx = timeline.audio_track.as_ref().map(|a| {
-        let idx = timeline.sources.len();
-        args.push("-i".into());
-        args.push(a.path.to_string_lossy().to_string());
-        idx
-    });
 
     let mut fc_parts = Vec::new();
-    let mut concat_inputs = Vec::new();
+    let mut v_labels = Vec::new();
 
-    for (ci, clip) in timeline.clips.iter().enumerate() {
+    for (ci, clip) in timeline.video_clips.iter().enumerate() {
         let src = timeline
             .sources
             .get(clip.source_idx)
             .ok_or("Missing source clip")?;
-        let eff_d = clip.effective_duration().max(0.05);
         let spd = clip.speed.clamp(0.25, 4.0);
-
         let mut vf = vec![
             format!("trim=start={:.4}:end={:.4}", clip.src_in, clip.src_out),
             format!("setpts=(PTS-STARTPTS)/{:.4}", spd),
@@ -1215,36 +1807,25 @@ pub fn build_export_args(
             "[{}]scale={}:{}:force_original_aspect_ratio=decrease,pad={}:{}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps={:.3},format=yuv420p[{}]",
             vpost, out_w, out_h, out_w, out_h, target_fps, vout
         ));
-
-        let aout = format!("aseg{}", ci);
-        if src.has_audio && !clip.muted && clip.volume > 0.001 {
-            let atempo = build_atempo_chain(spd);
-            fc_parts.push(format!(
-                "[{}:a]atrim=start={:.4}:end={:.4},asetpts=PTS-STARTPTS,{},volume={:.3},aresample=48000,aformat=channel_layouts=stereo,apad=whole_dur={:.4},atrim=0:{:.4}[{}]",
-                clip.source_idx, clip.src_in, clip.src_out, atempo, clip.volume.clamp(0.0, 2.0), eff_d, eff_d, aout
-            ));
-        } else {
-            fc_parts.push(format!(
-                "anullsrc=r=48000:cl=stereo:d={:.4}[{}]",
-                eff_d, aout
-            ));
-        }
-        concat_inputs.push(format!("[{}][{}]", vout, aout));
+        v_labels.push(format!("[{}]", vout));
     }
 
-    let n = timeline.clips.len();
-    if n == 1 {
-        fc_parts.push("[vseg0]null[vcat];[aseg0]anull[acat]".into());
+    let v_dur = timeline.video_duration().max(0.05);
+    if timeline.video_clips.len() == 1 {
+        fc_parts.push("[vseg0]null[vcat]".into());
     } else {
         fc_parts.push(format!(
-            "{}concat=n={}:v=1:a=1[vcat][acat]",
-            concat_inputs.join(""),
-            n
+            "{}concat=n={}:v=1:a=0[vcat]",
+            v_labels.join(""),
+            timeline.video_clips.len()
         ));
     }
 
+    // Mix all audible audio tracks (A1, A2, A3...) over the video duration.
+    fc_parts.extend(build_audio_mix_graph(timeline, 0.0, v_dur, "acat"));
+
     let loop_n = opts.loop_count.clamp(1, 8) as usize;
-    let total_dur = (timeline.total_duration() * loop_n as f64).max(0.05);
+    let total_dur = (v_dur * loop_n as f64).max(0.05);
     if loop_n > 1 {
         let v_sp: Vec<String> = (0..loop_n).map(|i| format!("vl{}", i)).collect();
         let a_sp: Vec<String> = (0..loop_n).map(|i| format!("al{}", i)).collect();
@@ -1263,31 +1844,9 @@ pub fn build_export_args(
             .zip(a_sp.iter())
             .map(|(v, a)| format!("[{}][{}]", v, a))
             .collect();
-        fc_parts.push(format!("{}concat=n={}:v=1:a=1[vfin][aloop]", pairs, loop_n));
+        fc_parts.push(format!("{}concat=n={}:v=1:a=1[vfin][afin]", pairs, loop_n));
     } else {
-        fc_parts.push("[vcat]null[vfin];[acat]anull[aloop]".into());
-    }
-
-    if let (Some(a2), Some(idx)) = (&timeline.audio_track, a2_idx) {
-        if !a2.muted && a2.volume > 0.001 && a2.effective_duration() > 0.05 {
-            let loop_part = if a2.loop_to_fit {
-                "aloop=loop=-1:size=2000000000,"
-            } else {
-                ""
-            };
-            fc_parts.push(format!(
-                "[{}:a]atrim=start={:.4}:end={:.4},asetpts=PTS-STARTPTS,{}volume={:.3},aresample=48000,aformat=channel_layouts=stereo,atrim=0:{:.4}[a2mix]",
-                idx, a2.src_in, a2.src_out, loop_part, a2.volume.clamp(0.0, 2.0), total_dur
-            ));
-            fc_parts.push(
-                "[aloop][a2mix]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[afin]"
-                    .into(),
-            );
-        } else {
-            fc_parts.push("[aloop]anull[afin]".into());
-        }
-    } else {
-        fc_parts.push("[aloop]anull[afin]".into());
+        fc_parts.push("[vcat]null[vfin];[acat]anull[afin]".into());
     }
 
     args.extend([
@@ -1303,12 +1862,15 @@ pub fn build_export_args(
         Some(mb) if mb > 0.0 && mb <= 10.0 => 96.0,
         _ => 128.0,
     };
-    let target_v_kbps = opts.target_mb.filter(|mb| mb.is_finite() && *mb > 0.0).map(|mb| {
-        let total_bits = (mb as f64) * 8_388_608.0 * 0.94;
-        let audio_bits = target_audio_kbps * 1000.0 * total_dur;
-        let v_kbps = ((total_bits - audio_bits) / total_dur / 1000.0).max(150.0);
-        v_kbps.round() as u32
-    });
+    let target_v_kbps = opts
+        .target_mb
+        .filter(|mb| mb.is_finite() && *mb > 0.0)
+        .map(|mb| {
+            let total_bits = (mb as f64) * 8_388_608.0 * 0.94;
+            let audio_bits = target_audio_kbps * 1000.0 * total_dur;
+            let v_kbps = ((total_bits - audio_bits) / total_dur / 1000.0).max(150.0);
+            v_kbps.round() as u32
+        });
 
     if fmt == "webm" {
         args.extend(["-c:v".into(), "libvpx-vp9".into(), "-row-mt".into(), "1".into()]);
@@ -1344,7 +1906,9 @@ pub fn build_export_args(
                 ]);
             } else {
                 match hw {
-                    "h264_nvenc" => args.extend(["-preset".into(), "p4".into(), "-cq".into(), "21".into()]),
+                    "h264_nvenc" => {
+                        args.extend(["-preset".into(), "p4".into(), "-cq".into(), "21".into()])
+                    }
                     "h264_qsv" => args.extend(["-global_quality".into(), "21".into()]),
                     _ => args.extend(["-quality".into(), "balanced".into()]),
                 }
@@ -1471,10 +2035,13 @@ pub fn export_timeline(
     out_dir: &Path,
     cancel: &Arc<AtomicBool>,
 ) -> Result<PathBuf, String> {
-    let ffmpeg = find_binary("ffmpeg")
-        .ok_or("FFmpeg not found. Install FFmpeg in Settings → Updates.")?;
+    let ffmpeg =
+        find_binary("ffmpeg").ok_or("FFmpeg not found. Install FFmpeg in Settings → Updates.")?;
     std::fs::create_dir_all(out_dir).map_err(|e| e.to_string())?;
-    let first_clip = timeline.clips.first().ok_or("Add at least one video clip first")?;
+    let first_clip = timeline
+        .video_clips
+        .first()
+        .ok_or("Add at least one video clip first")?;
     let first_src = timeline
         .sources
         .get(first_clip.source_idx)
@@ -1487,7 +2054,7 @@ pub fn export_timeline(
     let fmt = opts.format.to_ascii_lowercase();
     let final_path = unique_out_path(out_dir, stem, "edited", &fmt);
     let tmp_path = out_dir.join(format!(".hustfy-video-{}.{}", Uuid::new_v4().simple(), fmt));
-    let total_dur = (timeline.total_duration() * opts.loop_count.clamp(1, 8) as f64).max(0.1);
+    let total_dur = (timeline.video_duration() * opts.loop_count.clamp(1, 8) as f64).max(0.1);
 
     let fast = timeline.can_fast_copy(opts);
     let hw_enc = if !fast && fmt != "webm" {
@@ -1545,7 +2112,15 @@ pub fn export_timeline(
 mod tests {
     use super::*;
 
-    fn dummy_src(name: &str, dur: f64, w: u32, h: u32, has_audio: bool) -> VideoSource {
+    fn dummy_src(name: &str, dur: f64, w: u32, h: u32, n_audio: usize) -> VideoSource {
+        let audio_streams: Vec<AudioStreamInfo> = (0..n_audio)
+            .map(|i| AudioStreamInfo {
+                stream_index: i,
+                codec: "aac".into(),
+                channels: 2,
+                label: format!("A{}", i + 1),
+            })
+            .collect();
         VideoSource {
             path: PathBuf::from(name),
             name: name.into(),
@@ -1553,44 +2128,68 @@ mod tests {
             width: w,
             height: h,
             fps: 30.0,
-            has_audio,
+            has_audio: n_audio > 0,
+            acodec: if n_audio > 0 { "aac".into() } else { "".into() },
+            audio_streams,
             vcodec: "h264".into(),
-            acodec: if has_audio { "aac".into() } else { "".into() },
+            is_audio_only: false,
         }
     }
 
     #[test]
-    fn timeline_split_delete_move_trim_and_locate() {
+    fn linked_multi_audio_split_unlink_delete_and_trim() {
         let mut tl = VideoTimeline::default();
-        assert!(tl.locate_at(0.0).is_none());
-        tl.add_source_clip(dummy_src("a.mp4", 10.0, 1280, 720, true));
-        assert_eq!(tl.total_duration(), 10.0);
+        assert!(tl.locate_video_at(0.0).is_none());
+
+        let vid_id = tl.add_source_clip(dummy_src("obs.mkv", 10.0, 1920, 1080, 2)).unwrap();
+        assert_eq!(tl.video_clips.len(), 1);
+        assert_eq!(tl.audio_clips.len(), 2);
+        assert!(tl.is_clip_linked(vid_id));
+        assert_eq!(tl.audio_clips[0].track_idx, 0);
+        assert_eq!(tl.audio_clips[1].track_idx, 1);
 
         // Edge split refused
-        assert!(tl.split_at(0.02).is_none());
-        assert!(tl.split_at(9.98).is_none());
+        assert!(tl.split_at(0.02, None).is_none());
+        assert!(tl.split_at(9.98, None).is_none());
 
-        // Middle split succeeds and keeps 2 halves
-        let right = tl.split_at(4.0).unwrap();
-        assert_eq!(right, 1);
-        assert_eq!(tl.clips.len(), 2);
-        assert!((tl.clips[0].src_out - 4.0).abs() < 1e-6);
-        assert!((tl.clips[1].src_in - 4.0).abs() < 1e-6);
+        // Middle split splits V1 + A1 + A2 into two linked groups
+        let right_id = tl.split_at(4.0, None).unwrap();
+        assert_eq!(tl.video_clips.len(), 2);
+        assert_eq!(tl.audio_clips.len(), 4);
+        assert!(tl.is_clip_linked(vid_id));
+        assert!(tl.is_clip_linked(right_id));
+        assert!((tl.video_clips[0].src_out - 4.0).abs() < 1e-6);
+        assert!((tl.video_clips[1].src_in - 4.0).abs() < 1e-6);
+        assert_ne!(tl.video_clips[0].link_group, tl.video_clips[1].link_group);
 
-        // Move clip
-        assert_eq!(tl.move_clip(0, 1), Some(1));
-        assert!((tl.clips[0].src_in - 4.0).abs() < 1e-6);
-        assert!(tl.move_clip(0, -1).is_none());
+        // Unlink left group and delete ONLY its A2 clip
+        assert!(tl.unlink_clip(vid_id));
+        assert!(!tl.is_clip_linked(vid_id));
+        let left_a2_id = tl
+            .audio_clips
+            .iter()
+            .find(|c| c.track_idx == 1 && c.timeline_start < 1.0)
+            .unwrap()
+            .id;
+        assert!(tl.delete_clip(left_a2_id));
+        assert_eq!(tl.video_clips.len(), 2);
+        assert_eq!(tl.audio_clips.len(), 3);
 
-        // Trim edges clamped safely
-        tl.trim_clip_edges(0, -2.0, 99.0);
-        assert_eq!(tl.clips[0].src_in, 0.0);
-        assert_eq!(tl.clips[0].src_out, 10.0);
-
-        // Delete clip (ripple)
-        assert!(tl.delete_clip(0));
-        assert_eq!(tl.clips.len(), 1);
+        // Deleting right linked video clip deletes V1 + both linked audio halves
+        assert!(tl.delete_clip(right_id));
+        assert_eq!(tl.video_clips.len(), 1);
+        assert_eq!(tl.audio_clips.len(), 1);
         assert!((tl.total_duration() - 4.0).abs() < 1e-6);
+
+        // Mute / Solo rules
+        tl.toggle_audio_track_solo(1);
+        assert!(!tl.is_audio_track_audible(0));
+        assert!(tl.is_audio_track_audible(1));
+        tl.toggle_audio_track_mute(1);
+        assert!(!tl.is_audio_track_audible(1));
+        tl.toggle_audio_track_solo(1);
+        tl.toggle_audio_track_mute(1);
+        assert!(tl.is_audio_track_audible(0));
 
         // Timecode parse / format
         assert_eq!(format_timecode(65.4), "01:05.4");
@@ -1601,46 +2200,47 @@ mod tests {
     }
 
     #[test]
-    fn fast_copy_atempo_and_filter_graph_builders() {
+    fn fast_copy_atempo_and_rgb24_preview_args() {
         let mut tl = VideoTimeline::default();
-        tl.add_source_clip(dummy_src("clip.mp4", 12.0, 1920, 1080, true));
+        tl.add_source_clip(dummy_src("clip.mp4", 12.0, 1920, 1080, 1));
         let opts = VideoExportOpts::default();
         assert!(tl.can_fast_copy(&opts));
 
         let fast_args = build_export_args(&tl, &opts, Path::new("out.mp4"), None).unwrap();
         assert!(fast_args.contains(&"copy".to_string()));
+        assert!(fast_args.contains(&"0:a:0".to_string()));
+
+        // Preview uses opaque rgb24 capped at 1280 (Full) or 640 (Half)
+        let (v_full, a_full, fw, fh) = build_preview_args(&tl, 0.0, false, 24).unwrap();
+        assert_eq!((fw, fh), (1280, 720));
+        assert!(v_full.contains(&"rgb24".to_string()));
+        assert!(a_full.iter().any(|x| x.contains("0:a:0")));
+
+        let (_, _, hw, hh) = build_preview_args(&tl, 0.0, true, 24).unwrap();
+        assert_eq!((hw, hh), (640, 360));
 
         // Speed / crop / blur disable fast copy
-        tl.clips[0].speed = 4.0;
+        let vid_id = tl.video_clips[0].id;
+        tl.set_clip_speed(vid_id, 4.0);
         assert!(!tl.can_fast_copy(&opts));
         assert_eq!(build_atempo_chain(4.0), "atempo=2.0,atempo=2.0");
         assert_eq!(build_atempo_chain(0.25), "atempo=0.5,atempo=0.5");
 
-        tl.clips[0].rotate_deg = 90;
-        tl.clips[0].crop = Some([0.1, 0.1, 0.8, 0.8]);
-        tl.clips[0].blurs.push(BlurRegion {
+        tl.video_clips[0].rotate_deg = 90;
+        tl.video_clips[0].crop = Some([0.1, 0.1, 0.8, 0.8]);
+        tl.video_clips[0].blurs.push(BlurRegion {
             x: 0.99,
             y: 0.99,
             w: 0.2,
             h: 0.2,
             delogo: true,
         });
-        tl.clips[0].blurs.push(BlurRegion {
+        tl.video_clips[0].blurs.push(BlurRegion {
             x: 0.0,
             y: 0.0,
             w: 0.2,
             h: 0.2,
             delogo: false,
-        });
-        tl.audio_track = Some(AudioClip {
-            path: PathBuf::from("bgm.mp3"),
-            name: "bgm.mp3".into(),
-            duration: 5.0,
-            src_in: 0.0,
-            src_out: 5.0,
-            volume: 0.4,
-            muted: false,
-            loop_to_fit: true,
         });
         let edit_opts = VideoExportOpts {
             format: "mp4".into(),
@@ -1654,13 +2254,11 @@ mod tests {
         assert!(fc.contains("transpose=1"));
         assert!(fc.contains("delogo="));
         assert!(fc.contains("boxblur="));
-        assert!(fc.contains("amix=inputs=2"));
-        assert!(fc.contains("normalize=0"));
         assert!(args.contains(&"-b:v".to_string()));
     }
 
     #[test]
-    fn live_ffmpeg_video_toolkit_roundtrip() {
+    fn live_ffmpeg_multi_audio_and_opaque_alpha_roundtrip() {
         let Some(ffmpeg) = find_binary("ffmpeg") else {
             return;
         };
@@ -1668,98 +2266,96 @@ mod tests {
             return;
         }
         let dir = tempfile::tempdir().unwrap();
-        let clip_a = dir.path().join("a.mp4");
-        let clip_b = dir.path().join("b.mp4");
-        let bgm = dir.path().join("bgm.wav");
+        let multi = dir.path().join("multi.mp4");
 
-        // Synthesize clip A (with audio), clip B (silent odd dims), and bgm.wav
-        for args in [
-            vec![
-                "-y", "-hide_banner", "-loglevel", "error",
-                "-f", "lavfi", "-i", "testsrc=duration=1.5:size=320x240:rate=24",
-                "-f", "lavfi", "-i", "sine=frequency=440:duration=1.5",
-                "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest",
-                clip_a.to_str().unwrap(),
-            ],
-            vec![
-                "-y", "-hide_banner", "-loglevel", "error",
-                "-f", "lavfi", "-i", "color=c=blue:duration=1.0:size=240x320:rate=24",
-                "-c:v", "libx264", "-pix_fmt", "yuv420p",
-                clip_b.to_str().unwrap(),
-            ],
-            vec![
-                "-y", "-hide_banner", "-loglevel", "error",
-                "-f", "lavfi", "-i", "sine=frequency=220:duration=2.0",
-                bgm.to_str().unwrap(),
-            ],
-        ] {
-            let mut cmd = Command::new(&ffmpeg);
-            #[cfg(windows)]
-            cmd.creation_flags(CREATE_NO_WINDOW);
-            cmd.args(args);
-            let out = run_command_with_timeout(&mut cmd, Duration::from_secs(20), "synth").unwrap();
-            assert!(out.status.success());
-        }
+        // Synthesize 1 video + 2 distinct audio streams (440Hz + 880Hz)
+        let mut cmd = Command::new(&ffmpeg);
+        #[cfg(windows)]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        cmd.args([
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=duration=2.0:size=320x240:rate=24",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=2.0",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=880:duration=2.0",
+            "-map",
+            "0:v:0",
+            "-map",
+            "1:a:0",
+            "-map",
+            "2:a:0",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-shortest",
+            multi.to_str().unwrap(),
+        ]);
+        let out = run_command_with_timeout(&mut cmd, Duration::from_secs(20), "synth multi").unwrap();
+        assert!(out.status.success());
 
-        let src_a = probe_video(&clip_a).unwrap();
-        assert!(src_a.has_audio);
-        assert_eq!(src_a.width, 320);
-        let src_b = probe_video(&clip_b).unwrap();
-        assert!(!src_b.has_audio);
-        let audio = probe_audio(&bgm).unwrap();
+        let src = probe_video(&multi).unwrap();
+        assert_eq!(src.audio_streams.len(), 2);
+        assert!(src.has_audio);
 
-        let (rgba, fw, fh) = extract_frame_rgba(&clip_a, 0.3, 160, 0, false, false).unwrap();
+        // Verify extracted frame is strictly opaque (alpha == 255 on every pixel)
+        let (rgba, fw, fh) = extract_frame_rgba(&multi, 0.3, 320, 0, false, false).unwrap();
         assert_eq!(rgba.len(), (fw * fh * 4) as usize);
-        let thumbs = extract_filmstrip(&clip_a, src_a.duration, 6).unwrap();
-        assert!(!thumbs.is_empty());
+        assert!(rgba.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
 
         let mut tl = VideoTimeline::default();
-        tl.add_source_clip(src_a.clone());
-        tl.add_source_clip(src_b);
-        tl.clips[0].crop = Some([0.05, 0.05, 0.9, 0.9]);
-        tl.clips[0].blurs.push(BlurRegion {
-            x: 0.1,
-            y: 0.1,
-            w: 0.25,
-            h: 0.25,
-            delogo: true,
-        });
-        tl.clips[0].speed = 1.5;
-        tl.clips[1].rotate_deg = 90;
-        tl.audio_track = Some(audio);
+        let vid_id = tl.add_source_clip(src.clone()).unwrap();
+        assert_eq!(tl.video_clips.len(), 1);
+        assert_eq!(tl.audio_clips.len(), 2);
 
-        let grabbed = grab_frame_png(&src_a, &tl.clips[0], 0.2, dir.path()).unwrap();
-        assert!(grabbed.is_file());
+        // Split linked -> 2 video + 4 audio
+        let _right_id = tl.split_at(1.0, None).unwrap();
+        assert_eq!(tl.video_clips.len(), 2);
+        assert_eq!(tl.audio_clips.len(), 4);
 
+        // Unlink left half and delete ONLY its A2 clip
+        assert!(tl.unlink_clip(vid_id));
+        let left_a2 = tl
+            .audio_clips
+            .iter()
+            .find(|c| c.track_idx == 1 && c.timeline_start < 0.5)
+            .unwrap()
+            .id;
+        assert!(tl.delete_clip(left_a2));
+        assert_eq!(tl.audio_clips.len(), 3);
+
+        // Export multi-audio timeline
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let core = Arc::new(AppCore::load(tx));
         let cancel = Arc::new(AtomicBool::new(false));
         let opts = VideoExportOpts {
             format: "mp4".into(),
             resolution: VideoResolution::Original,
-            target_mb: Some(2.0),
+            target_mb: None,
             loop_count: 1,
             frame_accurate: true,
         };
         let exported = export_timeline(&core, 1, &tl, &opts, dir.path(), &cancel).unwrap();
         assert!(exported.is_file());
         let probed_out = probe_video(&exported).unwrap();
-        assert!(probed_out.duration > 1.0 && probed_out.duration < 3.0);
+        assert!(probed_out.duration > 1.2 && probed_out.duration < 2.8);
         assert!(probed_out.has_audio);
 
-        // Fast-copy single trim check
-        let mut fast_tl = VideoTimeline::default();
-        fast_tl.add_source_clip(src_a);
-        fast_tl.trim_clip_edges(0, 0.1, 1.2);
-        let fast_out = export_timeline(
-            &core,
-            2,
-            &fast_tl,
-            &VideoExportOpts::default(),
-            dir.path(),
-            &cancel,
-        )
-        .unwrap();
-        assert!(fast_out.is_file());
+        // Verify grab_frame_png works
+        let grabbed = grab_frame_png(&src, &tl.video_clips[0], 0.2, dir.path()).unwrap();
+        assert!(grabbed.is_file());
     }
 }

@@ -12,6 +12,7 @@ mod ui;
 mod video_player;
 mod video_timeline;
 mod video_ui;
+mod video_viewer;
 
 use hustfy_lib::events::CoreEvent;
 use hustfy_lib::state::AppCore;

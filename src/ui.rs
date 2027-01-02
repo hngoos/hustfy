@@ -213,6 +213,8 @@ pub enum Message {
     VideoKeySplit,
     VideoKeyDelete,
     VideoKeyNudge(f64),
+    VideoKeySelectTool,
+    VideoKeyBladeTool,
 
     // Downloads (2-step: inspect -> confirm)
     DownloadUrlChanged(String),
@@ -845,6 +847,30 @@ impl App {
                 key: keyboard::Key::Named(keyboard::key::Named::Space),
                 ..
             }) => Some(Message::SpacePeekChanged(false)),
+            iced::Event::Keyboard(keyboard::Event::KeyPressed {
+                key: keyboard::Key::Character(ref c),
+                modifiers,
+                ..
+            }) if status == iced::event::Status::Ignored
+                && !modifiers.control()
+                && !modifiers.alt()
+                && !modifiers.shift()
+                && c.eq_ignore_ascii_case("v") =>
+            {
+                Some(Message::VideoKeySelectTool)
+            }
+            iced::Event::Keyboard(keyboard::Event::KeyPressed {
+                key: keyboard::Key::Character(ref c),
+                modifiers,
+                ..
+            }) if status == iced::event::Status::Ignored
+                && !modifiers.control()
+                && !modifiers.alt()
+                && !modifiers.shift()
+                && (c.eq_ignore_ascii_case("b") || c.eq_ignore_ascii_case("c")) =>
+            {
+                Some(Message::VideoKeyBladeTool)
+            }
             iced::Event::Keyboard(keyboard::Event::KeyPressed {
                 key: keyboard::Key::Character(ref c),
                 modifiers,
@@ -3241,6 +3267,18 @@ impl App {
             Message::VideoKeyNudge(d) => {
                 if !self.signin_active && self.route == Route::Video {
                     return self.video_ws.shortcut_nudge(d).map(Message::Video);
+                }
+                Task::none()
+            }
+            Message::VideoKeySelectTool => {
+                if !self.signin_active && self.route == Route::Video {
+                    return self.video_ws.shortcut_select_tool().map(Message::Video);
+                }
+                Task::none()
+            }
+            Message::VideoKeyBladeTool => {
+                if !self.signin_active && self.route == Route::Video {
+                    return self.video_ws.shortcut_blade_tool().map(Message::Video);
                 }
                 Task::none()
             }
