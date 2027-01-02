@@ -272,17 +272,177 @@ pub fn friendly_error(lang: Lang, raw: &str) -> String {
     if low.contains("hq model") && low.contains("not installed") {
         return lang
             .pick(
-                "HQ AI model is not installed yet. Click Update AI to download it.",
-                "Mô hình AI HQ chưa được cài. Hãy bấm Cài đặt / Cập nhật AI để tải về.",
+                "HQ AI model is not installed yet. Click Download HQ to install it.",
+                "Mô hình AI HQ chưa được cài. Hãy bấm Tải HQ để cài đặt.",
             )
             .to_string();
     }
 
-    if low.contains("ffmpeg not installed") || low.contains("ffmpeg is not installed") {
+    if low.contains("ffprobe not found") {
+        return lang
+            .pick(
+                "ffprobe not found. Install or update FFmpeg in Settings → Updates.",
+                "Không tìm thấy ffprobe. Hãy cài hoặc cập nhật FFmpeg trong Cài đặt → Cập nhật.",
+            )
+            .to_string();
+    }
+
+    if low.contains("ffmpeg not installed")
+        || low.contains("ffmpeg is not installed")
+        || low.contains("ffmpeg not found")
+        || low.contains("ffmpeg is required")
+    {
         return lang
             .pick(
                 "FFmpeg is not installed. Install it in Settings → Updates.",
                 "Chưa cài FFmpeg. Hãy cài đặt trong Cài đặt → Cập nhật.",
+            )
+            .to_string();
+    }
+
+    if low.contains("failed to inspect video") {
+        return lang
+            .pick(
+                "Could not read video metadata. The file may be corrupted or unsupported.",
+                "Không thể đọc thông tin video. Tệp có thể bị hỏng hoặc không được hỗ trợ.",
+            )
+            .to_string();
+    }
+
+    if low.contains("contains no valid video stream") {
+        return lang
+            .pick(
+                "This file contains no valid video stream.",
+                "Tệp này không chứa luồng hình ảnh video hợp lệ.",
+            )
+            .to_string();
+    }
+
+    if low.contains("no usable system truetype font") {
+        return lang
+            .pick(
+                "No usable TrueType font found on this system for text overlay.",
+                "Không tìm thấy phông chữ TrueType hợp lệ để chèn chữ.",
+            )
+            .to_string();
+    }
+
+    if low.contains("export produced an empty file") {
+        return lang
+            .pick(
+                "Export finished with an empty file. Check your settings and try again.",
+                "Tệp xuất ra bị rỗng. Hãy kiểm tra lại cài đặt và thử lại.",
+            )
+            .to_string();
+    }
+
+    if low.contains("cannot start playback") || low.contains("failed to start preview decoder") {
+        return lang
+            .pick(
+                "Could not start video preview playback.",
+                "Không thể phát xem trước video.",
+            )
+            .to_string();
+    }
+
+    if low.contains("failed to load image") {
+        return lang
+            .pick(
+                "Could not open image file. It may be corrupted or unsupported.",
+                "Không thể mở tệp ảnh. Tệp có thể bị hỏng hoặc không hỗ trợ.",
+            )
+            .to_string();
+    }
+
+    if low.contains("webview2") && (low.contains("not found") || low.contains("missing") || low.contains("runtime")) {
+        return lang
+            .pick(
+                "Microsoft Edge WebView2 Runtime is required for in-app sign-in.",
+                "Cần có Microsoft Edge WebView2 Runtime để đăng nhập trong ứng dụng.",
+            )
+            .to_string();
+    }
+
+    if low.contains("paste a url first") {
+        return lang
+            .pick("Paste a URL first.", "Hãy dán đường dẫn trước.")
+            .to_string();
+    }
+
+    if low.contains("already downloading") {
+        return lang
+            .pick("This link is already downloading.", "Liên kết này đang được tải.")
+            .to_string();
+    }
+
+    if low.contains("not enough free disk space") {
+        return lang
+            .pick(
+                "Not enough free disk space in the save folder.",
+                "Thư mục lưu không đủ dung lượng ổ đĩa trống.",
+            )
+            .to_string();
+    }
+
+    if low.contains("no downloadable file or media found") {
+        return lang
+            .pick(
+                "No downloadable file or media found at this link.",
+                "Không tìm thấy tệp hoặc media có thể tải từ liên kết này.",
+            )
+            .to_string();
+    }
+
+    if low.contains("this post contains images") {
+        return lang
+            .pick(
+                "This post contains images. Check the gallery preview to download them.",
+                "Bài đăng này chứa ảnh. Hãy xem trước bộ sưu tập để tải về.",
+            )
+            .to_string();
+    }
+
+    if low.contains("rate limit reached") {
+        return lang
+            .pick(
+                "GitHub API rate limit reached. Please try again later.",
+                "Đã chạm giới hạn gọi API GitHub. Vui lòng thử lại sau.",
+            )
+            .to_string();
+    }
+
+    if low.contains("missing sha-256 checksum") || low.contains("integrity check failed") {
+        return lang
+            .pick(
+                "Update verification failed (checksum mismatch).",
+                "Xác minh bản cập nhật thất bại (sai mã kiểm tra).",
+            )
+            .to_string();
+    }
+
+    if low.contains("portable folder is read-only") {
+        return lang
+            .pick(
+                "The Hustfy folder is read-only. Move it to a writable location and retry.",
+                "Thư mục Hustfy chỉ cho đọc. Hãy di chuyển sang thư mục có quyền ghi.",
+            )
+            .to_string();
+    }
+
+    if low.contains("startup registry key") {
+        return lang
+            .pick(
+                "Could not update Windows startup setting.",
+                "Không thể cập nhật cài đặt khởi động cùng Windows.",
+            )
+            .to_string();
+    }
+
+    if low.contains("previous portable update failed") {
+        return lang
+            .pick(
+                "The previous portable update could not be applied.",
+                "Lần cập nhật bản Portable trước không thành công.",
             )
             .to_string();
     }
@@ -296,7 +456,7 @@ pub fn friendly_error(lang: Lang, raw: &str) -> String {
             .to_string();
     }
 
-    if low.contains("result file no longer exists") {
+    if low.contains("result file no longer exists") || low.contains("file was moved or deleted") {
         return lang
             .pick(
                 "The result file was deleted or moved.",
@@ -332,7 +492,51 @@ pub fn friendly_error(lang: Lang, raw: &str) -> String {
             .to_string();
     }
 
-    trimmed.to_string()
+    // Safety net: strip yt-dlp ERROR prefix and any query strings/signed tokens before displaying.
+    let mut cleaned = trimmed.to_string();
+    if let Some(pos) = cleaned.find("ERROR:") {
+        let after = cleaned[pos + 6..].trim();
+        if let Some(rest) = after.strip_prefix('[') {
+            if let Some(end_br) = rest.find("] ") {
+                let after_br = rest[end_br + 2..].trim();
+                cleaned = if let Some(colon) = after_br.find(": ") {
+                    let prefix_tok = &after_br[..colon];
+                    if !prefix_tok.contains(' ') {
+                        after_br[colon + 2..].trim().to_string()
+                    } else {
+                        after_br.to_string()
+                    }
+                } else {
+                    after_br.to_string()
+                };
+            }
+        }
+    }
+    let mut search_from = 0usize;
+    while search_from < cleaned.len() {
+        let slice = &cleaned[search_from..];
+        let next_http = slice.find("http://");
+        let next_https = slice.find("https://");
+        let rel = match (next_http, next_https) {
+            (Some(a), Some(b)) => a.min(b),
+            (Some(a), None) => a,
+            (None, Some(b)) => b,
+            (None, None) => break,
+        };
+        let url_pos = search_from + rel;
+        let url_end = cleaned[url_pos..]
+            .find(|c: char| c.is_whitespace() || c == ')' || c == ']' || c == '"' || c == '\'')
+            .map(|r| url_pos + r)
+            .unwrap_or(cleaned.len());
+        if let Some(q_rel) = cleaned[url_pos..url_end].find('?') {
+            let q_abs = url_pos + q_rel;
+            cleaned.replace_range(q_abs..url_end, "");
+            search_from = q_abs;
+        } else {
+            search_from = url_end;
+        }
+    }
+    cleaned
 }
 
 /// Maps short download/convert/video status stages to Vietnamese when needed.
@@ -374,6 +578,12 @@ pub fn localize_stage(lang: Lang, stage: &str) -> String {
         "Packing archive…" | "Packing archive..." => "Đang nén lưu trữ…".into(),
         "Converting document…" | "Converting document..." => "Đang chuyển đổi tài liệu…".into(),
         "Converting…" | "Converting..." => "Đang chuyển đổi…".into(),
+        "Working…" | "Working..." => "Đang xử lý…".into(),
+        "Embedding metadata..." | "Embedding metadata…" => "Đang nhúng thông tin…".into(),
+        "Embedding subtitles..." | "Embedding subtitles…" => "Đang nhúng phụ đề…".into(),
+        "Embedding thumbnail..." | "Embedding thumbnail…" => "Đang nhúng ảnh bìa…".into(),
+        "Finishing..." | "Finishing…" => "Đang hoàn tất…".into(),
+        "Downloading model..." | "Downloading model…" => "Đang tải mô hình AI…".into(),
         _ => {
             if let Some(r) = rest.strip_prefix("Converting to ").and_then(|x| x.strip_suffix("...")) {
                 format!("Đang chuyển sang {}…", r)
@@ -409,5 +619,13 @@ mod tests {
             assert!(!vi.is_empty() && !vi.contains("os error"), "vi={}", vi);
             assert_ne!(en, vi, "expected distinct EN/VI messages for {}", raw);
         }
+    }
+
+    #[test]
+    fn v240_redacts_query_tokens_and_extractor_prefix() {
+        let raw = "ERROR: [youtube] dQw4w9WgXcQ: failed https://youtube.com/watch?v=1 via https://cdn.example.com/v?token=secret123&sig=abc";
+        let out = friendly_error(Lang::En, raw);
+        assert!(!out.contains("secret123"), "leaked token: {}", out);
+        assert!(!out.contains("[youtube]"), "leaked extractor tag: {}", out);
     }
 }

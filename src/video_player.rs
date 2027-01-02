@@ -246,6 +246,11 @@ impl VideoPlayer {
             .is_some_and(|s| !s.finished.load(Ordering::Acquire))
     }
 
+    /// True until `poll_frame` observes EOF and clears the finished session.
+    pub fn has_active_session(&self) -> bool {
+        self.session.is_some()
+    }
+
     pub fn start(
         &mut self,
         src: &VideoSource,
@@ -346,7 +351,7 @@ impl VideoPlayer {
                     st.video_ready = true;
                     cvar.notify_all();
                     if audio_active {
-                        let deadline = Instant::now() + Duration::from_millis(1500);
+                        let deadline = Instant::now() + Duration::from_millis(4000);
                         while !st.audio_ready && !st.aborted && !stop_v.load(Ordering::Acquire) {
                             let rem = deadline.saturating_duration_since(Instant::now());
                             if rem.is_zero() {
@@ -438,7 +443,7 @@ impl VideoPlayer {
                         let mut st = lock_unpoison(lock);
                         st.audio_ready = true;
                         cvar.notify_all();
-                        let deadline = Instant::now() + Duration::from_millis(1500);
+                        let deadline = Instant::now() + Duration::from_millis(4000);
                         while !st.video_ready && !st.aborted && !stop_a.load(Ordering::Acquire) {
                             let rem = deadline.saturating_duration_since(Instant::now());
                             if rem.is_zero() {

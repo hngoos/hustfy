@@ -124,8 +124,13 @@ fn fit_rect_zoom(
     let z = if zoom.is_finite() { zoom.clamp(0.5, 8.0) } else { 1.0 };
     let draw_w = iw * base_scale * z;
     let draw_h = ih * base_scale * z;
-    let x = (bounds.width - draw_w) * 0.5 + pan[0];
-    let y = (bounds.height - draw_h) * 0.5 + pan[1];
+    let margin = 16.0_f32;
+    let max_px = ((draw_w - bounds.width) * 0.5 + margin).max(0.0);
+    let max_py = ((draw_h - bounds.height) * 0.5 + margin).max(0.0);
+    let cx = if pan[0].is_finite() { pan[0].clamp(-max_px, max_px) } else { 0.0 };
+    let cy = if pan[1].is_finite() { pan[1].clamp(-max_py, max_py) } else { 0.0 };
+    let x = (bounds.width - draw_w) * 0.5 + cx;
+    let y = (bounds.height - draw_h) * 0.5 + cy;
     Rectangle {
         x,
         y,
@@ -472,7 +477,18 @@ impl canvas::Program<CanvasEvent> for BaseImageProgram {
             }
 
             if let Some((other_h, ow, oh)) = &self.compare_other {
-                let fitted_b = fit_rect_zoom(bounds, *ow, *oh, self.zoom, self.pan);
+                // Letterbox `fitted_b` strictly inside `fitted` so aspect-ratio changes (90° rotate / Beautify) never spill out of borders/divider.
+                let ow_f = (*ow).max(1) as f32;
+                let oh_f = (*oh).max(1) as f32;
+                let bs = (fitted.width / ow_f).min(fitted.height / oh_f);
+                let bw = ow_f * bs;
+                let bh = oh_f * bs;
+                let fitted_b = Rectangle {
+                    x: fitted.x + (fitted.width - bw) * 0.5,
+                    y: fitted.y + (fitted.height - bh) * 0.5,
+                    width: bw,
+                    height: bh,
+                };
                 if let Some(op) = self.compare_opacity {
                     frame.draw_image(fitted, &self.handle);
                     frame.draw_image(
@@ -885,7 +901,7 @@ impl canvas::Program<CanvasEvent> for OverlayProgram {
                     let out = state.drag_start.zip(state.drag_curr).map(|(s, c)| {
                         let dx = (c[0] - s[0]).abs();
                         let dy = (c[1] - s[1]).abs();
-                        if dx < 0.015 || dy < 0.015 {
+                        if dx < 0.004 || dy < 0.004 {
                             CanvasEvent::RedactTooSmall
                         } else {
                             let b = normalize_box(s, c, None, self.img_w, self.img_h);
@@ -1119,7 +1135,7 @@ impl canvas::Program<CanvasEvent> for OverlayProgram {
                     }
                     if state.dragging {
                         if let (Some(s), Some(c)) = (state.drag_start, state.drag_curr) {
-                            if (c[0] - s[0]).abs() >= 0.008 && (c[1] - s[1]).abs() >= 0.008 {
+                            if (c[0] - s[0]).abs() >= 0.004 && (c[1] - s[1]).abs() >= 0.004 {
                                 let b = normalize_box(s, c, None, self.img_w, self.img_h);
                                 let rx = fitted.x + b[0] * fitted.width;
                                 let ry = fitted.y + b[1] * fitted.height;

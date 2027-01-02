@@ -266,7 +266,6 @@ mod imp {
                     "WLSSC",
                     "__Host-MSAAUTH",
                     "RPSSecAuth",
-                    "ANON",
                     "NAP",
                 ],
             }
@@ -338,15 +337,14 @@ mod imp {
             .cloned()
             .collect();
         let added = scoped.len();
+        // Replace only matching (domain, path, name) cookies so sibling services (e.g. YouTube & Drive) stay signed in.
         let mut merged: Vec<NetscapeCookie> = existing
             .into_iter()
             .filter(|old| {
-                !scoped.iter().any(|nw| {
-                    old.domain
-                        .trim_start_matches('.')
-                        .eq_ignore_ascii_case(nw.domain.trim_start_matches('.'))
-                        && old.path == nw.path
-                        && old.name == nw.name
+                !scoped.iter().any(|nc| {
+                    old.domain.eq_ignore_ascii_case(&nc.domain)
+                        && old.path == nc.path
+                        && old.name == nc.name
                 })
             })
             .collect();

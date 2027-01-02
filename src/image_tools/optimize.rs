@@ -1268,6 +1268,8 @@ pub fn read_exif_metadata(input: &Path) -> Result<Vec<(String, String)>, String>
     if let Ok((w, h)) = image::image_dimensions(input) {
         let (ow, oh) = if orient_swap { (h, w) } else { (w, h) };
         rows.push(("Dimensions".into(), format!("{} × {} px", ow, oh)));
+    } else if let Ok(img) = load_image_oriented(input) {
+        rows.push(("Dimensions".into(), format!("{} × {} px", img.width(), img.height())));
     }
     if let Ok(reader) = ImageReader::open(input).and_then(|r| r.with_guessed_format()) {
         if let Some(fmt) = reader.format() {
@@ -1532,6 +1534,52 @@ pub fn strip_gif_metadata_lossless(bytes: &[u8]) -> Option<Vec<u8>> {
     None
 }
 
+/// Losslessly strips `EXIF` and `XMP ` chunks from a RIFF WebP container and clears VP8X flags.
+pub fn strip_webp_metadata_lossless(bytes: &[u8]) -> Option<Vec<u8>> {
+    if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WEBP" {
+        return None;
+    }
+    let mut out = Vec::with_capacity(bytes.len());
+    out.extend_from_slice(&bytes[0..12]);
+    let mut i = 12usize;
+    let mut stripped_exif = false;
+    let mut stripped_xmp = false;
+    while i + 8 <= bytes.len() {
+        let fourcc = &bytes[i..i + 4];
+        let payload_len = u32::from_le_bytes([bytes[i + 4], bytes[i + 5], bytes[i + 6], bytes[i + 7]]) as usize;
+        let padded = payload_len.checked_add(payload_len & 1)?;
+        let chunk_end = i.checked_add(8)?.checked_add(padded)?;
+        if chunk_end > bytes.len() {
+            return None;
+        }
+        if fourcc == b"EXIF" {
+            stripped_exif = true;
+        } else if fourcc == b"XMP " {
+            stripped_xmp = true;
+        } else {
+            out.extend_from_slice(&bytes[i..chunk_end]);
+        }
+        i = chunk_end;
+    }
+    if out.len() <= 12 {
+        return None;
+    }
+    // Clear EXIF (bit 3) and XMP (bit 2) flags in VP8X header if present.
+    if out.len() >= 30 && &out[12..16] == b"VP8X" {
+        let mut flags = out[20];
+        if stripped_exif {
+            flags &= !(1 << 3);
+        }
+        if stripped_xmp {
+            flags &= !(1 << 2);
+        }
+        out[20] = flags;
+    }
+    let riff_size = (out.len() - 8) as u32;
+    out[4..8].copy_from_slice(&riff_size.to_le_bytes());
+    Some(out)
+}
+
 pub fn strip_exif_metadata(input: &Path, out_dir: &Path) -> Result<PathBuf, String> {
     let ext = input
         .extension()
@@ -1555,6 +1603,15 @@ pub fn strip_exif_metadata(input: &Path, out_dir: &Path) -> Result<PathBuf, Stri
         if orient == Orientation::NoTransforms {
             let raw = fs::read(input).map_err(|e| e.to_string())?;
             if let Some(stripped) = strip_jpeg_metadata_lossless(&raw) {
+                crate::state::write_file_atomic(&out_path, &stripped)?;
+                return Ok(out_path);
+            }
+        }
+    }
+
+    if out_ext == "webp" && read_exif_orientation(input).ok() == Some(Orientation::NoTransforms) {
+        if let Ok(raw) = fs::read(input) {
+            if let Some(stripped) = strip_webp_metadata_lossless(&raw) {
                 crate::state::write_file_atomic(&out_path, &stripped)?;
                 return Ok(out_path);
             }
@@ -1707,5 +1764,40 @@ mod v210_tests {
         assert!(q40 > 0 && q40 < q95, "expected q40 ({q40}) < q95 ({q95})");
         let png_sz = estimate_compress_bytes(&img, "png", Some("png"), 90).unwrap();
         assert!(png_sz > 0);
+    }
+
+    #[test]
+    fn v240_strip_webp_metadata_clears_exif_xmp_and_flags() {
+        // Minimal synthetic RIFF/WEBP with VP8X (EXIF+XMP flags), VP8L chunk, EXIF chunk, and odd XMP chunk.
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"RIFF");
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(b"WEBP");
+        // VP8X (10 bytes payload, flags = EXIF(8) | XMP(4))
+        buf.extend_from_slice(b"VP8X");
+        buf.extend_from_slice(&10u32.to_le_bytes());
+        let mut vp8x = [0u8; 10];
+        vp8x[0] = (1 << 3) | (1 << 2);
+        buf.extend_from_slice(&vp8x);
+        // Dummy VP8L (4 bytes)
+        buf.extend_from_slice(b"VP8L");
+        buf.extend_from_slice(&4u32.to_le_bytes());
+        buf.extend_from_slice(&[0x2f, 0, 0, 0]);
+        // EXIF (4 bytes)
+        buf.extend_from_slice(b"EXIF");
+        buf.extend_from_slice(&4u32.to_le_bytes());
+        buf.extend_from_slice(b"Exif");
+        // Odd XMP (3 bytes + 1 padding byte)
+        buf.extend_from_slice(b"XMP ");
+        buf.extend_from_slice(&3u32.to_le_bytes());
+        buf.extend_from_slice(b"abc\0");
+        let sz = (buf.len() - 8) as u32;
+        buf[4..8].copy_from_slice(&sz.to_le_bytes());
+
+        let cleaned = strip_webp_metadata_lossless(&buf).expect("should strip");
+        assert!(!cleaned.windows(4).any(|w| w == b"EXIF" || w == b"XMP "));
+        assert_eq!(cleaned[20] & ((1 << 3) | (1 << 2)), 0);
+        let new_sz = u32::from_le_bytes([cleaned[4], cleaned[5], cleaned[6], cleaned[7]]) as usize;
+        assert_eq!(new_sz, cleaned.len() - 8);
     }
 }

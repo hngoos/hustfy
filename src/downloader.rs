@@ -1084,13 +1084,71 @@ pub fn has_auth_cookie_in_header(url: &str, cookie_header: &str) -> bool {
     }
 }
 
+static LAST_PREVIEWS: OnceLock<Mutex<Vec<(String, Instant, LinkPreview)>>> = OnceLock::new();
+const PREVIEW_CACHE_TTL_SECS: u64 = 300;
+const PREVIEW_CACHE_MAX: usize = 8;
+
+pub fn invalidate_preview_cache() {
+    if let Some(m) = LAST_PREVIEWS.get() {
+        crate::state::lock_unpoison(m).clear();
+    }
+}
+
+fn cached_preview_get(url: &str) -> Option<LinkPreview> {
+    let m = LAST_PREVIEWS.get()?;
+    let mut g = crate::state::lock_unpoison(m);
+    let now = Instant::now();
+    g.retain(|(_, ts, _)| now.duration_since(*ts).as_secs() < PREVIEW_CACHE_TTL_SECS);
+    g.iter().find(|(u, _, _)| u == url).map(|(_, _, p)| p.clone())
+}
+
+fn cached_preview_put(url: String, preview: LinkPreview) {
+    let m = LAST_PREVIEWS.get_or_init(|| Mutex::new(Vec::new()));
+    let mut g = crate::state::lock_unpoison(m);
+    g.retain(|(u, _, _)| u != &url);
+    g.push((url, Instant::now(), preview));
+    while g.len() > PREVIEW_CACHE_MAX {
+        g.remove(0);
+    }
+}
+
+/// Known video/social media hosts always require yt-dlp; skipping HEAD/GET saves 1–4s per link check.
+pub fn is_known_media_host(raw: &str) -> bool {
+    let Ok(u) = Url::parse(raw) else {
+        return false;
+    };
+    let host = u.host_str().unwrap_or("").to_ascii_lowercase();
+    const HOSTS: &[&str] = &[
+        "youtube.com",
+        "youtu.be",
+        "tiktok.com",
+        "x.com",
+        "twitter.com",
+        "instagram.com",
+        "facebook.com",
+        "fb.watch",
+        "reddit.com",
+        "twitch.tv",
+        "bilibili.com",
+        "vimeo.com",
+        "soundcloud.com",
+        "dailymotion.com",
+        "douyin.com",
+        "threads.net",
+        "pinterest.com",
+    ];
+    HOSTS.iter().any(|h| host == *h || host.ends_with(&format!(".{}", h)))
+}
+
 pub fn has_auth_cookie_for_url(cookies_path: &Path, target_url: &str) -> bool {
-    let check_url = if Url::parse(target_url)
+    let host = Url::parse(target_url)
         .ok()
-        .and_then(|u| u.host_str().map(|h| h.eq_ignore_ascii_case("youtu.be")))
-        .unwrap_or(false)
-    {
+        .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+        .unwrap_or_default();
+    let check_url = if host == "youtu.be" {
         "https://www.youtube.com/"
+    } else if host == "1drv.ms" {
+        "https://onedrive.live.com/"
     } else {
         target_url
     };
@@ -1195,8 +1253,10 @@ pub fn signin_url_for_link(raw_url: &str) -> String {
     {
         "https://accounts.google.com/ServiceLogin?service=wise&continue=https://drive.google.com/"
             .into()
-    } else if host == "onedrive.live.com" || host == "1drv.ms" || host.ends_with(".sharepoint.com") {
+    } else if host == "onedrive.live.com" || host == "1drv.ms" {
         "https://login.live.com/login.srf?wa=wsignin1.0&rpsnv=13&wreply=https%3A%2F%2Fonedrive.live.com%2F".into()
+    } else if host.ends_with(".sharepoint.com") || host == "sharepoint.com" {
+        u.to_string()
     } else if host == "reddit.com" || host.ends_with(".reddit.com") {
         "https://www.reddit.com/login/".into()
     } else {
@@ -2051,7 +2111,7 @@ pub fn compose_preview_format(kind: &LinkKind, primary: &str, secondary: &str) -
                 let sec = if secondary.is_empty() { "Best" } else { secondary };
                 format!("Audio · {} · {}", primary, sec)
             } else {
-                let q = if secondary.is_empty() { "Best" } else { secondary };
+                let q = normalize_quality_pref(if secondary.is_empty() { "Best" } else { secondary });
                 let fmt = if primary.is_empty() { "MP4" } else { primary };
                 format!("Video · {} · {}", q, fmt)
             }
@@ -2333,7 +2393,11 @@ pub fn is_onedrive_url(raw: &str) -> bool {
         return false;
     };
     let host = u.host_str().unwrap_or("").to_ascii_lowercase();
-    host == "1drv.ms" || host == "onedrive.live.com" || host.ends_with(".onedrive.live.com")
+    host == "1drv.ms"
+        || host == "onedrive.live.com"
+        || host.ends_with(".onedrive.live.com")
+        || host == "sharepoint.com"
+        || host.ends_with(".sharepoint.com")
 }
 
 fn extract_mediafire_direct_url(html: &str) -> Option<String> {
@@ -2473,19 +2537,7 @@ async fn resolve_onedrive_direct(
         if is_valid_cloud_file_probe(&p) {
             return Ok(Some(p));
         }
-        let ph = Url::parse(&p.final_url)
-            .ok()
-            .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
-            .unwrap_or_default();
-        let has_ck = active_cookies_path_existing()
-            .as_deref()
-            .is_some_and(|ck| has_auth_cookie_for_url(ck, url));
-        if p.status == 401
-            || ph.contains("login.live.com")
-            || ph.contains("login.microsoftonline.com")
-        {
-            return Err(signin_required_message(url, has_ck));
-        }
+        // Do NOT early-return on unauthenticated 401 from Shares API; fall through to cookie-authenticated web URL below!
     }
 
     // Fallback: expand 1drv.ms redirect (HEAD -> GET Range: bytes=0-0) and append download=1.
@@ -3138,29 +3190,55 @@ pub async fn inspect_download_url(
     core: Arc<AppCore>,
     raw_url: String,
 ) -> Result<LinkPreview, String> {
+    let (_tx, rx) = watch::channel(false);
+    inspect_download_url_cancel(core, raw_url, rx).await
+}
+
+pub async fn inspect_download_url_cancel(
+    core: Arc<AppCore>,
+    raw_url: String,
+    mut cancel_rx: watch::Receiver<bool>,
+) -> Result<LinkPreview, String> {
+    if *cancel_rx.borrow() {
+        return Err("Cancelled".into());
+    }
     let mut normalized = normalize_download_url(&raw_url)?;
+    if let Some(cached) = cached_preview_get(&normalized) {
+        return Ok(cached);
+    }
 
     if parse_pixiv_artwork_id(&normalized).is_some() {
         let ck = configured_cookies_path(&core);
-        return resolve_pixiv_artwork(&core.download_client, &normalized, ck.as_deref()).await;
+        let res = resolve_pixiv_artwork(&core.download_client, &normalized, ck.as_deref()).await;
+        if let Ok(ref p) = res {
+            cached_preview_put(normalized, p.clone());
+        }
+        return res;
     }
     if let Some((_, _, true)) = parse_x_status(&normalized) {
         if let Ok(Some(preview)) = resolve_x_photos(&core.download_client, &normalized).await {
+            cached_preview_put(normalized, preview.clone());
             return Ok(preview);
         }
     }
     if parse_tiktok_url(&normalized) == Some(true) {
         if let Ok(Some(preview)) = resolve_tiktok_photos(&core.download_client, &normalized).await {
+            cached_preview_put(normalized, preview.clone());
             return Ok(preview);
         }
     }
 
     // Always resolve Google Drive / MediaFire / OneDrive directly as files (never send to yt-dlp).
     if is_gdrive_url(&normalized) || is_mediafire_url(&normalized) || is_onedrive_url(&normalized) {
-        return resolve_cloud_preview(&core, normalized).await;
+        let res = resolve_cloud_preview(&core, normalized.clone()).await;
+        if let Ok(ref p) = res {
+            cached_preview_put(normalized, p.clone());
+        }
+        return res;
     }
 
-    if !is_manifest_url(&normalized) {
+    // Skip HEAD/GET probe on known video/social hosts (saves 1–4s of wasted round trips per link!).
+    if !is_manifest_url(&normalized) && !is_known_media_host(&normalized) {
         if let Some(p) = probe_url(&core.download_client, &normalized).await {
             if !p.final_url.is_empty() && p.final_url != normalized {
                 if parse_pixiv_artwork_id(&p.final_url).is_some() {
@@ -3259,6 +3337,9 @@ pub async fn inspect_download_url(
     cmd.creation_flags(CREATE_NO_WINDOW);
     cmd.env("PYTHONUTF8", "1")
         .env("PYTHONIOENCODING", "utf-8:replace")
+        .arg("--no-config")
+        .arg("--socket-timeout")
+        .arg("10")
         .arg("--dump-single-json")
         .arg("--no-warnings")
         .arg(if pure_playlist { "--flat-playlist" } else { "--no-playlist" })
@@ -3274,15 +3355,80 @@ pub async fn inspect_download_url(
         .stderr(std::process::Stdio::piped());
 
     let local_job = crate::state::ScopedJob::new();
-    let child = cmd
+    let mut child = cmd
         .spawn()
         .map_err(|e| format!("Failed to run yt-dlp: {}", e))?;
     crate::state::attach_tokio_child_jobs(&child, local_job.as_ref());
 
-    let output = tokio::time::timeout(Duration::from_secs(25), child.wait_with_output())
-        .await
-        .map_err(|_| "Timed out while checking link metadata.".to_string())?
-        .map_err(|e| format!("Failed to run yt-dlp: {}", e))?;
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    let stdout_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        if let Some(ref mut r) = stdout_pipe {
+            let _ = tokio::io::AsyncReadExt::read_to_end(r, &mut buf).await;
+        }
+        buf
+    });
+    let stderr_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        if let Some(ref mut r) = stderr_pipe {
+            let _ = tokio::io::AsyncReadExt::read_to_end(r, &mut buf).await;
+        }
+        buf
+    });
+
+    let status = tokio::select! {
+        res = cancel_rx.changed(), if !*cancel_rx.borrow() => {
+            if res.is_ok() {
+                let _ = child.kill().await;
+                stdout_task.abort();
+                stderr_task.abort();
+                drop(local_job);
+                return Err("Cancelled".into());
+            }
+            match tokio::time::timeout(Duration::from_secs(25), child.wait()).await {
+                Ok(Ok(st)) => st,
+                Ok(Err(e)) => {
+                    stdout_task.abort();
+                    stderr_task.abort();
+                    drop(local_job);
+                    return Err(format!("Failed to run yt-dlp: {}", e));
+                }
+                Err(_) => {
+                    let _ = child.kill().await;
+                    stdout_task.abort();
+                    stderr_task.abort();
+                    drop(local_job);
+                    return Err("Timed out while checking link metadata.".to_string());
+                }
+            }
+        }
+        res = tokio::time::timeout(Duration::from_secs(25), child.wait()) => {
+            match res {
+                Ok(Ok(st)) => st,
+                Ok(Err(e)) => {
+                    stdout_task.abort();
+                    stderr_task.abort();
+                    drop(local_job);
+                    return Err(format!("Failed to run yt-dlp: {}", e));
+                }
+                Err(_) => {
+                    let _ = child.kill().await;
+                    stdout_task.abort();
+                    stderr_task.abort();
+                    drop(local_job);
+                    return Err("Timed out while checking link metadata.".to_string());
+                }
+            }
+        }
+    };
+    let stdout_bytes = stdout_task.await.unwrap_or_default();
+    let stderr_bytes = stderr_task.await.unwrap_or_default();
+    let output = std::process::Output {
+        status,
+        stdout: stdout_bytes,
+        stderr: stderr_bytes,
+    };
     drop(local_job);
 
     if !output.status.success() {
@@ -3462,8 +3608,8 @@ pub async fn inspect_download_url(
     }
     let has_playlist = url_looks_like_playlist(&normalized) || is_playlist_type;
 
-    Ok(LinkPreview {
-        url: normalized,
+    let preview = LinkPreview {
+        url: normalized.clone(),
         kind: LinkKind::Media {
             title,
             site,
@@ -3474,7 +3620,9 @@ pub async fn inspect_download_url(
             has_video,
         },
         probe: None,
-    })
+    };
+    cached_preview_put(normalized, preview.clone());
+    Ok(preview)
 }
 
 #[cfg(windows)]
@@ -3699,7 +3847,7 @@ pub async fn start_download_from_preview_with_skip(
                     set_dl_speed_limit_kbs(crate::state::lock_unpoison(&core_clone.config).dl_speed_limit_kbs);
                     run_http_download(
                         core_clone.events.clone(),
-                        core_clone.download_client.clone(),
+                        core_clone.download_client_h1.clone(),
                         Arc::clone(&core_clone.downloads),
                         Arc::clone(&core_clone.dl_cancels),
                         Arc::clone(&core_clone.dl_runtime),
@@ -3902,14 +4050,14 @@ pub fn choose_http_conns(total_bytes: u64, requested_threads: u8) -> usize {
         _ => {
             if total_bytes < MIN_MULTIPART_BYTES {
                 1
-            } else if total_bytes < 8 * 1024 * 1024 {
+            } else if total_bytes < 4 * 1024 * 1024 {
                 4
-            } else if total_bytes < 32 * 1024 * 1024 {
+            } else if total_bytes < 16 * 1024 * 1024 {
                 8
-            } else if total_bytes < 256 * 1024 * 1024 {
+            } else if total_bytes < 128 * 1024 * 1024 {
                 16
             } else {
-                32
+                24
             }
         }
     };
@@ -4104,7 +4252,6 @@ fn is_ytdlp_temp_track(name_lower: &str, stem_lower: Option<&str>) -> bool {
     }
     // Only match yt-dlp sidecar extensions when there is a format/lang middle tag (e.g. `video.en.vtt` or `video.f137.mp4`),
     // never bare `<stem>.jpg` / `<stem>.png` / `<stem>.srt` that may be an unrelated user file in the same folder.
-    // Match only penultimate yt-dlp intermediate tracks like `video.f137.mp4` or `video.f251.webm`.
     let mut parts = name_lower.rsplit('.');
     let Some(ext) = parts.next() else {
         return false;
@@ -4115,6 +4262,7 @@ fn is_ytdlp_temp_track(name_lower: &str, stem_lower: Option<&str>) -> bool {
     if ext.is_empty() || parts.next().is_none() {
         return false;
     }
+    let _ = stem_lower;
     if let Some(rest) = penult.strip_prefix('f') {
         let ok_len = (1..=24).contains(&rest.len());
         let ok_chars = rest
@@ -4974,16 +5122,22 @@ async fn probe_url(client: &reqwest::Client, url: &str) -> Option<ProbeResult> {
         client
             .head(url)
             .header(ACCEPT_ENCODING, "identity")
-            .timeout(Duration::from_secs(10)),
+            .timeout(Duration::from_secs(6)),
         url,
         None,
     );
     if let Ok(resp) = head_req.send().await {
         let p = probe_from_response(&resp);
+        let ct = p.content_type.to_ascii_lowercase();
+        let is_attachment = p
+            .content_disposition
+            .as_deref()
+            .is_some_and(|cd| cd.to_ascii_lowercase().contains("attachment"));
         if (200..300).contains(&p.status)
-            && !p.content_type.is_empty()
-            && p.total_bytes > 0
-            && (p.accept_ranges || p.total_bytes < MIN_MULTIPART_BYTES)
+            && !ct.is_empty()
+            && ((ct.contains("text/html") && !is_attachment)
+                || (p.total_bytes > 0
+                    && (p.accept_ranges || p.total_bytes < MIN_MULTIPART_BYTES)))
         {
             return Some(p);
         }
@@ -4997,7 +5151,7 @@ async fn probe_url(client: &reqwest::Client, url: &str) -> Option<ProbeResult> {
             .get(url)
             .header(ACCEPT_ENCODING, "identity")
             .header(RANGE, "bytes=0-0")
-            .timeout(Duration::from_secs(10)),
+            .timeout(Duration::from_secs(6)),
         url,
         None,
     );
@@ -5249,7 +5403,7 @@ async fn run_download_dispatch(
         set_dl_speed_limit_kbs(crate::state::lock_unpoison(&core.config).dl_speed_limit_kbs);
         run_http_download(
             core.events.clone(),
-            core.download_client.clone(),
+            core.download_client_h1.clone(),
             Arc::clone(&core.downloads),
             Arc::clone(&core.dl_cancels),
             Arc::clone(&core.dl_runtime),
@@ -5321,7 +5475,7 @@ async fn run_ytdlp_download_inner(
         if remove_cancel_if_gen(cancels, &item.id, run_gen) {
             update_item_and_emit(app, downloads, &item.id, |d| {
                 d.status = "error".into();
-                d.error = Some("FFmpeg is required for this format. Install FFmpeg first in Convert.".into());
+                d.error = Some("FFmpeg is required for this format. Install it in Settings → Updates.".into());
             });
         }
         return;
@@ -5371,6 +5525,10 @@ async fn run_ytdlp_download_inner(
         .arg("10M")
         .arg("--buffer-size")
         .arg("1M")
+        .arg("--socket-timeout")
+        .arg("15")
+        .arg("--file-access-retries")
+        .arg("5")
         .arg("--retries")
         .arg("20")
         .arg("--fragment-retries")
@@ -5669,8 +5827,15 @@ async fn run_ytdlp_download_inner(
                                 let st_s = parts.first().copied().unwrap_or("").trim();
                                 let pp_name = parts.get(1).copied().unwrap_or("").trim();
                                 if st_s == "started" || st_s == "processing" {
-                                    let phase = if pp_name.to_ascii_lowercase().contains("audio") {
+                                    let ppl = pp_name.to_ascii_lowercase();
+                                    let phase = if ppl.contains("audio") {
                                         "Extracting audio..."
+                                    } else if ppl.contains("subtitle") {
+                                        "Embedding subtitles..."
+                                    } else if ppl.contains("thumbnail") {
+                                        "Embedding thumbnail..."
+                                    } else if ppl.contains("metadata") {
+                                        "Embedding metadata..."
                                     } else {
                                         "Merging..."
                                     };
@@ -6611,8 +6776,7 @@ async fn run_gallery_download(
             }
             reserved_final
         } else {
-            let _ = fs::remove_file(&reserved_final);
-            if let Err(e) = fs::rename(&part_path, &reserved_final) {
+            if let Err(e) = crate::state::replace_file_atomic(&part_path, &reserved_final) {
                 let _ = fs::remove_file(&part_path);
                 last_err = Some(format!("Failed to save image: {}", e));
                 break;
@@ -7011,8 +7175,7 @@ async fn run_ugoira_download(
             let _ = fs::remove_file(&tmp_zip);
             return;
         }
-        let _ = fs::remove_file(&dst_path);
-        if let Err(e) = fs::rename(&tmp_zip, &dst_path) {
+        if let Err(e) = crate::state::replace_file_atomic(&tmp_zip, &dst_path) {
             let _ = fs::remove_file(&tmp_zip);
             update_item_and_emit(app, downloads, &item.id, |d| {
                 d.status = "error".into();
@@ -7130,8 +7293,7 @@ async fn finalize_http_download(
         }
     }
 
-    let _ = fs::remove_file(final_path);
-    if let Err(e) = fs::rename(part_path, final_path) {
+    if let Err(e) = crate::state::replace_file_atomic(part_path, final_path) {
         update_item_and_emit(app, downloads, &item.id, |d| {
             d.status = "error".into();
             d.speed_bps = 0.0;
@@ -8086,6 +8248,23 @@ async fn run_http_download(
                             let _ = worker_abort.send(true);
                             return Ok(false);
                         }
+                        if status.is_server_error() {
+                            wait_guard.set_waiting(false);
+                            retries += 1;
+                            if retries > MAX_RETRIES {
+                                let _ = worker_abort.send(true);
+                                return Err(format!("HTTP {}", status));
+                            }
+                            if sleep_or_cancel(
+                                Duration::from_millis(300 * (1u64 << retries.saturating_sub(1))),
+                                &mut rx,
+                            )
+                            .await
+                            {
+                                return Ok(true);
+                            }
+                            continue;
+                        }
                         if status != StatusCode::PARTIAL_CONTENT {
                             let _ = worker_abort.send(true);
                             return Err(format!("HTTP {}", status));
@@ -8119,10 +8298,13 @@ async fn run_http_download(
                             tokio::select! {
                                 _ = rx.changed() => {
                                     if *rx.borrow() {
+                                        if let Err(e) = file.flush() {
+                                            return Err(e.to_string());
+                                        }
                                         return Ok(true);
                                     }
                                 }
-                                next = tokio::time::timeout(Duration::from_secs(30), stream.next()) => {
+                                next = tokio::time::timeout(Duration::from_secs(12), stream.next()) => {
                                     match next {
                                         Ok(Some(Ok(bytes))) => {
                                             throttle_http_bytes(bytes.len()).await;
@@ -8177,6 +8359,11 @@ async fn run_http_download(
                             }
                         }
 
+                        if let Err(e) = file.flush() {
+                            let _ = worker_abort.send(true);
+                            return Err(e.to_string());
+                        }
+                        drop(file);
                         if hit_stolen_end || offset > slot.end.load(Ordering::Acquire) {
                             wait_guard.set_waiting(false);
                             slot.active.store(false, Ordering::Release);
@@ -9358,12 +9545,21 @@ mod tests {
     #[test]
     fn chooses_adaptive_connection_counts() {
         assert_eq!(choose_http_conns(500_000, 0), 1);
-        assert_eq!(choose_http_conns(4 * 1024 * 1024, 0), 4);
-        assert_eq!(choose_http_conns(16 * 1024 * 1024, 0), 8);
-        assert_eq!(choose_http_conns(128 * 1024 * 1024, 0), 16);
-        assert_eq!(choose_http_conns(512 * 1024 * 1024, 0), 32);
+        assert_eq!(choose_http_conns(4 * 1024 * 1024, 0), 8);
+        assert_eq!(choose_http_conns(16 * 1024 * 1024, 0), 16);
+        assert_eq!(choose_http_conns(128 * 1024 * 1024, 0), 24);
+        assert_eq!(choose_http_conns(512 * 1024 * 1024, 0), 24);
         assert_eq!(choose_http_conns(10 * 1024 * 1024, 32), 32);
         assert_eq!(choose_http_conns(1024 * 1024, 32), 4);
+    }
+
+    #[test]
+    fn v240_known_media_hosts_fast_path() {
+        assert!(is_known_media_host("https://www.youtube.com/watch?v=abc"));
+        assert!(is_known_media_host("https://youtu.be/abc"));
+        assert!(is_known_media_host("https://www.tiktok.com/@u/video/123"));
+        assert!(is_known_media_host("https://x.com/u/status/123"));
+        assert!(!is_known_media_host("https://example.com/file.zip"));
     }
 
     #[test]
@@ -10130,6 +10326,7 @@ mod tests {
             }),
             http_client: reqwest::Client::new(),
             download_client: reqwest::Client::builder().tcp_nodelay(true).build().unwrap(),
+            download_client_h1: reqwest::Client::builder().http1_only().tcp_nodelay(true).build().unwrap(),
             downloads: Arc::new(Mutex::new(Vec::new())),
             dl_cancels: Arc::new(Mutex::new(HashMap::new())),
             dl_runtime: Arc::new(Mutex::new(HashMap::new())),
@@ -10864,6 +11061,7 @@ mod tests {
             config: Mutex::new(cfg),
             http_client: reqwest::Client::builder().user_agent("Hustfy").build().unwrap(),
             download_client: reqwest::Client::builder().user_agent("Hustfy").no_gzip().build().unwrap(),
+            download_client_h1: reqwest::Client::builder().user_agent("Hustfy").http1_only().no_gzip().build().unwrap(),
             downloads: Arc::new(Mutex::new(Vec::new())),
             dl_cancels: Arc::new(Mutex::new(HashMap::new())),
             dl_runtime: Arc::new(Mutex::new(HashMap::new())),
@@ -11221,6 +11419,12 @@ mod tests {
                 .no_gzip()
                 .build()
                 .unwrap(),
+            download_client_h1: reqwest::Client::builder()
+                .user_agent("Hustfy")
+                .http1_only()
+                .no_gzip()
+                .build()
+                .unwrap(),
             downloads: Arc::new(Mutex::new(Vec::new())),
             dl_cancels: Arc::new(Mutex::new(HashMap::new())),
             dl_runtime: Arc::new(Mutex::new(HashMap::new())),
@@ -11327,6 +11531,7 @@ mod tests {
             config: Mutex::new(cfg2),
             http_client: reqwest::Client::builder().user_agent("Hustfy").build().unwrap(),
             download_client: reqwest::Client::builder().user_agent("Hustfy").no_gzip().build().unwrap(),
+            download_client_h1: reqwest::Client::builder().user_agent("Hustfy").http1_only().no_gzip().build().unwrap(),
             downloads: Arc::new(Mutex::new(Vec::new())),
             dl_cancels: Arc::new(Mutex::new(HashMap::new())),
             dl_runtime: Arc::new(Mutex::new(HashMap::new())),
@@ -11418,6 +11623,7 @@ mod tests {
             }),
             http_client: reqwest::Client::builder().user_agent("Hustfy").build().unwrap(),
             download_client: reqwest::Client::builder().user_agent("Hustfy").no_gzip().build().unwrap(),
+            download_client_h1: reqwest::Client::builder().user_agent("Hustfy").http1_only().no_gzip().build().unwrap(),
             downloads: Arc::new(Mutex::new(vec![
                 DownloadItem {
                     id: "newer_q".into(),
@@ -11655,6 +11861,7 @@ mod tests {
             }),
             http_client: test_client.clone(),
             download_client: test_client.clone(),
+            download_client_h1: reqwest::Client::builder().http1_only().tcp_nodelay(true).build().unwrap(),
             downloads: Arc::new(Mutex::new(Vec::new())),
             dl_cancels: Arc::new(Mutex::new(HashMap::new())),
             dl_runtime: Arc::new(Mutex::new(HashMap::new())),

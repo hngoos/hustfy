@@ -709,9 +709,11 @@ pub fn save_image_format_cancel(
     }
     let ext_lower = ext.trim_start_matches('.').to_ascii_lowercase();
     if ext_lower == "webp" && quality < 100 {
-        let ffmpeg = crate::state::find_binary("ffmpeg").ok_or_else(|| {
-            "Lossy WebP encoding requires FFmpeg with libwebp. Install FFmpeg in Settings → Updates or set quality to 100 (lossless).".to_string()
-        })?;
+        let Some(ffmpeg) = crate::state::find_binary("ffmpeg") else {
+            let bytes = encode_image_bytes(img, "webp", 100)?;
+            crate::state::write_file_atomic(out_path, &bytes)?;
+            return Ok(());
+        };
         let tmp_png = std::env::temp_dir().join(format!("hustfy-webp-{}.png", Uuid::new_v4()));
         let tmp_out = std::env::temp_dir().join(format!("hustfy-webp-out-{}.webp", Uuid::new_v4()));
         let png_bytes = encode_png_fast(img)?;
@@ -1572,6 +1574,12 @@ mod tests {
                 .unwrap(),
             download_client: reqwest::Client::builder()
                 .user_agent("Hustfy-Live-AI-Test/1.2.0")
+                .no_gzip()
+                .build()
+                .unwrap(),
+            download_client_h1: reqwest::Client::builder()
+                .user_agent("Hustfy-Live-AI-Test/1.2.0")
+                .http1_only()
                 .no_gzip()
                 .build()
                 .unwrap(),

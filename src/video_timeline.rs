@@ -163,7 +163,13 @@ impl canvas::Program<TimelineEvent> for OverlayStripProgram {
                     if hit_in && hit_out {
                         // Pick closer handle; when overlapping near 0.0 or right edge, allow pulling free!
                         let pick_out = if (d_out - d_in).abs() <= 2.0 {
-                            pos.x >= x_in || self.trim_in <= 0.05
+                            if self.trim_out >= dur - 0.05 {
+                                false
+                            } else if self.trim_in <= 0.05 {
+                                true
+                            } else {
+                                pos.x >= x_in
+                            }
                         } else {
                             d_out < d_in
                         };
@@ -243,6 +249,13 @@ impl canvas::Program<TimelineEvent> for OverlayStripProgram {
             if (pos.x - x_in).abs() <= HANDLE_HIT || (pos.x - x_out).abs() <= HANDLE_HIT {
                 return mouse::Interaction::ResizingHorizontally;
             }
+            return mouse::Interaction::Grab;
+        }
+        // Hovering over the floating playhead pill above the strip
+        let px = time_to_x(self.playhead, dur, tx, tw);
+        let pill_w = if self.playhead >= 3600.0 { 68.0_f32 } else { 52.0_f32 };
+        let pill_x = (px - pill_w * 0.5).clamp(tx, (tx + tw - pill_w).max(tx));
+        if pos.y >= 0.0 && pos.y < PILL_TOP_H + 4.0 && pos.x >= pill_x && pos.x <= pill_x + pill_w {
             return mouse::Interaction::Grab;
         }
         mouse::Interaction::default()
@@ -341,32 +354,38 @@ impl canvas::Program<TimelineEvent> for OverlayStripProgram {
             }
         }
 
-        // Bottom timecode labels with anti-overlap guard (handles >= 1 hour HH:MM:SS.t)
+        // Bottom timecode labels with anti-overlap guard (skip duplicate when playhead pill shows same value)
         let lbl_w = if dur >= 3600.0 { 66.0_f32 } else { 46.0_f32 };
+        let ph_txt = format_timecode(self.playhead);
+        let in_txt = format_timecode(self.trim_in);
+        let out_txt = format_timecode(self.trim_out);
         let in_x = (x_in - 16.0).clamp(tx, (tx + tw - lbl_w).max(tx));
         let out_x = (x_out - 20.0).clamp(tx, (tx + tw - lbl_w).max(tx));
-        ov.fill_text(Text {
-            content: format_timecode(self.trim_in),
-            position: Point::new(in_x, STRIP_Y + STRIP_H + 6.0),
-            color: label_accent,
-            size: 10.5.into(),
-            ..Text::default()
-        });
-        if (out_x - in_x).abs() > lbl_w + 6.0 {
+        if in_txt != ph_txt || (px - x_in).abs() > lbl_w {
             ov.fill_text(Text {
-                content: format_timecode(self.trim_out),
+                content: in_txt,
+                position: Point::new(in_x, STRIP_Y + STRIP_H + 6.0),
+                color: label_accent,
+                size: 10.5.into(),
+                ..Text::default()
+            });
+        }
+        if (out_x - in_x).abs() > lbl_w + 6.0 && (out_txt != ph_txt || (px - x_out).abs() > lbl_w) {
+            ov.fill_text(Text {
+                content: out_txt,
                 position: Point::new(out_x, STRIP_Y + STRIP_H + 6.0),
                 color: label_accent,
                 size: 10.5.into(),
                 ..Text::default()
             });
         }
-        if tw > 220.0 {
-            let mid_x = tx + tw * 0.5 - lbl_w * 0.4;
-            if (mid_x - in_x).abs() > lbl_w + 12.0 && (mid_x - out_x).abs() > lbl_w + 12.0 {
+        if tw > 180.0 {
+            let dur_txt = format_timecode(dur);
+            let right_x = (tx + tw - lbl_w).max(tx);
+            if (right_x - in_x).abs() > lbl_w + 8.0 && (right_x - out_x).abs() > lbl_w + 8.0 {
                 ov.fill_text(Text {
-                    content: format_timecode(dur),
-                    position: Point::new(mid_x, STRIP_Y + STRIP_H + 6.0),
+                    content: dur_txt,
+                    position: Point::new(right_x, STRIP_Y + STRIP_H + 6.0),
                     color: self.p.muted,
                     size: 10.0.into(),
                     ..Text::default()

@@ -72,7 +72,7 @@ fn push_ff_image_input(cmd: &mut std::process::Command, src: &Path) {
         .file_name()
         .and_then(|n| n.to_str())
         .is_some_and(|n| n.contains('%'));
-    if has_pct && matches!(ext.as_str(), "jpg" | "jpeg" | "png" | "bmp" | "tif" | "tiff" | "tga") {
+    if has_pct && matches!(ext.as_str(), "jpg" | "jpeg" | "png" | "bmp" | "tif" | "tiff" | "tga" | "webp") {
         cmd.args(["-f", "image2", "-pattern_type", "none"]);
     }
     cmd.arg("-i").arg(src);
@@ -86,9 +86,12 @@ fn preset_params(preset: &str) -> (&'static str, &'static str, &'static str, u8)
     }
 }
 
+static HW_PROBE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
 /// Real 1-frame null test encode for hardware H.264 encoders (nvenc -> qsv -> amf).
 /// Never relies on `ffmpeg -encoders` text output alone because Gyan.dev builds compile all three.
 pub fn probe_hw_h264_encoder(bin: &Path) -> Option<&'static str> {
+    let _probe_guard = crate::state::lock_unpoison(HW_PROBE_LOCK.get_or_init(|| Mutex::new(())));
     {
         let guard = crate::state::lock_unpoison(&HW_H264_CACHE);
         if let Some((ref cached_bin, enc)) = *guard {
@@ -102,6 +105,7 @@ pub fn probe_hw_h264_encoder(bin: &Path) -> Option<&'static str> {
         let mut cmd = std::process::Command::new(bin);
         #[cfg(windows)]
         cmd.creation_flags(CREATE_NO_WINDOW);
+        let pix_fmt = if candidate == "h264_qsv" { "nv12" } else { "yuv420p" };
         cmd.args([
             "-hide_banner",
             "-loglevel",
@@ -112,6 +116,8 @@ pub fn probe_hw_h264_encoder(bin: &Path) -> Option<&'static str> {
             "color=black:s=256x256:d=0.04",
             "-frames:v",
             "1",
+            "-pix_fmt",
+            pix_fmt,
             "-c:v",
             candidate,
             "-f",
@@ -1465,6 +1471,7 @@ pub async fn set_converter_target(
     job.engine_ready = job_engine_ready(engine, &job.from_ext, &statuses, &office);
     job.status = "ready".into();
     job.output_path.clear();
+    job.output_size_bytes = None;
     job.error = None;
     job.quality_note = None;
     job.progress = None;
@@ -1479,9 +1486,22 @@ pub async fn set_all_converter_targets(
         .await
         .map_err(|e| e.to_string())?;
     let mut guard = crate::state::lock_unpoison(&core.converter_jobs);
+    let eligible_count = guard
+        .iter()
+        .filter(|j| !matches!(j.status.as_str(), "converting" | "queued") && j.targets.contains(&target))
+        .count();
+    let all_same_ext = eligible_count > 0
+        && guard
+            .iter()
+            .filter(|j| !matches!(j.status.as_str(), "converting" | "queued") && j.targets.contains(&target))
+            .all(|j| j.from_ext == target);
     let mut updated = Vec::new();
     for job in guard.iter_mut() {
-        if matches!(job.status.as_str(), "converting" | "queued" | "done") {
+        if matches!(job.status.as_str(), "converting" | "queued") {
+            continue;
+        }
+        // Avoid accidental same-format duplicates in mixed batches (e.g. PNG+JPG -> JPG skips JPG unless all are JPG).
+        if job.from_ext == target && !all_same_ext {
             continue;
         }
         if job.targets.contains(&target) {
@@ -1491,6 +1511,7 @@ pub async fn set_all_converter_targets(
             job.engine_ready = job_engine_ready(engine, &job.from_ext, &statuses, &office);
             job.status = "ready".into();
             job.output_path.clear();
+            job.output_size_bytes = None;
             job.error = None;
             job.quality_note = None;
             job.progress = None;
@@ -1619,21 +1640,23 @@ pub fn uninstall_tool_local(app_data_dir: &Path, name: &str) -> Result<String, S
         "LibreOffice" | "Office" => "libreoffice",
         _ => return Err(format!("Unsupported tool uninstall: {}", name)),
     };
-    let roots = crate::state::bundled_tool_search_dirs(Some(app_data_dir));
-    for root in roots {
-        let dir = root.join(sub);
-        if !dir.exists() {
-            continue;
-        }
-        match fs::remove_dir_all(&dir) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => {
-                return Err(format!(
-                    "Failed to remove {} ({}). Close any active task using it and retry.",
+    let user_dir = crate::state::resolve_tools_dir(app_data_dir).join(sub);
+    if user_dir.exists() {
+        fs::remove_dir_all(&user_dir).map_err(|e| {
+            format!(
+                "Failed to remove {} ({}). Close any active task using it and retry.",
+                name, e
+            )
+        })?;
+    } else if let Some(exe_d) = crate::state::exe_dir() {
+        let bundled = exe_d.join("tools").join(sub);
+        if bundled.exists() {
+            fs::remove_dir_all(&bundled).map_err(|e| {
+                format!(
+                    "Cannot remove bundled {} ({}).",
                     name, e
-                ));
-            }
+                )
+            })?;
         }
     }
     invalidate_engines_cache();
@@ -1755,7 +1778,12 @@ fn spawn_job_inner(
                     }
                     Err("Cancelled".into())
                 } else {
-                    Ok((out, note))
+                    let total_out_bytes = fs::metadata(&out).ok().map(|m| m.len()).unwrap_or(0)
+                        + extra_outs
+                            .iter()
+                            .filter_map(|p| fs::metadata(p).ok().map(|m| m.len()))
+                            .sum::<u64>();
+                    Ok((out, total_out_bytes, note))
                 }
             }
             Err(e) => Err(e),
@@ -1764,9 +1792,9 @@ fn spawn_job_inner(
             let mut guard = crate::state::lock_unpoison(&core.converter_jobs);
             if let Some(job) = guard.iter_mut().find(|j| j.id == snapshot.id) {
                 match final_result {
-                    Ok((out, note)) => {
+                    Ok((out, total_out_bytes, note)) => {
                         job.status = "done".into();
-                        job.output_size_bytes = fs::metadata(&out).ok().map(|m| m.len());
+                        job.output_size_bytes = (total_out_bytes > 0).then_some(total_out_bytes);
                         job.output_path = out.to_string_lossy().to_string();
                         job.quality_note = Some(note);
                         job.error = None;
@@ -1774,12 +1802,14 @@ fn spawn_job_inner(
                     }
                     Err(e) if e == "Cancelled" => {
                         job.status = "ready".into();
+                        job.output_size_bytes = None;
                         job.quality_note = None;
                         job.error = None;
                         job.progress = None;
                     }
                     Err(e) => {
                         job.status = "error".into();
+                        job.output_size_bytes = None;
                         job.quality_note = None;
                         job.error = Some(e);
                         job.progress = None;
@@ -1819,12 +1849,10 @@ pub async fn start_convert_job(core: Arc<AppCore>, id: String) -> Result<(), Str
             return Ok(());
         }
         if job.status == "done" {
-            if job.output_path.is_empty() || Path::new(&job.output_path).exists() {
-                return Ok(());
-            }
             job.output_path.clear();
         }
         job.status = "queued".into();
+        job.output_size_bytes = None;
         job.error = None;
         job.quality_note = None;
         job.progress = None;
@@ -2295,8 +2323,8 @@ fn convert_image_native_cancel(
                 .map_err(|e| e.to_string())?;
             bw.flush().map_err(|e| e.to_string())?;
             match jpg_q {
-                75 => "JPEG Q75",
-                86 => "JPEG Q86",
+                70 => "JPEG Q70",
+                82 => "JPEG Q82",
                 _ => "JPEG Q95",
             }
         }
@@ -2358,7 +2386,7 @@ fn convert_image_native_cancel(
             }
             let preset_name = current_conv_preset();
             let (_, _, _, q_num) = preset_params(&preset_name);
-            if preset_name != "lossless" {
+            if preset_name != "lossless" && !matches!(ext.as_str(), "svg" | "qoi") {
                 if let Some(ff) = find_binary("ffmpeg") {
                     let q_str = q_num.to_string();
                     let mut cmd = std::process::Command::new(&ff);
@@ -2367,15 +2395,20 @@ fn convert_image_native_cancel(
                     push_ff_image_input(&mut cmd, src);
                     cmd.args(["-frames:v", "1", "-c:v", "libwebp", "-lossless", "0", "-quality", &q_str])
                         .arg(dst);
-                    if let Ok(o) = crate::state::run_command_with_timeout_cancel(
+                    match crate::state::run_command_with_timeout_cancel(
                         &mut cmd,
                         Duration::from_secs(60),
                         "FFmpeg WebP",
                         cancel,
                     ) {
-                        if o.status.success() && file_non_empty(dst) {
+                        Err(e) if e == "Cancelled" => {
+                            let _ = fs::remove_file(dst);
+                            return Err(e);
+                        }
+                        Ok(o) if o.status.success() && file_non_empty(dst) => {
                             return Ok(format!("WebP Q{}", q_num));
                         }
+                        _ => {}
                     }
                     let _ = fs::remove_file(dst);
                 }
@@ -5801,13 +5834,14 @@ pub fn convert_ffmpeg(
                             if with_subs || probe.text_sub_indices.is_empty() { "" } else { ", no subs" }
                         )
                     } else if let Some(hw) = use_hw {
+                        let hw_pix = if hw == "h264_qsv" { "nv12" } else { "yuv420p" };
                         c.args([
                             "-vf",
                             scale_vf.as_str(),
                             "-c:v",
                             hw,
                             "-pix_fmt",
-                            "yuv420p",
+                            hw_pix,
                         ]);
                         match hw {
                             "h264_nvenc" => c.args(["-rc", "vbr", "-cq", crf_val, "-b:v", "0", "-preset", "p4"]),
@@ -5912,7 +5946,8 @@ pub fn convert_ffmpeg(
                                 "yuv420p10le",
                             ]);
                         } else if let Some(hw) = use_hw {
-                            c.args(["-c:v", hw, "-pix_fmt", "yuv420p"]);
+                            let hw_pix = if hw == "h264_qsv" { "nv12" } else { "yuv420p" };
+                            c.args(["-c:v", hw, "-pix_fmt", hw_pix]);
                             match hw {
                                 "h264_nvenc" => c.args(["-rc", "vbr", "-cq", crf_val, "-b:v", "0", "-preset", "p4"]),
                                 "h264_qsv" => c.args(["-global_quality", crf_val]),
@@ -5996,17 +6031,27 @@ pub fn convert_ffmpeg(
                         }
                     }
                     if force_reencode {
-                        if !has_any_subs {
-                            return Err("MKV encode failed".into());
-                        }
-                        return run_ffmpeg_with_progress(
-                            build_mkv(false, MkvSubMode::Drop, None),
+                        match run_ffmpeg_with_progress(
+                            build_mkv(false, sub_mode, None),
                             dst,
                             duration_secs,
                             cancel,
                             on_progress,
-                        )
-                        .map(|_| mkv_note);
+                        ) {
+                            Ok(()) => return Ok(mkv_note),
+                            Err(e) if e == "Cancelled" || !has_any_subs => return Err(e),
+                            Err(_) => {
+                                let _ = fs::remove_file(dst);
+                                run_ffmpeg_with_progress(
+                                    build_mkv(false, MkvSubMode::Drop, None),
+                                    dst,
+                                    duration_secs,
+                                    cancel,
+                                    on_progress,
+                                )?;
+                                return Ok(format!("{}, no subs", mkv_note));
+                            }
+                        }
                     }
                     match run_ffmpeg_with_progress(
                         build_mkv(false, sub_mode, None),
@@ -6302,7 +6347,11 @@ pub fn convert_ffmpeg(
             let vf = if is_still_image_ext(src) {
                 "split[s0][s1];[s0]palettegen[p];[s1][p]paletteuse=dither=sierra2_4a"
             } else {
-                "fps=15,scale='min(960,iw)':-1:flags=lanczos,split[s0][s1];[s0]palettegen=stats_mode=diff[p];[s1][p]paletteuse=dither=sierra2_4a"
+                match preset_name.as_str() {
+                    "small" => "fps=10,scale='min(640,iw)':-1:flags=lanczos,split[s0][s1];[s0]palettegen=stats_mode=diff[p];[s1][p]paletteuse=dither=sierra2_4a",
+                    "balanced" => "fps=12,scale='min(800,iw)':-1:flags=lanczos,split[s0][s1];[s0]palettegen=stats_mode=diff[p];[s1][p]paletteuse=dither=sierra2_4a",
+                    _ => "fps=15,scale='min(960,iw)':-1:flags=lanczos,split[s0][s1];[s0]palettegen=stats_mode=diff[p];[s1][p]paletteuse=dither=sierra2_4a",
+                }
             };
             cmd.arg("-y").arg("-i").arg(src).args(["-vf", vf]).arg(dst);
             run_ffmpeg_with_progress(cmd, dst, duration_secs, cancel, on_progress)?;
@@ -7174,6 +7223,7 @@ mod tests {
             config: Mutex::new(cfg),
             http_client: reqwest::Client::new(),
             download_client: reqwest::Client::new(),
+            download_client_h1: reqwest::Client::builder().http1_only().build().unwrap(),
             downloads: Arc::new(Mutex::new(Vec::new())),
             dl_cancels: Arc::new(Mutex::new(HashMap::new())),
             dl_runtime: Arc::new(Mutex::new(HashMap::new())),
@@ -7188,7 +7238,12 @@ mod tests {
         start_convert_job(Arc::clone(&core), "existing".into()).await.unwrap();
         {
             let jobs = core.converter_jobs.lock().unwrap();
-            assert_eq!(jobs.iter().find(|j| j.id == "existing").unwrap().status, "done");
+            let e = jobs.iter().find(|j| j.id == "existing").unwrap();
+            assert!(
+                matches!(e.status.as_str(), "queued" | "converting" | "done"),
+                "re-convert should re-run done jobs, got: {}",
+                e.status
+            );
         }
         start_convert_job(Arc::clone(&core), "deleted".into()).await.unwrap();
         {

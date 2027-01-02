@@ -6,6 +6,7 @@ use iced::{window, Color, Element, Length, Point, Rectangle, Size, Theme};
 
 #[derive(Debug, Clone)]
 pub enum ViewerEvent {
+    TogglePlay,
     CropChanged([f32; 4]),
     CropCommit,
     ImageOverlayChanged([f32; 4]),
@@ -331,7 +332,17 @@ impl canvas::Program<ViewerEvent> for OverlayProgram {
 
         let img_rect = fit_rect(bounds, self.img_w, self.img_h);
         match self.overlays.tool {
-            ActiveOverlayTool::None => None,
+            ActiveOverlayTool::None => match event {
+                Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
+                    let pos = cursor.position_in(bounds)?;
+                    if img_rect.contains(pos) {
+                        Some(canvas::Action::publish(ViewerEvent::TogglePlay).and_capture())
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            },
             ActiveOverlayTool::Crop => match event {
                 Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
                     let pos = cursor.position_in(bounds)?;
@@ -400,8 +411,21 @@ impl canvas::Program<ViewerEvent> for OverlayProgram {
                                 state.orig_rect[3],
                             ]),
                             ImgDrag::ResizeSe => {
-                                let nw = (state.orig_rect[2] + dx).clamp(0.05, 1.0 - state.orig_rect[0]);
-                                let nh = (state.orig_rect[3] + dy).clamp(0.05, 1.0 - state.orig_rect[1]);
+                                let orig_w = state.orig_rect[2].max(0.01);
+                                let orig_h = state.orig_rect[3].max(0.01);
+                                let ratio = orig_w / orig_h;
+                                let max_w = (1.0 - state.orig_rect[0]).max(0.05);
+                                let max_h = (1.0 - state.orig_rect[1]).max(0.05);
+                                let mut nw = (state.orig_rect[2] + dx).clamp(0.05, max_w);
+                                let mut nh = nw / ratio;
+                                if nh > max_h {
+                                    nh = max_h;
+                                    nw = (nh * ratio).clamp(0.05, max_w);
+                                }
+                                if nh < 0.05 {
+                                    nh = 0.05;
+                                    nw = (nh * ratio).clamp(0.05, max_w);
+                                }
                                 [state.orig_rect[0], state.orig_rect[1], nw, nh]
                             }
                         };
@@ -578,31 +602,54 @@ impl canvas::Program<ViewerEvent> for OverlayProgram {
         let img_rect = fit_rect(bounds, self.img_w, self.img_h);
         let mut ov = canvas::Frame::new(renderer, bounds.size());
 
-        // Always render text overlay when non-empty so users see it across all tabs.
-        if let Some((ref txt, pos, font_size, color)) = self.overlays.text_overlay {
-            if !txt.trim().is_empty() {
-                let display_sz = (font_size * (img_rect.height / 720.0)).clamp(12.0, 96.0);
-                let tx = img_rect.x + pos[0] * img_rect.width;
-                let ty = img_rect.y + pos[1] * img_rect.height;
-                let fg = Color::from_rgb8(color[0], color[1], color[2]);
-                ov.fill_text(Text {
-                    content: txt.clone(),
-                    position: Point::new(tx + 1.5, ty + 1.5),
-                    color: Color::from_rgba8(0, 0, 0, 0.78),
-                    size: display_sz.into(),
-                    align_x: iced::alignment::Horizontal::Center.into(),
-                    align_y: iced::alignment::Vertical::Center,
-                    ..Text::default()
-                });
-                ov.fill_text(Text {
-                    content: txt.clone(),
-                    position: Point::new(tx, ty),
-                    color: fg,
-                    size: display_sz.into(),
-                    align_x: iced::alignment::Horizontal::Center.into(),
-                    align_y: iced::alignment::Vertical::Center,
-                    ..Text::default()
-                });
+        // Render text overlay & subtle blur indicators on non-Crop tabs for preview parity.
+        if self.overlays.tool != ActiveOverlayTool::Crop {
+            if let Some((ref txt, pos, font_size, color)) = self.overlays.text_overlay {
+                if !txt.trim().is_empty() {
+                    let display_sz = (font_size * (img_rect.height / 720.0)).clamp(12.0, 96.0);
+                    let tx = img_rect.x + pos[0] * img_rect.width;
+                    let ty = img_rect.y + pos[1] * img_rect.height;
+                    let fg = Color::from_rgb8(color[0], color[1], color[2]);
+                    ov.fill_text(Text {
+                        content: txt.clone(),
+                        position: Point::new(tx + 1.5, ty + 1.5),
+                        color: Color::from_rgba8(0, 0, 0, 0.78),
+                        size: display_sz.into(),
+                        align_x: iced::alignment::Horizontal::Center.into(),
+                        align_y: iced::alignment::Vertical::Center,
+                        ..Text::default()
+                    });
+                    ov.fill_text(Text {
+                        content: txt.clone(),
+                        position: Point::new(tx, ty),
+                        color: fg,
+                        size: display_sz.into(),
+                        align_x: iced::alignment::Horizontal::Center.into(),
+                        align_y: iced::alignment::Vertical::Center,
+                        ..Text::default()
+                    });
+                }
+            }
+            if self.overlays.tool != ActiveOverlayTool::Blur {
+                for (r, is_delogo) in &self.overlays.blur_boxes {
+                    let br = norm_to_px(*r, img_rect);
+                    let (fill_c, stroke_c) = if *is_delogo {
+                        (
+                            Color::from_rgba8(0xEF, 0x44, 0x44, 0.14),
+                            Color::from_rgba8(0xEF, 0x44, 0x44, 0.45),
+                        )
+                    } else {
+                        (
+                            Color::from_rgba8(0xF5, 0x9E, 0x0B, 0.14),
+                            Color::from_rgba8(0xF5, 0x9E, 0x0B, 0.45),
+                        )
+                    };
+                    ov.fill_rectangle(br.position(), br.size(), Fill::from(fill_c));
+                    ov.stroke(
+                        &Path::rectangle(br.position(), br.size()),
+                        Stroke::default().with_color(stroke_c).with_width(1.0),
+                    );
+                }
             }
         }
 
@@ -745,7 +792,11 @@ pub fn program_monitor<'a>(
         frame,
         img_w,
         img_h,
-        image_overlay: overlays.image_overlay.clone(),
+        image_overlay: if overlays.tool == ActiveOverlayTool::Crop {
+            None
+        } else {
+            overlays.image_overlay.clone()
+        },
     })
     .width(Length::Fill)
     .height(Length::Fill);

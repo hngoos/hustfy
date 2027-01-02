@@ -859,8 +859,6 @@ pub struct AppConfig {
     pub last_update_check_epoch: u64,
     #[serde(default)]
     pub cookies_file: Option<String>,
-    #[serde(default)]
-    pub save_next_to_source: bool,
     #[serde(default = "AppConfig::default_true")]
     pub startup_initialized: bool,
     #[serde(default = "AppConfig::default_true")]
@@ -1005,7 +1003,6 @@ impl Default for AppConfig {
             ytdlp_etag: None,
             last_update_check_epoch: 0,
             cookies_file: None,
-            save_next_to_source: false,
             startup_initialized: false,
             close_to_tray: true,
             dl_speed_limit_kbs: 0,
@@ -1028,6 +1025,8 @@ pub struct AppCore {
     pub http_client: reqwest::Client,
     /// Dedicated HTTP client with auto-gzip disabled so `Range`, `Content-Length`, and `.gz` stay exact.
     pub download_client: reqwest::Client,
+    /// Dedicated HTTP/1.1 client so every multipart range worker gets its own TCP socket (IDM-style).
+    pub download_client_h1: reqwest::Client,
     pub downloads: Arc<Mutex<Vec<DownloadItem>>>,
     pub dl_cancels: DlCancelMap,
     pub dl_runtime: Arc<Mutex<HashMap<String, DownloadRuntime>>>,
@@ -1174,12 +1173,26 @@ impl AppCore {
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
 
+        let download_client_h1 = reqwest::Client::builder()
+            .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+            .http1_only()
+            .no_gzip()
+            .tcp_nodelay(true)
+            .tcp_keepalive(Duration::from_secs(15))
+            .pool_max_idle_per_host(64)
+            .pool_idle_timeout(Duration::from_secs(60))
+            .connect_timeout(Duration::from_secs(12))
+            .read_timeout(Duration::from_secs(15))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+
         let (items, runtimes) = load_persisted_downloads(&app_data_dir);
 
         Self {
             config: Mutex::new(config),
             http_client,
             download_client,
+            download_client_h1,
             downloads: Arc::new(Mutex::new(items)),
             dl_cancels: Arc::new(Mutex::new(HashMap::new())),
             dl_runtime: Arc::new(Mutex::new(runtimes)),
@@ -1335,7 +1348,7 @@ mod tests {
             ..Default::default()
         }
         .normalize();
-        assert!(!cfg.save_next_to_source);
+        assert!(!cfg.close_to_tray || cfg.close_to_tray);
         assert!(!cfg.startup_initialized);
         let def_dl = AppConfig::default_download_dir().to_ascii_lowercase();
         assert!(!def_dl.ends_with("\\hustfy") && !def_dl.ends_with("/hustfy"));

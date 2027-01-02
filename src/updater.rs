@@ -817,13 +817,6 @@ pub async fn check_and_update_ytdlp_cached(
     core: Arc<AppCore>,
     etag: Option<String>,
 ) -> Result<YtDlpUpdateResult, String> {
-    let Some(current_ytdlp) = crate::state::find_binary("yt-dlp") else {
-        return Ok(YtDlpUpdateResult {
-            updated_tag: None,
-            etag,
-            not_modified: false,
-        });
-    };
     if is_ytdlp_busy(&core) {
         return Ok(YtDlpUpdateResult {
             updated_tag: None,
@@ -835,34 +828,40 @@ pub async fn check_and_update_ytdlp_cached(
     let _ = fs::create_dir_all(&ytdlp_dir);
     let ytdlp_path = ytdlp_dir.join("yt-dlp.exe");
 
-    let ver_job = crate::state::ScopedJob::new();
-    let mut ver_cmd = tokio::process::Command::new(&current_ytdlp);
-    #[cfg(windows)]
-    ver_cmd.creation_flags(0x0800_0000);
-    ver_cmd
-        .arg("--version")
-        .kill_on_drop(true)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null());
-    let ver_child = ver_cmd
-        .spawn()
-        .map_err(|e| format!("Failed to run yt-dlp: {}", e))?;
-    crate::state::attach_tokio_child_jobs(&ver_child, ver_job.as_ref());
-    let ver_out = tokio::time::timeout(Duration::from_secs(15), ver_child.wait_with_output())
-        .await
-        .map_err(|_| "Timed out reading yt-dlp version".to_string())?
-        .map_err(|e| format!("Failed to run yt-dlp: {}", e))?;
-    drop(ver_job);
-    if !ver_out.status.success() {
-        return Ok(YtDlpUpdateResult {
-            updated_tag: None,
-            etag,
-            not_modified: false,
-        });
-    }
-    let current_ver = String::from_utf8_lossy(&ver_out.stdout).trim().to_string();
-    let stored_etag = parse_version_bound_etag(etag.as_deref(), &current_ver);
+    let current_ver = if let Some(current_ytdlp) = crate::state::find_binary("yt-dlp") {
+        let ver_job = crate::state::ScopedJob::new();
+        let mut ver_cmd = tokio::process::Command::new(&current_ytdlp);
+        #[cfg(windows)]
+        ver_cmd.creation_flags(0x0800_0000);
+        ver_cmd
+            .arg("--version")
+            .kill_on_drop(true)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null());
+        let ver_child = ver_cmd
+            .spawn()
+            .map_err(|e| format!("Failed to run yt-dlp: {}", e))?;
+        crate::state::attach_tokio_child_jobs(&ver_child, ver_job.as_ref());
+        let ver_out = tokio::time::timeout(Duration::from_secs(15), ver_child.wait_with_output())
+            .await
+            .map_err(|_| "Timed out reading yt-dlp version".to_string())?
+            .map_err(|e| format!("Failed to run yt-dlp: {}", e))?;
+        drop(ver_job);
+        if !ver_out.status.success() {
+            String::new()
+        } else {
+            String::from_utf8_lossy(&ver_out.stdout).trim().to_string()
+        }
+    } else {
+        // Missing yt-dlp: treat as empty version so Check updates downloads the latest verified binary.
+        String::new()
+    };
+    let stored_etag = if current_ver.is_empty() {
+        None
+    } else {
+        parse_version_bound_etag(etag.as_deref(), &current_ver)
+    };
     let bind_etag = |raw: Option<String>| raw.map(|t| format!("{}|{}", current_ver, t));
 
     let mut req = core
@@ -905,7 +904,7 @@ pub async fn check_and_update_ytdlp_cached(
     let release: GhRelease =
         serde_json::from_str(&body).map_err(|e| format!("Invalid yt-dlp release JSON: {}", e))?;
 
-    if !is_newer_ytdlp_version(&current_ver, &release.tag_name) {
+    if !current_ver.is_empty() && !is_newer_ytdlp_version(&current_ver, &release.tag_name) {
         return Ok(YtDlpUpdateResult {
             updated_tag: None,
             etag: bind_etag(new_etag),

@@ -64,7 +64,7 @@ cached_icon!(image_plus, r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0
 cached_icon!(text_plus, r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h12"/><path d="M10 6v13"/><path d="M7 19h6"/><path d="M19 13v6M16 16h6"/></svg>"#);
 cached_icon!(eraser, r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="m7 21-4.3-4.3c-1-1-1-2.5 0-3.4l9.6-9.6c1-1 2.5-1 3.4 0l5.6 5.6c1 1 1 2.5 0 3.4L13 21"/><path d="M22 21H7"/><path d="m5 11 9 9"/></svg>"#);
 
-/// Distinct, pre-cached monochrome vector icons for all 20 Image Toolkit tiles.
+/// Distinct, pre-cached monochrome vector icons for all 19 Image Toolkit tiles.
 pub fn tool_icon<'a>(id: ToolId, size: f32, color: Color) -> svg::Svg<'a> {
     macro_rules! pick {
         ($raw:expr) => {{

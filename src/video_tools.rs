@@ -9,10 +9,29 @@ use serde_json::Value;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use uuid::Uuid;
+
+static ACTIVE_EXPORTS: AtomicUsize = AtomicUsize::new(0);
+
+pub fn active_export_count() -> usize {
+    ACTIVE_EXPORTS.load(Ordering::Acquire)
+}
+
+struct ExportCountGuard;
+impl ExportCountGuard {
+    fn new() -> Self {
+        ACTIVE_EXPORTS.fetch_add(1, Ordering::AcqRel);
+        Self
+    }
+}
+impl Drop for ExportCountGuard {
+    fn drop(&mut self) {
+        ACTIVE_EXPORTS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -286,7 +305,12 @@ impl VideoEditState {
         } else {
             1.0
         };
-        let loops = self.loop_count.clamp(1, 10) as f64;
+        // Animated GIF loops natively via `-loop 0`; do not multiply duration by loop_count.
+        let loops = if self.format.eq_ignore_ascii_case("gif") {
+            1.0
+        } else {
+            self.loop_count.clamp(1, 10) as f64
+        };
         (self.trimmed_duration(src_dur) / spd) * loops
     }
 
@@ -1487,6 +1511,10 @@ pub fn build_export_args(
         args.extend([
             "-c:v".into(),
             "libvpx-vp9".into(),
+            "-deadline".into(),
+            "good".into(),
+            "-cpu-used".into(),
+            "2".into(),
             "-row-mt".into(),
             "1".into(),
             "-crf".into(),
@@ -1639,6 +1667,7 @@ pub fn export_video(
     out_dir: &Path,
     cancel: &Arc<AtomicBool>,
 ) -> Result<PathBuf, String> {
+    let _export_guard = ExportCountGuard::new();
     if !src.path.is_file() {
         return Err("Source file no longer exists".into());
     }
@@ -1813,19 +1842,24 @@ pub fn export_video(
 
     // Constant-RAM streaming loop via -stream_loop <N-1> -c copy!
     if seg_path != tmp_path && loop_n > 1 {
-        let loop_args = vec![
+        let mut loop_args = vec![
             "-y".into(),
             "-hide_banner".into(),
             "-loglevel".into(),
             "error".into(),
+            "-fflags".into(),
+            "+genpts".into(),
             "-stream_loop".into(),
             (loop_n - 1).to_string(),
             "-i".into(),
             seg_path.to_string_lossy().to_string(),
             "-c".into(),
             "copy".into(),
-            tmp_path.to_string_lossy().to_string(),
         ];
+        if matches!(fmt.as_str(), "mp4" | "mov") {
+            loop_args.extend(["-movflags".into(), "+faststart".into()]);
+        }
+        loop_args.push(tmp_path.to_string_lossy().to_string());
         if let Err(e) = run_ffmpeg_with_progress(
             &ffmpeg,
             &loop_args,
@@ -2510,5 +2544,36 @@ mod tests {
         }
         // Full-clip CutOut must display 0.0s, not 0.1s.
         assert!(zero_cut.trimmed_duration(src.duration) < 0.05);
+    }
+
+    #[test]
+    fn v240_gif_and_mp3_loop_and_export_counter() {
+        let before = active_export_count();
+        {
+            let _g = ExportCountGuard::new();
+            assert!(active_export_count() >= before.min(1) + 1 || active_export_count() > 0);
+        }
+        let src = VideoSource {
+            path: PathBuf::from("dummy.mp4"),
+            name: "dummy.mp4".into(),
+            duration: 4.0,
+            width: 320,
+            height: 240,
+            fps: 30.0,
+            has_audio: true,
+            vcodec: "h264".into(),
+            acodec: "aac".into(),
+        };
+        let mut gif_e = VideoEditState::new_for_source(&src);
+        gif_e.format = "gif".into();
+        gif_e.loop_count = 5;
+        assert!((gif_e.output_duration(4.0) - 4.0).abs() < 1e-3);
+
+        let mut mp3_e = VideoEditState::new_for_source(&src);
+        mp3_e.format = "mp3".into();
+        mp3_e.loop_count = 3;
+        assert!((mp3_e.output_duration(4.0) - 12.0).abs() < 1e-3);
+        let args = build_export_args(&src, &mp3_e, Path::new("out.mp3"), None, None, None).unwrap();
+        assert!(!args.iter().any(|a| a.contains("aloop=")), "must stream-loop MP3 instead of RAM aloop");
     }
 }

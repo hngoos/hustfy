@@ -406,9 +406,20 @@ pub fn draw_text_rgba(
         let x1 = (x + tw as i32 + pad_x).min(cw);
         let y1 = (y + th as i32 + pad_y).min(ch_img);
         let bg_a = bg[3] as f32 / 255.0;
+        let rad = (px_size * 0.24).clamp(3.0, ((y1 - y0).min(x1 - x0) as f32 * 0.5).max(3.0));
+        let hw = (x1 - x0) as f32 * 0.5;
+        let hh = (y1 - y0) as f32 * 0.5;
+        let cx = x0 as f32 + hw;
+        let cy = y0 as f32 + hh;
         for py in y0..y1 {
             for px in x0..x1 {
-                blend_pixel(canvas.get_pixel_mut(px as u32, py as u32), bg[0], bg[1], bg[2], bg_a);
+                let qx = (px as f32 + 0.5 - cx).abs() - (hw - rad).max(0.0);
+                let qy = (py as f32 + 0.5 - cy).abs() - (hh - rad).max(0.0);
+                let sd = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt() + qx.max(qy).min(0.0) - rad;
+                let cov = (0.5 - sd).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    blend_pixel(canvas.get_pixel_mut(px as u32, py as u32), bg[0], bg[1], bg[2], bg_a * cov);
+                }
             }
         }
     }
@@ -1235,8 +1246,17 @@ pub fn apply_beautify_img_scaled(
     };
     let card_w = sw;
     let card_h = sh + bar_h;
-    let cw = card_w + pad * 2;
-    let ch = card_h + pad * 2;
+    let mut cw = card_w.saturating_add(pad.saturating_mul(2));
+    let mut ch = card_h.saturating_add(pad.saturating_mul(2));
+    let mut pad = pad;
+    if super::check_canvas_budget(cw, ch).is_err() {
+        pad = 1;
+        cw = card_w.saturating_add(2);
+        ch = card_h.saturating_add(2);
+        if super::check_canvas_budget(cw, ch).is_err() {
+            return img.clone();
+        }
+    }
     let (c0, c1) = bg.stops();
 
     let mut canvas = RgbaImage::new(cw, ch);
