@@ -164,9 +164,6 @@ pub enum VideoMessage {
     // Export settings & save
     ToggleExportSettings,
     FormatPicked(String),
-    TargetMbPreset(Option<f32>),
-    TargetMbInput(String),
-    ToggleFrameAccurate(bool),
     SaveVideo,
     CancelExport,
     ExportFinished {
@@ -202,7 +199,6 @@ pub struct VideoWorkspace {
     trim_in_str: String,
     trim_out_str: String,
     loop_str: String,
-    target_mb_str: String,
     show_export_settings: bool,
 
     undo_stack: Vec<VideoEditState>,
@@ -245,7 +241,6 @@ impl VideoWorkspace {
             trim_in_str: String::new(),
             trim_out_str: String::new(),
             loop_str: "1".into(),
-            target_mb_str: String::new(),
             show_export_settings: false,
 
             undo_stack: Vec::new(),
@@ -379,6 +374,22 @@ impl VideoWorkspace {
                     });
                 }
             }
+            "resolution" => {
+                self.active_tool = VideoTool::Resolution;
+                if demo {
+                    self.edit.resolution = VideoResolution::P1440;
+                }
+            }
+            "settings" => {
+                self.active_tool = VideoTool::Trim;
+                self.show_export_settings = true;
+                if demo {
+                    if let Some(ref src) = self.source {
+                        self.last_output = Some(src.path.clone());
+                        self.notice = Some((src.name.clone(), false));
+                    }
+                }
+            }
             _ => {
                 self.active_tool = VideoTool::Trim;
                 if demo {
@@ -434,6 +445,11 @@ impl VideoWorkspace {
         };
         self.stop_playback();
         self.edit = prev;
+        if self.edit.crop.is_none() {
+            self.crop_aspect = "Original".into();
+        } else if self.crop_aspect == "Original" {
+            self.crop_aspect = "Custom".into();
+        }
         self.sync_inputs();
         self.schedule_frame_decode(0)
     }
@@ -833,6 +849,7 @@ impl VideoWorkspace {
                 self.push_undo();
                 self.edit.rotate_deg = ((self.edit.rotate_deg as i32 + deg).rem_euclid(360)) as u16;
                 self.edit.crop = None;
+                self.crop_aspect = "Original".into();
                 self.edit.blurs.clear();
                 self.schedule_frame_decode(0)
             }
@@ -1014,6 +1031,9 @@ impl VideoWorkspace {
             }
             VideoMessage::SetBlurDelogo(delogo) => {
                 self.blur_is_delogo = delogo;
+                for b in &mut self.edit.blurs {
+                    b.delogo = delogo;
+                }
                 Task::none()
             }
             VideoMessage::ClearBlurs => {
@@ -1027,28 +1047,6 @@ impl VideoWorkspace {
             }
             VideoMessage::FormatPicked(fmt) => {
                 self.edit.format = fmt.to_ascii_lowercase();
-                Task::none()
-            }
-            VideoMessage::TargetMbPreset(opt) => {
-                self.edit.target_mb = opt;
-                self.target_mb_str = opt.map(|v| format!("{:.0}", v)).unwrap_or_default();
-                Task::none()
-            }
-            VideoMessage::TargetMbInput(s) => {
-                self.target_mb_str = s.clone();
-                let trimmed = s.trim();
-                self.edit.target_mb = if trimmed.is_empty() {
-                    None
-                } else {
-                    trimmed
-                        .parse::<f32>()
-                        .ok()
-                        .filter(|v| v.is_finite() && *v > 0.0)
-                };
-                Task::none()
-            }
-            VideoMessage::ToggleFrameAccurate(v) => {
-                self.edit.frame_accurate = v;
                 Task::none()
             }
             VideoMessage::SaveVideo => {
@@ -1340,7 +1338,7 @@ impl VideoWorkspace {
                 .map(|s| s.to_string())
                 .collect();
             let fast = self.edit.can_fast_copy(src);
-            let mut opt_row = row![
+            let opt_row = row![
                 text(lang.pick("Format", "Định dạng")).size(11.0).color(p.muted),
                 pick_list(
                     fmts,
@@ -1352,62 +1350,20 @@ impl VideoWorkspace {
                 .width(78)
                 .style(theme::pick_style(p))
                 .menu_style(theme::menu_style(p)),
-                text("MB:").size(11.0).color(p.muted),
-                button(text(lang.pick("Off", "Tắt")).size(10.5))
-                    .on_press(VideoMessage::TargetMbPreset(None))
-                    .padding(Padding::from([3, 7]))
-                    .style(theme::filter_btn_style(p, self.edit.target_mb.is_none())),
-                button(text("10").size(10.5))
-                    .on_press(VideoMessage::TargetMbPreset(Some(10.0)))
-                    .padding(Padding::from([3, 7]))
-                    .style(theme::filter_btn_style(p, self.edit.target_mb == Some(10.0))),
-                button(text("25").size(10.5))
-                    .on_press(VideoMessage::TargetMbPreset(Some(25.0)))
-                    .padding(Padding::from([3, 7]))
-                    .style(theme::filter_btn_style(p, self.edit.target_mb == Some(25.0))),
-                button(text("50").size(10.5))
-                    .on_press(VideoMessage::TargetMbPreset(Some(50.0)))
-                    .padding(Padding::from([3, 7]))
-                    .style(theme::filter_btn_style(p, self.edit.target_mb == Some(50.0))),
-                text_input("MB", &self.target_mb_str)
-                    .on_input(VideoMessage::TargetMbInput)
-                    .size(10.5)
-                    .padding(Padding::from([3, 6]))
-                    .width(50)
-                    .style(theme::input_style(p)),
-                checkbox(self.edit.frame_accurate)
-                    .label(lang.pick("Frame-accurate", "Chính xác từng frame"))
-                    .on_toggle(VideoMessage::ToggleFrameAccurate)
-                    .style(theme::checkbox_style(p))
-                    .text_size(11.0),
                 space::horizontal(),
                 text(if fast {
-                    lang.pick("Fast copy (lossless)", "Cắt nhanh nguyên bản")
+                    lang.pick("Lossless copy (original quality)", "Giữ nguyên bản gốc")
                 } else {
-                    lang.pick("Smart re-encode", "Render GPU/CPU")
+                    lang.pick(
+                        "High quality · Frame-accurate",
+                        "Chất lượng cao · Chính xác từng frame",
+                    )
                 })
                 .size(11.0)
                 .color(if fast { p.success } else { p.muted }),
             ]
-            .spacing(6)
+            .spacing(8)
             .align_y(Alignment::Center);
-
-            if let Some(ref out_p) = self.last_output {
-                let s_path = out_p.to_string_lossy().to_string();
-                opt_row = opt_row
-                    .push(
-                        button(text(lang.pick("Open file", "Mở tệp")).size(10.5))
-                            .on_press(VideoMessage::OpenFile(s_path.clone()))
-                            .padding(Padding::from([3, 8]))
-                            .style(theme::secondary_btn_style(p)),
-                    )
-                    .push(
-                        button(text(lang.pick("Folder", "Thư mục")).size(10.5))
-                            .on_press(VideoMessage::OpenPath(s_path))
-                            .padding(Padding::from([3, 8]))
-                            .style(theme::secondary_btn_style(p)),
-                    );
-            }
 
             if self.show_export_settings {
                 bottom_col = bottom_col.push(
@@ -1484,11 +1440,18 @@ impl VideoWorkspace {
         } else {
             row![
                 tip_btn(
-                    button(icons::settings(14.5, p.text))
-                        .on_press(VideoMessage::ToggleExportSettings)
-                        .padding(Padding::from([8, 10]))
-                        .style(theme::filter_btn_style(p, self.show_export_settings)),
-                    lang.pick("Export settings (Format / MB)", "Tùy chọn xuất tệp (Định dạng / MB)"),
+                    button(icons::settings(
+                        14.5,
+                        if self.show_export_settings {
+                            p.primary_fg
+                        } else {
+                            p.text
+                        },
+                    ))
+                    .on_press(VideoMessage::ToggleExportSettings)
+                    .padding(Padding::from([8, 10]))
+                    .style(theme::filter_btn_style(p, self.show_export_settings)),
+                    lang.pick("Export format", "Định dạng xuất tệp"),
                     p,
                 ),
                 button(text(lang.pick("Save", "Lưu")).size(12.5))

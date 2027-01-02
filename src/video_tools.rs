@@ -186,8 +186,6 @@ pub struct VideoEditState {
     pub text_overlay: Option<TextOverlay>,
     pub blurs: Vec<BlurRegion>,
     pub format: String, // "mp4" | "mkv" | "webm" | "mov"
-    pub target_mb: Option<f32>,
-    pub frame_accurate: bool,
 }
 
 impl Default for VideoEditState {
@@ -211,8 +209,6 @@ impl Default for VideoEditState {
             text_overlay: None,
             blurs: Vec::new(),
             format: "mp4".into(),
-            target_mb: None,
-            frame_accurate: false,
         }
     }
 }
@@ -316,23 +312,24 @@ impl VideoEditState {
         } else {
             (even_dim(ow), even_dim(oh))
         };
-        let Some(max_short) = self.resolution.max_short_side() else {
+        let Some(target_short) = self.resolution.max_short_side() else {
             return (cw, ch);
         };
-        let short_side = cw.min(ch);
-        if short_side <= max_short {
+        let short_side = cw.min(ch).max(2);
+        if short_side == target_short {
             return (cw, ch);
         }
-        let scale = max_short as f64 / short_side as f64;
+        let scale = target_short as f64 / short_side as f64;
         (
             even_dim(((cw as f64) * scale).round() as u32),
             even_dim(((ch as f64) * scale).round() as u32),
         )
     }
 
+    /// Lossless stream copy is only used when the video is completely untouched (no trim or edits).
+    /// Any trim or edit runs high-quality frame-accurate encoding by default.
     pub fn can_fast_copy(&self, src: &VideoSource) -> bool {
-        if self.trim_mode != TrimMode::Keep
-            || self.frame_accurate
+        if self.has_trim(src.duration)
             || self.has_crop()
             || self.has_rotate()
             || self.has_flip()
@@ -344,7 +341,6 @@ impl VideoEditState {
             || self.has_image()
             || self.has_text()
             || self.has_blur()
-            || self.target_mb.is_some_and(|mb| mb > 0.0)
         {
             return false;
         }
@@ -1174,7 +1170,6 @@ pub fn build_export_args(
         edit.volume.clamp(0.0, 2.0)
     };
     let loop_n = edit.loop_count.clamp(1, 10) as usize;
-    let total_out_dur = edit.output_duration(dur).max(0.1);
 
     let mut args = vec![
         "-y".into(),
@@ -1311,7 +1306,7 @@ pub fn build_export_args(
         "eb",
     ));
     fc_parts.push(format!(
-        "[vblur]scale={}:{}:force_original_aspect_ratio=decrease,pad={}:{}:(ow-iw)/2:(oh-ih)/2,setsar=1[vscaled]",
+        "[vblur]scale={}:{}:flags=lanczos:force_original_aspect_ratio=decrease,pad={}:{}:(ow-iw)/2:(oh-ih)/2,setsar=1[vscaled]",
         out_w, out_h, out_w, out_h
     ));
 
@@ -1387,75 +1382,40 @@ pub fn build_export_args(
         "[afin]".into(),
     ]);
 
-    let target_audio_kbps: f64 = match edit.target_mb {
-        Some(mb) if mb > 0.0 && mb <= 10.0 => 96.0,
-        _ => 128.0,
-    };
-    let target_v_kbps = edit
-        .target_mb
-        .filter(|mb| mb.is_finite() && *mb > 0.0)
-        .map(|mb| {
-            let total_bits = (mb as f64) * 8_388_608.0 * 0.94;
-            let audio_bits = target_audio_kbps * 1000.0 * total_out_dur;
-            let v_kbps = ((total_bits - audio_bits) / total_out_dur / 1000.0).max(150.0);
-            v_kbps.round() as u32
-        });
-
     if fmt == "webm" {
-        args.extend(["-c:v".into(), "libvpx-vp9".into(), "-row-mt".into(), "1".into()]);
-        if let Some(kbps) = target_v_kbps {
-            args.extend([
-                "-b:v".into(),
-                format!("{}k", kbps),
-                "-maxrate".into(),
-                format!("{}k", kbps.saturating_mul(12) / 10),
-                "-bufsize".into(),
-                format!("{}k", kbps.saturating_mul(2)),
-            ]);
-        } else {
-            args.extend(["-crf".into(), "30".into(), "-b:v".into(), "0".into()]);
-        }
         args.extend([
+            "-c:v".into(),
+            "libvpx-vp9".into(),
+            "-row-mt".into(),
+            "1".into(),
+            "-crf".into(),
+            "24".into(),
+            "-b:v".into(),
+            "0".into(),
             "-c:a".into(),
             "libopus".into(),
             "-b:a".into(),
-            format!("{}k", target_audio_kbps as u32),
+            "192k".into(),
         ]);
     } else {
         if let Some(hw) = hw_h264 {
             args.extend(["-c:v".into(), hw.into()]);
-            if let Some(kbps) = target_v_kbps {
-                args.extend([
-                    "-b:v".into(),
-                    format!("{}k", kbps),
-                    "-maxrate".into(),
-                    format!("{}k", kbps.saturating_mul(12) / 10),
-                    "-bufsize".into(),
-                    format!("{}k", kbps.saturating_mul(2)),
-                ]);
-            } else {
-                match hw {
-                    "h264_nvenc" => {
-                        args.extend(["-preset".into(), "p4".into(), "-cq".into(), "21".into()])
-                    }
-                    "h264_qsv" => args.extend(["-global_quality".into(), "21".into()]),
-                    _ => args.extend(["-quality".into(), "balanced".into()]),
+            match hw {
+                "h264_nvenc" => {
+                    args.extend(["-preset".into(), "p5".into(), "-cq".into(), "18".into()])
                 }
+                "h264_qsv" => args.extend(["-global_quality".into(), "18".into()]),
+                _ => args.extend(["-quality".into(), "quality".into()]),
             }
         } else {
-            args.extend(["-c:v".into(), "libx264".into(), "-preset".into(), "medium".into()]);
-            if let Some(kbps) = target_v_kbps {
-                args.extend([
-                    "-b:v".into(),
-                    format!("{}k", kbps),
-                    "-maxrate".into(),
-                    format!("{}k", kbps.saturating_mul(12) / 10),
-                    "-bufsize".into(),
-                    format!("{}k", kbps.saturating_mul(2)),
-                ]);
-            } else {
-                args.extend(["-crf".into(), "20".into()]);
-            }
+            args.extend([
+                "-c:v".into(),
+                "libx264".into(),
+                "-preset".into(),
+                "medium".into(),
+                "-crf".into(),
+                "18".into(),
+            ]);
         }
         args.extend([
             "-pix_fmt".into(),
@@ -1463,7 +1423,7 @@ pub fn build_export_args(
             "-c:a".into(),
             "aac".into(),
             "-b:a".into(),
-            format!("{}k", target_audio_kbps as u32),
+            "192k".into(),
         ]);
         if matches!(fmt.as_str(), "mp4" | "mov") {
             args.extend(["-movflags".into(), "+faststart".into()]);
@@ -1850,11 +1810,12 @@ mod tests {
         let core = Arc::new(AppCore::load(tx));
         let cancel = Arc::new(AtomicBool::new(false));
 
-        // 1. Fast copy trim
-        let mut fc_edit = base_edit.clone();
-        fc_edit.trim_in = 0.3;
-        fc_edit.trim_out = 1.8;
-        let fast_out = export_video(&core, 1, &src, &fc_edit, dir.path(), &cancel).unwrap();
+        // Trimming always runs frame-accurate HQ re-encode by default
+        let mut trim_edit = base_edit.clone();
+        trim_edit.trim_in = 0.3;
+        trim_edit.trim_out = 1.8;
+        assert!(!trim_edit.can_fast_copy(&src));
+        let fast_out = export_video(&core, 1, &src, &trim_edit, dir.path(), &cancel).unwrap();
         assert!(fast_out.is_file());
 
         // 2. Full tool pipeline: CutOut + Crop + Rotate + Flip + Speed + Volume + Loop + Image + Vietnamese Text + Blur + Stabilize
@@ -1898,5 +1859,355 @@ mod tests {
         let probed = probe_video(&full_out).unwrap();
         assert!(probed.has_audio);
         assert!(probed.duration > 1.5 && probed.duration < 4.0);
+    }
+
+    fn probe_mean_volume_db(ffmpeg: &Path, path: &Path) -> f64 {
+        let mut cmd = Command::new(ffmpeg);
+        #[cfg(windows)]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        cmd.args([
+            "-hide_banner",
+            "-nostats",
+            "-i",
+            path.to_str().unwrap(),
+            "-af",
+            "volumedetect",
+            "-vn",
+            "-f",
+            "null",
+            "-",
+        ]);
+        let out = run_command_with_timeout(&mut cmd, Duration::from_secs(15), "volumedetect")
+            .unwrap();
+        assert!(out.status.success(), "volumedetect failed");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        for line in stderr.lines() {
+            if let Some(rest) = line.split("mean_volume:").nth(1) {
+                let tok = rest.split_whitespace().next().unwrap_or("");
+                if tok == "-inf" {
+                    return f64::NEG_INFINITY;
+                }
+                if let Ok(v) = tok.parse::<f64>() {
+                    return v;
+                }
+            }
+        }
+        panic!("mean_volume not found in volumedetect output: {}", stderr);
+    }
+
+    fn frame_avg_abs_diff(a: &[u8], b: &[u8]) -> f64 {
+        assert_eq!(a.len(), b.len());
+        let mut sum = 0u64;
+        for (x, y) in a.iter().zip(b.iter()) {
+            sum += (*x as i32 - *y as i32).unsigned_abs() as u64;
+        }
+        sum as f64 / a.len().max(1) as f64
+    }
+
+    #[test]
+    fn live_ffmpeg_every_video_tool_verified() {
+        // 1. Unit resolution math (both upscale and downscale)
+        let mut s1080 = dummy_src();
+        s1080.width = 1920;
+        s1080.height = 1080;
+        let mut res_edit = VideoEditState::new_for_source(&s1080);
+        assert_eq!(res_edit.output_dims(&s1080), (1920, 1080));
+        res_edit.resolution = VideoResolution::P1440;
+        assert_eq!(res_edit.output_dims(&s1080), (2560, 1440));
+        res_edit.resolution = VideoResolution::P720;
+        assert_eq!(res_edit.output_dims(&s1080), (1280, 720));
+
+        let s_vert = dummy_src(); // 1080x1920
+        let mut vert_edit = VideoEditState::new_for_source(&s_vert);
+        vert_edit.resolution = VideoResolution::P1440;
+        assert_eq!(vert_edit.output_dims(&s_vert), (1440, 2560));
+
+        let Some(ffmpeg) = find_binary("ffmpeg") else {
+            return;
+        };
+        if find_binary("ffprobe").is_none() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("base.mp4");
+        let silent_in = dir.path().join("silent.mp4");
+        let red_png = dir.path().join("red.png");
+
+        let mut cmd = Command::new(&ffmpeg);
+        #[cfg(windows)]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        cmd.args([
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=duration=2.5:size=320x240:rate=24",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=2.5",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-shortest",
+            input.to_str().unwrap(),
+        ]);
+        assert!(run_command_with_timeout(&mut cmd, Duration::from_secs(20), "synth base")
+            .unwrap()
+            .status
+            .success());
+
+        let mut scmd = Command::new(&ffmpeg);
+        #[cfg(windows)]
+        scmd.creation_flags(CREATE_NO_WINDOW);
+        scmd.args([
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=duration=1.0:size=320x240:rate=24",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-an",
+            silent_in.to_str().unwrap(),
+        ]);
+        assert!(run_command_with_timeout(&mut scmd, Duration::from_secs(20), "synth silent")
+            .unwrap()
+            .status
+            .success());
+
+        RgbaImage::from_pixel(32, 32, Rgba([255, 0, 0, 255]))
+            .save(&red_png)
+            .unwrap();
+
+        let src = probe_video(&input).unwrap();
+        let base = VideoEditState::new_for_source(&src);
+        let (base_frame, bw, bh) = extract_frame_rgba(&src, &base, 0.5, false, 320).unwrap();
+        assert_eq!((bw, bh), (320, 240));
+
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let core = Arc::new(AppCore::load(tx));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut sess = 100u64;
+        let mut run = |edit: &VideoEditState, s: &VideoSource| -> PathBuf {
+            sess += 1;
+            export_video(&core, sess, s, edit, dir.path(), &cancel).unwrap()
+        };
+
+        // 2. Untouched fast-copy
+        assert!(base.can_fast_copy(&src));
+        let copy_out = run(&base, &src);
+        let copy_p = probe_video(&copy_out).unwrap();
+        assert_eq!((copy_p.width, copy_p.height), (320, 240));
+        assert!((copy_p.duration - src.duration).abs() < 0.25);
+
+        // 3. Tool 1a — Trim (Keep)
+        let mut e = base.clone();
+        e.trim_in = 0.5;
+        e.trim_out = 1.7;
+        assert!(!e.can_fast_copy(&src));
+        let p = probe_video(&run(&e, &src)).unwrap();
+        assert!((1.05..=1.35).contains(&p.duration), "trim keep dur={}", p.duration);
+
+        // 4. Tool 1b — Trim (CutOut)
+        let mut e = base.clone();
+        e.trim_mode = TrimMode::CutOut;
+        e.trim_in = 0.6;
+        e.trim_out = 1.4;
+        let p = probe_video(&run(&e, &src)).unwrap();
+        assert!((1.55..=1.85).contains(&p.duration), "trim cutout dur={}", p.duration);
+
+        // 5. Tool 2 — Crop
+        let mut e = base.clone();
+        e.crop = Some([0.1, 0.1, 0.5, 0.5]);
+        let p = probe_video(&run(&e, &src)).unwrap();
+        assert_eq!((p.width, p.height), (160, 120));
+
+        // 6. Tool 3 — Rotate
+        let mut e = base.clone();
+        e.rotate_deg = 90;
+        let p = probe_video(&run(&e, &src)).unwrap();
+        assert_eq!((p.width, p.height), (240, 320));
+        let mut e = base.clone();
+        e.rotate_deg = 180;
+        let p = probe_video(&run(&e, &src)).unwrap();
+        assert_eq!((p.width, p.height), (320, 240));
+
+        // 7. Tool 4 — Flip
+        let mut e = base.clone();
+        e.flip_h = true;
+        e.flip_v = true;
+        let flip_out = run(&e, &src);
+        let flip_p = probe_video(&flip_out).unwrap();
+        assert_eq!((flip_p.width, flip_p.height), (320, 240));
+        let (flip_fr, _, _) = extract_frame_rgba(&flip_p, &VideoEditState::new_for_source(&flip_p), 0.5, false, 320).unwrap();
+        assert!(frame_avg_abs_diff(&base_frame, &flip_fr) > 10.0, "flip did not change frame");
+
+        // 8. Tool 5 — Resolution (live upscale 320x240 -> 960x720, then live downscale 960x720 -> 640x480)
+        let mut e = base.clone();
+        e.resolution = VideoResolution::P720;
+        let up_out = run(&e, &src);
+        let up_p = probe_video(&up_out).unwrap();
+        assert_eq!((up_p.width, up_p.height), (960, 720));
+
+        let mut e_down = VideoEditState::new_for_source(&up_p);
+        e_down.resolution = VideoResolution::P480;
+        let down_p = probe_video(&run(&e_down, &up_p)).unwrap();
+        assert_eq!((down_p.width, down_p.height), (640, 480));
+
+        // 9. Tool 6 — Volume & Mute
+        let mut e = base.clone();
+        e.muted = true;
+        let mute_out = run(&e, &src);
+        let mute_db = probe_mean_volume_db(&ffmpeg, &mute_out);
+        assert!(mute_db <= -60.0, "expected muted <= -60dB, got {}", mute_db);
+
+        let mut e = base.clone();
+        e.volume = 1.8;
+        let loud_out = run(&e, &src);
+        let loud_db = probe_mean_volume_db(&ffmpeg, &loud_out);
+        assert!(loud_db > mute_db + 20.0, "expected louder audio: loud={} mute={}", loud_db, mute_db);
+
+        // 10. Tool 7 — Speed (2.0x and 0.5x)
+        let mut e = base.clone();
+        e.speed = 2.0;
+        let p = probe_video(&run(&e, &src)).unwrap();
+        assert!((1.10..=1.45).contains(&p.duration), "speed 2x dur={}", p.duration);
+
+        let mut e = base.clone();
+        e.trim_in = 0.0;
+        e.trim_out = 1.0;
+        e.speed = 0.5;
+        let p = probe_video(&run(&e, &src)).unwrap();
+        assert!((1.80..=2.25).contains(&p.duration), "speed 0.5x dur={}", p.duration);
+
+        // 11. Tool 8 — Loop (3x on 0.8s)
+        let mut e = base.clone();
+        e.trim_in = 0.0;
+        e.trim_out = 0.8;
+        e.loop_count = 3;
+        let p = probe_video(&run(&e, &src)).unwrap();
+        assert!((2.20..=2.65).contains(&p.duration), "loop 3x dur={}", p.duration);
+
+        // 12. Tool 9 — Stabilize (untrimmed vidstab 2-pass + trimmed deshake fallback)
+        let mut e = base.clone();
+        e.stabilize = true;
+        let stab_p = probe_video(&run(&e, &src)).unwrap();
+        assert_eq!((stab_p.width, stab_p.height), (320, 240));
+        assert!(
+            std::fs::read_dir(dir.path())
+                .unwrap()
+                .filter_map(Result::ok)
+                .all(|f| f.path().extension().and_then(|x| x.to_str()) != Some("trf")),
+            "leftover .trf file found"
+        );
+
+        let mut e = base.clone();
+        e.trim_in = 0.3;
+        e.trim_out = 1.8;
+        e.stabilize = true;
+        let stab_trim_p = probe_video(&run(&e, &src)).unwrap();
+        assert!((1.3..=1.7).contains(&stab_trim_p.duration));
+
+        // 13. Tool 10 — Add Image Overlay (solid red PNG at top-left)
+        let mut e = base.clone();
+        e.image_overlay = Some(ImageOverlay {
+            path: red_png,
+            x: 0.0,
+            y: 0.0,
+            w: 0.35,
+            h: 0.35,
+            opacity: 1.0,
+        });
+        let img_p = probe_video(&run(&e, &src)).unwrap();
+        let (img_fr, _, _) = extract_frame_rgba(&img_p, &VideoEditState::new_for_source(&img_p), 0.5, false, 320).unwrap();
+        let mut red_hits = 0usize;
+        for y in 4..40u32 {
+            for x in 4..40u32 {
+                let idx = ((y * 320 + x) * 4) as usize;
+                if img_fr[idx] > 200 && img_fr[idx + 1] < 50 && img_fr[idx + 2] < 50 {
+                    red_hits += 1;
+                }
+            }
+        }
+        assert!(red_hits > 500, "image overlay did not render red pixels (hits={})", red_hits);
+
+        // 14. Tool 11 — Add Text Overlay (Vietnamese UTF-8)
+        let mut e = base.clone();
+        e.text_overlay = Some(TextOverlay {
+            text: "Tiếng Việt 100%".into(),
+            x: 0.5,
+            y: 0.5,
+            font_size: 44.0,
+            color: [255, 255, 255],
+        });
+        let txt_p = probe_video(&run(&e, &src)).unwrap();
+        let (txt_fr, _, _) = extract_frame_rgba(&txt_p, &VideoEditState::new_for_source(&txt_p), 0.5, false, 320).unwrap();
+        assert!(frame_avg_abs_diff(&base_frame, &txt_fr) > 1.0, "text overlay did not change frame");
+        assert!(
+            std::fs::read_dir(dir.path())
+                .unwrap()
+                .filter_map(Result::ok)
+                .all(|f| !f.file_name().to_string_lossy().starts_with(".hustfy-txt-")),
+            "leftover text overlay PNG found"
+        );
+
+        // 15. Tool 12 — Remove Logo (Blur AND Delogo, including small & edge boxes)
+        let mut e = base.clone();
+        e.blurs.push(BlurRegion { x: 0.0, y: 0.0, w: 0.04, h: 0.04, delogo: false });
+        e.blurs.push(BlurRegion { x: 0.2, y: 0.2, w: 0.3, h: 0.3, delogo: false });
+        let blur_p = probe_video(&run(&e, &src)).unwrap();
+        let (blur_fr, _, _) = extract_frame_rgba(&blur_p, &VideoEditState::new_for_source(&blur_p), 0.5, false, 320).unwrap();
+        let mut box_diff = 0u64;
+        let mut box_n = 0u64;
+        for y in 48..120u32 {
+            for x in 64..160u32 {
+                let idx = ((y * 320 + x) * 4) as usize;
+                for c in 0..3 {
+                    box_diff += (base_frame[idx + c] as i32 - blur_fr[idx + c] as i32).unsigned_abs() as u64;
+                    box_n += 1;
+                }
+            }
+        }
+        assert!(box_diff as f64 / box_n as f64 > 1.0, "blur box did not affect pixels");
+
+        let mut e = base.clone();
+        e.blurs.push(BlurRegion { x: 0.0, y: 0.0, w: 0.25, h: 0.25, delogo: true });
+        e.blurs.push(BlurRegion { x: 0.8, y: 0.8, w: 0.25, h: 0.25, delogo: true });
+        let dl_p = probe_video(&run(&e, &src)).unwrap();
+        assert_eq!((dl_p.width, dl_p.height), (320, 240));
+
+        // 16. All 4 Export Formats (trimmed)
+        for fmt in ["mp4", "mkv", "webm", "mov"] {
+            let mut e = base.clone();
+            e.trim_in = 0.2;
+            e.trim_out = 1.2;
+            e.format = fmt.into();
+            let out_f = run(&e, &src);
+            assert_eq!(out_f.extension().and_then(|x| x.to_str()), Some(fmt));
+            let fp = probe_video(&out_f).unwrap();
+            assert!((0.85..=1.20).contains(&fp.duration), "fmt={} dur={}", fmt, fp.duration);
+        }
+
+        // 17. Silent video (no audio stream) with trim + speed
+        let ssrc = probe_video(&silent_in).unwrap();
+        assert!(!ssrc.has_audio);
+        let mut e = VideoEditState::new_for_source(&ssrc);
+        e.trim_in = 0.1;
+        e.trim_out = 0.9;
+        e.speed = 2.0;
+        let sp = probe_video(&run(&e, &ssrc)).unwrap();
+        assert!((0.25..=0.60).contains(&sp.duration), "silent dur={}", sp.duration);
     }
 }
